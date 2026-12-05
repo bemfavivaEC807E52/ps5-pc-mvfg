@@ -8,14 +8,31 @@
 #include <wrl/client.h>
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <semaphore>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace veyra::pipeline::aux {
 using Microsoft::WRL::ComPtr;
+
+uint64_t qpcUs() {
+    static const uint64_t frequency = [] {
+        LARGE_INTEGER value;
+        QueryPerformanceFrequency(&value);
+        return uint64_t(value.QuadPart);
+    }();
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    const auto counter = uint64_t(ticks.QuadPart);
+    return (counter / frequency) * 1'000'000ULL + ((counter % frequency) * 1'000'000ULL) / frequency;
+}
 
 Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p010) {
     if (!luma || width < 192 || height < 8 || std::abs(int64_t(stride)) < (p010 ? 384 : 192)) return {};
@@ -93,6 +110,7 @@ void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bo
     if (!luma || width < int(kThumbW) || height < int(kThumbH) ||
         std::abs(int64_t(stride)) < int64_t(width)*pixelBytes) return;
 
+    out.captureUs = qpcUs();
     if (width == int(16*kThumbW) && height == int(16*kThumbH)) {
         if (p010) boxLuma16<true>(luma,stride,out.y);
         else boxLuma16<false>(luma,stride,out.y);
@@ -114,7 +132,6 @@ void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bo
             }
         }
     }
-    out.captureMs = GetTickCount64();
     out.valid = true;
 }
 
@@ -129,6 +146,9 @@ const char* modeName(Mode mode) {
 namespace {
 constexpr unsigned mvHoldPairs = 10;
 constexpr float staticResidual = 0.004f;
+constexpr float activeResidual = 0.015f, lockThreshold = 0.85f;
+constexpr double leadWindowMs = 65.0;
+constexpr unsigned maxAbsentPairs = 8, shiftWins = 3;
 constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, slipMargin = 0.15f;
 constexpr float warmSearchThreshold = 0.80f, warmSearchMargin = 0.05f;
 
@@ -164,14 +184,14 @@ bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
 }
 
 bool validEntry(const Entry& e, uint64_t now) {
-    return std::memcmp(e.magic,"VGM1",4)==0 && e.stream && e.frame &&
+    return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
         !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) && !e.reserved &&
         e.displayW && e.displayH && e.renderW && e.renderH &&
         e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
         uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
         e.bytes==unsigned(e.gridW)*e.gridH*6 && std::isfinite(e.nearM) && e.nearM>=.001f && e.nearM<=10 &&
-        std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedMs<=now && now-e.receivedMs<=maxAgeMs;
+        std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedUs<=now && now-e.receivedUs<=maxAgeUs;
 }
 
 bool matchesCapture(const Entry& e, unsigned width, unsigned height, unsigned workW, unsigned workH) {
@@ -193,14 +213,20 @@ struct Candidate {
         return sanityRejected;
     }
 
-    bool staticMotion() const {
-        if (entry.flags) return false;
-        for (unsigned offset = 0; offset < entry.bytes; offset += 6) {
-            const auto mv = loadMotion(payload + offset);
-            if (std::abs(int(mv.x)) >= 4 || std::abs(int(mv.y)) >= 4 ||
-                int(mv.x)*mv.x + int(mv.y)*mv.y >= 16) return false;
+    bool lowMedianMotion() const {
+        // Central 7x7 strata, with an odd sample count and Q4 squared lengths.
+        std::array<int64_t, 49> magnitudes;
+        for (unsigned y = 0; y < 7; ++y) {
+            const auto row = (2*y + 8) * entry.gridH / 28;
+            for (unsigned x = 0; x < 7; ++x) {
+                const auto col = (2*x + 8) * entry.gridW / 28;
+                const auto mv = loadMotion(payload + (row * entry.gridW + col) * 6);
+                magnitudes[y*7+x] = int64_t(mv.x)*mv.x + int64_t(mv.y)*mv.y;
+            }
         }
-        return true;
+        auto middle = magnitudes.begin() + magnitudes.size()/2;
+        std::nth_element(magnitudes.begin(), middle, magnitudes.end());
+        return *middle < 32*32;
     }
 };
 
@@ -245,19 +271,24 @@ struct CleanSync {
     LumaThumb previous{};
     SyncStats stats{};
     uint32_t stream = 0, cutThrough = 0, searchFrame = 0, expectedFrame = 0;
-    unsigned streak = 0, misses = 0, absentMisses = 0;
-    bool cut = false, streamChanged = false, holdDepth = false, slipped = false;
+    unsigned streak = 0, absentMisses = 0, phaseWins = 0;
+    int phaseDirection = 0;
+    std::array<double, 64> leadErrors{};
+    unsigned nextLeadError = 0;
+    bool cut = false, postCut = false, streamChanged = false;
+    bool holdDepth = false, depthOnly = false, slipped = false;
 
     void search() {
         stats.state = SyncState::Search;
         stats.match = {stream, 0};
         stats.leadMs = 0;
-        searchFrame = streak = misses = absentMisses = 0;
+        searchFrame = streak = absentMisses = phaseWins = 0;
         expectedFrame = 0;
     }
 
     void reset() {
         search();
+        postCut = false;
         previous.valid = false;
     }
 
@@ -279,7 +310,7 @@ struct CleanSync {
             c.fresh = validEntry(e, now) && e.frame % slots == i;
             if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
                 c.fresh = false;
-                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedMs >= mismatch.receivedMs))
+                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
                     mismatch = e;
             }
             if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
@@ -295,21 +326,54 @@ struct CleanSync {
         return c.fresh && c.entry.stream == stream && c.entry.frame == frame ? &c : nullptr;
     }
 
-    bool gapStatic(uint32_t expected, uint32_t frame) {
-        if (frame <= expected || frame - expected >= slots) return false;
-        for (uint32_t f = expected; f < frame; ++f) {
-            auto* c = find(f);
-            if (!c || !c->staticMotion()) return false;
+    static double lead(const Candidate& c, const LumaThumb& current) {
+        // Subtract unsigned timestamps before conversion so a newer packet
+        // yields a negative lead without truncating either timestamp.
+        const auto rx = c.entry.receivedUs;
+        return current.captureUs >= rx ? double(current.captureUs - rx) / 1000.0 :
+                                         -double(rx - current.captureUs) / 1000.0;
+    }
+
+    bool withinLead(const Candidate& c, const LumaThumb& current, double tolerance = leadWindowMs) const {
+        return !stats.hasLearnedLead || std::abs(lead(c,current) - stats.learnedLeadMs) <= tolerance;
+    }
+
+    bool eligible(Candidate& c) const {
+        return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
+               c.entry.frame > cutThrough && !c.badMotion();
+    }
+
+    Candidate* closestPrior(const LumaThumb& current, uint32_t after) {
+        if (!stats.hasLearnedLead) return nullptr;
+        Candidate* nearest = nullptr;
+        double distance = leadWindowMs;
+        for (auto& c : candidates) {
+            if (!c.fresh || c.entry.stream != stream || c.entry.frame <= after) continue;
+            const auto error = std::abs(lead(c,current) - stats.learnedLeadMs);
+            if (error > distance || (nearest && error == distance && c.entry.frame > nearest->entry.frame)) continue;
+            if (!eligible(c)) continue;
+            distance = error;
+            nearest = &c;
         }
+        return nearest;
+    }
+
+    void consumeCut(uint32_t frame) {
+        cutThrough = frame;
+        cut = postCut = true;
+        search();
+    }
+
+    bool cutBefore(uint32_t frame) {
+        uint32_t newestCut = cutThrough;
+        for (const auto& c : candidates) {
+            if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) &&
+                c.entry.frame > stats.match.frame && c.entry.frame < frame)
+                newestCut = std::max(newestCut,c.entry.frame);
+        }
+        if (newestCut == cutThrough) return false;
+        consumeCut(newestCut);
         return true;
-    }
-
-    static int64_t lead(const Candidate& c, const LumaThumb& current) {
-        return int64_t(current.captureMs) - int64_t(c.entry.receivedMs);
-    }
-
-    bool withinLead(const Candidate& c, const LumaThumb& current, double tolerance) const {
-        return !stats.hasLearnedLead || std::abs(double(lead(c,current)) - stats.learnedLeadMs) <= tolerance;
     }
 
     void accept(const Candidate& c, const LumaThumb& current, SyncState state, bool learn = false, bool rebaseLead = false) {
@@ -317,28 +381,37 @@ struct CleanSync {
         stats.match = {stream, c.entry.frame};
         expectedFrame = c.entry.frame + 1;
         stats.leadMs = lead(c,current);
+        if (stats.hasLearnedLead && !rebaseLead && state == SyncState::Locked) {
+            leadErrors[nextLeadError++ % leadErrors.size()] = std::abs(stats.leadMs - stats.learnedLeadMs);
+            stats.leadJitterMs = *std::max_element(leadErrors.begin(),leadErrors.end());
+        }
         if (learn) {
-            const double measured = double(stats.leadMs);
+            const double measured = stats.leadMs;
             const double estimate = stats.hasLearnedLead && !rebaseLead ? std::lerp(stats.learnedLeadMs,measured,0.10) : measured;
             stats.learnedLeadMs = std::clamp(estimate,0.0,350.0);
             stats.hasLearnedLead = true;
         }
+        if (rebaseLead) {
+            leadErrors.fill(0);
+            stats.leadJitterMs = 0;
+        }
         ++stats.matched;
-        misses = absentMisses = 0;
+        absentMisses = phaseWins = 0;
+        postCut = false;
     }
 
     Candidate* match(const LumaThumb& current) {
-        cut = streamChanged = holdDepth = slipped = false;
+        cut = streamChanged = holdDepth = depthOnly = slipped = false;
         stats.r0 = previous.valid ? residual(current, previous) : 0;
         stats.rhoExpected = stats.rhoBest = -1;
         const Candidate* newest = nullptr;
         for (const auto& c : candidates) {
             if (!c.fresh) continue;
-            if (!newest || c.entry.receivedMs > newest->entry.receivedMs) {
+            if (!newest || c.entry.receivedUs > newest->entry.receivedUs) {
                 newest = &c;
-            } else if (c.entry.receivedMs == newest->entry.receivedMs) {
-                // GetTickCount64 can tie adjacent publications. Preserve the
-                // active stream on a tie and compare sequence within it.
+            } else if (c.entry.receivedUs == newest->entry.receivedUs) {
+                // A replay or batched publisher can stamp adjacent entries at
+                // the same instant. Prefer the active stream on a tie.
                 if (c.entry.stream == newest->entry.stream ? c.entry.frame > newest->entry.frame :
                     c.entry.stream == stream || (newest->entry.stream != stream && c.entry.sourceUs > newest->entry.sourceUs))
                     newest = &c;
@@ -348,38 +421,32 @@ struct CleanSync {
             streamChanged = stream != 0;
             stream = newest->entry.stream;
             cutThrough = 0;
+            postCut = false;
             stats.hasLearnedLead = false;
-            stats.learnedLeadMs = 0;
+            stats.learnedLeadMs = stats.leadJitterMs = 0;
+            leadErrors.fill(0);
             search();
             if (streamChanged) return nullptr;
         }
         if (!previous.valid) return nullptr;
 
         const bool still = stats.r0 < staticResidual;
-        const bool lowMotion = stats.r0 < 0.015f;
-        const float gapThreshold = lowMotion ? 0.96f : 0.85f;
+        const bool active = stats.r0 >= activeResidual;
         if (stats.state != SyncState::Search) {
             const uint32_t expected = expectedFrame;
             auto* e = find(expected);
             if (e && (e->entry.flags & FLAG_CUT)) {
-                cutThrough = expected;
-                cut = true;
-                search();
+                consumeCut(expected);
                 return nullptr;
             }
-            const bool repeated = stats.r0 == 0.f && (!e || !e->staticMotion());
-            if (repeated && !std::any_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
-                return c.fresh && c.entry.stream == stream && c.entry.frame > expected;
-            })) {
-                holdDepth = true;
-                return nullptr;
+            auto* prior = closestPrior(current, still ? stats.match.frame : expected - 1);
+            if (still && prior && prior->lowMedianMotion()) {
+                // Never cross a cut while re-anchoring to a newer still pair.
+                if (cutBefore(prior->entry.frame)) return nullptr;
+                accept(*prior, current, SyncState::Coast);
+                return prior;
             }
-            if (still && e) {
-                if (repeated) return nullptr;
-                accept(*e, current, SyncState::Coast);
-                return e;
-            }
-            if (e && e->badMotion()) {
+            if (e && !still && e->badMotion()) {
                 accept(*e, current, SyncState::Locked);
                 return e;
             }
@@ -387,63 +454,97 @@ struct CleanSync {
             Candidate* best = nullptr;
             float bestScore = INFINITY;
             for (auto& c : candidates) {
-                if (still || !c.fresh || c.entry.stream != stream || (c.entry.flags & FLAG_CUT)) continue;
-                const uint32_t frame = c.entry.frame;
-                if ((uint64_t(frame) + 1 < expected || uint64_t(frame) > uint64_t(expected) + 2) &&
-                    !gapStatic(expected, frame)) continue;
-                if (c.badMotion()) continue;
+                if (still || std::abs(int64_t(c.entry.frame) - expected) > 2 || !eligible(c)) continue;
+                if (&c != e && !withinLead(c,current)) continue;
                 const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
                 if (&c == e) stats.rhoExpected = score;
-                if (score < bestScore) { bestScore = score; best = &c; }
+                if (score < bestScore || (score == bestScore && &c == e)) { bestScore = score; best = &c; }
             }
             if (best) stats.rhoBest = bestScore;
-            // With little visual change, lighting and temporal noise can raise
-            // the residual even when the expected candidate is still the best.
-            if (e && stats.rhoExpected >= 0 && withinLead(*e,current,lowMotion ? 65.0 : 85.0) &&
-                (lowMotion || stats.rhoExpected <= 0.85f) &&
-                (!best || stats.rhoExpected - bestScore < slipMargin)) {
+            const bool checked = active && stats.rhoExpected >= 0.f;
+            const bool contradiction = best && best != e && stats.rhoExpected - bestScore >= slipMargin;
+            const bool clear = checked && contradiction && bestScore <= lockThreshold;
+            if (checked) ++stats.checked;
+            if (clear) {
+                ++stats.clear;
+                const auto offset = int64_t(best->entry.frame) - expected;
+                if (offset == -2) ++stats.minus2;
+                if (offset == -1) ++stats.minus1;
+                if (offset == 1) ++stats.plus1;
+                if (offset == 2) ++stats.plus2;
+                const int direction = offset < 0 ? -1 : 1;
+                phaseWins = direction == phaseDirection ? phaseWins + 1 : 1;
+                phaseDirection = direction;
+                if (phaseWins >= shiftWins) {
+                    if (cutBefore(best->entry.frame)) return nullptr;
+                    ++stats.slips;
+                    accept(*best,current,SyncState::Locked,true,true);
+                    return best;
+                }
+            } else {
+                phaseWins = 0;
+            }
+            if (e && stats.rhoExpected >= 0.f && withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
+                (!active || stats.rhoExpected <= lockThreshold) && !contradiction) {
+                if (checked) ++stats.own;
                 accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
                 return e;
             }
-            if (best && withinLead(*best,current,85.0) && bestScore <= gapThreshold && gapStatic(expected, best->entry.frame)) {
-                accept(*best, current, SyncState::Locked);
-                return best;
-            }
-            ++expectedFrame;
-            const bool exhausted = e ? ++misses >= 3 : ++absentMisses > 8;
-            if (!exhausted) {
-                holdDepth = true;
+            if (e || prior) absentMisses = 0;
+            else if (++absentMisses > maxAbsentPairs) {
+                ++stats.slips;
+                slipped = true;
+                search();
                 return nullptr;
             }
-            ++stats.slips;
-            slipped = true;
-            search();
+            const bool hitch = stats.r0 == 0.f && std::none_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
+                return c.fresh && c.entry.stream == stream && c.entry.frame > expected;
+            });
+            if (!hitch) ++expectedFrame;
+            if (prior && !hitch) stats.state = SyncState::Coast;
+            if (!clear && prior && !still) {
+                if (cutBefore(prior->entry.frame)) return nullptr;
+                // Timing keeps depth anchored while the visual lane waits for
+                // evidence. This does not commit a new frame offset or learn lead.
+                depthOnly = true;
+                return prior;
+            }
+            holdDepth = true;
             return nullptr;
         }
 
         const double cutLead = stats.hasLearnedLead ? stats.learnedLeadMs - 20.0 : 0.0;
         for (const auto& c : candidates) {
             if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) && c.entry.frame > cutThrough &&
-                double(lead(c,current)) >= cutLead) {
+                lead(c,current) >= cutLead) {
                 cutThrough = c.entry.frame;
                 cut = true;
             }
         }
-        if (cut) { search(); return nullptr; }
+        if (cut) { consumeCut(cutThrough); return nullptr; }
+        if (auto* prior = closestPrior(current, cutThrough)) {
+            if (still && prior->lowMedianMotion()) {
+                accept(*prior,current,SyncState::Coast);
+                return prior;
+            }
+            if (postCut && !still) {
+                stats.rhoBest = residual(current,previous,prior) / std::max(stats.r0,1e-4f);
+                if (stats.rhoBest <= lockThreshold) {
+                    accept(*prior,current,SyncState::Locked);
+                    return prior;
+                }
+            }
+        }
         if (still) return nullptr;
         const bool warm = stats.hasLearnedLead;
-        const auto eligible = [&](Candidate& c) {
-            return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
-                   c.entry.frame > cutThrough && !c.badMotion();
-        };
         const bool gateLead = warm && std::any_of(candidates.begin(),candidates.end(),[&](Candidate& c) {
-            return eligible(c) && withinLead(c,current,65.0);
+            return eligible(c) && withinLead(c,current);
         });
         Candidate* best = nullptr;
         float bestScore = INFINITY;
         float runnerUpScore = INFINITY;
         for (auto& c : candidates) {
-            if (!eligible(c) || (gateLead && !withinLead(c,current,65.0))) continue;
+            if (!eligible(c) || (gateLead && !withinLead(c,current))) continue;
             const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
             if (score < bestScore) {
                 runnerUpScore = bestScore;
@@ -465,6 +566,123 @@ struct CleanSync {
         accept(*best, current, SyncState::Locked,true,warm && !gateLead);
         return best;
     }
+};
+
+constexpr char dumpMagic[] = "VAUXD01";
+constexpr unsigned dumpFrameCap = 2400;
+constexpr size_t dumpByteCap = 768 * 1024 * 1024;
+struct DumpFrame {
+    uint64_t captureUs, observedUs;
+    uint16_t fresh, changed;
+    uint32_t reset;
+};
+static_assert(sizeof(DumpFrame) == 24 && sizeof(Motion) == 4 && slots == 16);
+
+// An opt-in diagnostic writes only changed motion grids, excluding depth, on
+// a background thread. If the fixed queue fills, keep a contiguous prefix.
+class SyncDump {
+public:
+    static std::unique_ptr<SyncDump> open() {
+        const auto length = GetEnvironmentVariableW(L"VEYRA_AUX_DUMP",nullptr,0);
+        if (!length) return {};
+        std::wstring path(length,L'\0');
+        const auto copied = GetEnvironmentVariableW(L"VEYRA_AUX_DUMP",path.data(),length);
+        if (!copied || copied >= length) return {};
+        auto dump = std::make_unique<SyncDump>();
+        dump->file_ = CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (dump->file_ == INVALID_HANDLE_VALUE || !dump->write(dumpMagic,sizeof(dumpMagic))) {
+            log::warn("aux-sync",std::format("paired dump open failed win32={}",GetLastError()));
+            return {};
+        }
+        constexpr size_t recordBytes = sizeof(DumpFrame) + kThumbW*kThumbH +
+            slots*(sizeof(Entry) + maxGridW*maxGridH*sizeof(Motion));
+        for (auto& record : dump->records_) record.reserve(recordBytes);
+        dump->writer_ = std::thread([ptr = dump.get()] { ptr->drain(); });
+        return dump;
+    }
+
+    ~SyncDump() {
+        if (writer_.joinable()) {
+            stopping_.store(true,std::memory_order_release);
+            queued_.release();
+            writer_.join();
+        }
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+
+    void push(const LumaThumb& thumbnail, const CleanSync& sync, uint64_t observedUs, bool reset) {
+        if (finished_ || writeFailed_.load(std::memory_order_relaxed)) return;
+        if (produced_ - consumed_.load(std::memory_order_acquire) == records_.size()) {
+            finished_ = true;
+            log::warn("aux-sync","paired dump stopped at the writer queue limit");
+            return;
+        }
+        DumpFrame header{thumbnail.captureUs,observedUs,0,0,reset};
+        size_t size = sizeof(header) + sizeof(thumbnail.y);
+        for (unsigned i = 0; i < slots; ++i) {
+            const auto& c = sync.candidates[i];
+            if (!c.fresh) continue;
+            const auto bit = uint16_t(1u << i);
+            header.fresh |= bit;
+            if (std::memcmp(&previous_[i],&c.entry,sizeof(Entry)) == 0) continue;
+            header.changed |= bit;
+            size += sizeof(Entry) + (c.entry.bytes/6)*sizeof(Motion);
+        }
+        if (bytes_ + size > dumpByteCap) { finished_ = true; return; }
+        auto& record = records_[produced_ % records_.size()];
+        record.resize(size);
+        auto* out = record.data();
+        const auto append = [&](const void* src, size_t len) { std::memcpy(out,src,len); out += len; };
+        append(&header,sizeof(header));
+        append(thumbnail.y,sizeof(thumbnail.y));
+        for (unsigned i = 0; i < slots; ++i) {
+            if (!(header.changed & (1u << i))) continue;
+            const auto& c = sync.candidates[i];
+            append(&c.entry,sizeof(c.entry));
+            for (unsigned offset = 0; offset < c.entry.bytes; offset += 6) append(c.payload+offset,sizeof(Motion));
+            previous_[i] = c.entry;
+        }
+        bytes_ += size;
+        finished_ = ++produced_ == dumpFrameCap;
+        published_.store(produced_,std::memory_order_release);
+        queued_.release();
+    }
+
+private:
+    bool write(const void* data, DWORD size) {
+        DWORD written = 0;
+        return WriteFile(file_,data,size,&written,nullptr) && written == size;
+    }
+
+    void drain() {
+        unsigned consumed = 0;
+        for (;;) {
+            queued_.acquire();
+            const bool stopping = stopping_.load(std::memory_order_acquire);
+            if (consumed == published_.load(std::memory_order_acquire)) {
+                if (stopping) return;
+                continue;
+            }
+            const auto& record = records_[consumed % records_.size()];
+            if (!writeFailed_.load(std::memory_order_relaxed) && !write(record.data(),DWORD(record.size()))) {
+                writeFailed_.store(true,std::memory_order_relaxed);
+                log::warn("aux-sync",std::format("paired dump write failed win32={}",GetLastError()));
+            }
+            consumed_.store(++consumed,std::memory_order_release);
+        }
+    }
+
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    std::array<Entry, slots> previous_{};
+    static constexpr unsigned buffers = 4;
+    std::array<std::vector<uint8_t>, buffers> records_;
+    std::counting_semaphore<buffers+1> queued_{0};
+    std::atomic<unsigned> published_{0}, consumed_{0};
+    std::atomic<bool> stopping_{false}, writeFailed_{false};
+    unsigned produced_ = 0;
+    size_t bytes_ = sizeof(dumpMagic);
+    bool finished_ = false;
+    std::thread writer_;
 };
 
 // Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
@@ -501,6 +719,81 @@ D3D12_RESOURCE_BARRIER change(ID3D12Resource* res, D3D12_RESOURCE_STATES from, D
 }
 } // namespace
 
+bool replaySyncDump(const wchar_t* path, SyncReplayStats& result) {
+    result = {};
+    std::ifstream file(std::filesystem::path(path),std::ios::binary);
+    char magic[sizeof(dumpMagic)];
+    if (!file.read(magic,sizeof(magic)) || std::memcmp(magic,dumpMagic,sizeof(magic)) != 0) return false;
+    const auto read = [&](void* data, size_t size) {
+        return bool(file.read(static_cast<char*>(data),static_cast<std::streamsize>(size)));
+    };
+    CleanSync sync;
+    sync.prepare();
+    std::vector<uint8_t> motion(maxGridW*maxGridH*sizeof(Motion));
+    std::vector<double> leads, jitter;
+    unsigned frames = 0, cutAt = 0;
+    while (file.peek() != EOF) {
+        DumpFrame header;
+        LumaThumb thumb{};
+        if (++frames > dumpFrameCap || !read(&header,sizeof(header)) || !read(thumb.y,sizeof(thumb.y)) ||
+            (header.changed & ~header.fresh) || header.reset > 1) return false;
+        thumb.captureUs = header.captureUs;
+        thumb.valid = true;
+        if (header.reset) sync.reset();
+        for (unsigned i = 0; i < slots; ++i) {
+            auto& c = sync.candidates[i];
+            const auto bit = 1u << i;
+            c.fresh = (header.fresh & bit) != 0;
+            if (header.changed & bit) {
+                if (!read(&c.entry,sizeof(c.entry)) || !validEntry(c.entry,header.observedUs)) return false;
+                const auto cells = c.entry.bytes/6;
+                if (!read(motion.data(),cells*sizeof(Motion))) return false;
+                for (unsigned n = 0; n < cells; ++n)
+                    std::memcpy(c.payload + n*6,motion.data() + n*sizeof(Motion),sizeof(Motion));
+                c.sanityKnown = c.sanityRejected = false;
+            }
+            if (c.fresh && (!validEntry(c.entry,header.observedUs) || c.entry.frame % slots != i)) return false;
+        }
+        if (file.tellg() > static_cast<std::streamoff>(dumpByteCap)) return false;
+        const auto prior = sync.stats.learnedLeadMs;
+        const bool learned = sync.stats.hasLearnedLead;
+        const auto matched = sync.stats.matched;
+        sync.match(thumb);
+        sync.previous = thumb;
+        if (sync.streamChanged) cutAt = 0;
+        switch (sync.stats.state) {
+        case SyncState::Locked: ++result.locked; break;
+        case SyncState::Coast: ++result.coast; break;
+        case SyncState::Search: ++result.search; break;
+        }
+        if (sync.cut) {
+            ++result.cuts;
+            cutAt = frames;
+        }
+        if (sync.stats.matched != matched) {
+            leads.push_back(sync.stats.leadMs);
+            if (learned && sync.stats.state == SyncState::Locked) jitter.push_back(std::abs(sync.stats.leadMs - prior));
+            if (cutAt) {
+                ++result.recoveredCuts;
+                result.maxRecoveryFrames = std::max(result.maxRecoveryFrames,frames-cutAt);
+                cutAt = 0;
+            }
+        }
+    }
+    const auto percentile = [](std::vector<double>& values, size_t pct) {
+        if (values.empty()) return 0.0;
+        std::sort(values.begin(),values.end());
+        return values[(values.size()*pct+99)/100-1];
+    };
+    result.unresolvedCuts = result.cuts - result.recoveredCuts;
+    result.leadP50Ms = percentile(leads,50);
+    result.leadP99Ms = percentile(leads,99);
+    result.jitterP50Ms = percentile(jitter,50);
+    result.jitterP99Ms = percentile(jitter,99);
+    result.sync = sync.stats;
+    return frames && !file.bad();
+}
+
 struct Input::Impl {
     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
     std::wstring mapName, lockName;
@@ -518,6 +811,8 @@ struct Input::Impl {
     Entry meta{};
     unsigned mvHoldPairsRemaining = 0;
     CleanSync sync;
+    std::unique_ptr<SyncDump> dump = SyncDump::open();
+    bool dumpReset = false;
     std::array<unsigned,3> warnedMapping{};
     std::array<unsigned,5> warnedExtent{};
     Mode configured = readMode();
@@ -542,7 +837,7 @@ struct Input::Impl {
     bool connect(ULONGLONG now, unsigned captureW, unsigned captureH, uint32_t stream) {
         if (view) return true;
         if (now < retryAt) return false;
-        retryAt = now + 250;
+        retryAt = now + 250'000;
         if (!mutex) mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE,FALSE,lockName.c_str());
         if (!mapping) mapping = OpenFileMappingW(FILE_MAP_READ,FALSE,mapName.c_str());
         if (mutex && mapping) {
@@ -709,14 +1004,18 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
         p.mvHoldPairsRemaining = 0;
         p.invalidateOutputs();
     }
-    if (reset) p.sync.reset();
+    if (reset) {
+        p.sync.reset();
+        p.dumpReset = true;
+    }
     if (!p.fg.unpack || parity > 1) return {};
     // If a discarded list never reached submitted(), its outputs are not ready.
     p.fgRecorded[parity] = p.nrRecorded[parity] = false;
-    const auto now = GetTickCount64();
+    const auto now = qpcUs();
     if (current || !thumbnail || !thumbnail->valid) {
         if (current && p.sync.previous.valid) {
             p.sync.reset();
+            p.dumpReset = true;
             p.mvHoldPairsRemaining = 0;
             p.invalidateOutputs();
         }
@@ -747,6 +1046,10 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     } else {
         for (auto& c : p.sync.candidates) c.fresh = false;
     }
+    if (p.dump) {
+        p.dump->push(*thumbnail,p.sync,now,p.dumpReset);
+        p.dumpReset = false;
+    }
     auto* candidate = p.sync.match(*thumbnail);
     p.sync.previous = *thumbnail;
     if (p.sync.streamChanged || p.sync.cut) {
@@ -766,6 +1069,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     }
 
     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
+    if (p.sync.depthOnly) result.mvValid = false;
     if (!result.mvValid) ++p.sync.stats.mvFallback;
     return result;
 }

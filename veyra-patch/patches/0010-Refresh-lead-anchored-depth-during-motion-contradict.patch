@@ -1,0 +1,127 @@
+From 227536e167a2b49891e3a1bf124abbf273b4ab45 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sun, 6 Dec 2026 02:37:36 +0800
+Subject: [PATCH 10/10] Refresh lead-anchored depth during motion
+ contradictions
+
+---
+ src/pipeline/AuxGuidance.cpp                | 10 +++++-----
+ tests/integration/GuidanceProviderTests.cpp | 20 ++++++++++++++------
+ 2 files changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index fce3c5b..c368d77 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -288,6 +288,7 @@ struct CleanSync {
+ 
+     void reset() {
+         search();
++        postCut = false;
+         previous.valid = false;
+     }
+ 
+@@ -380,7 +381,7 @@ struct CleanSync {
+         stats.match = {stream, c.entry.frame};
+         expectedFrame = c.entry.frame + 1;
+         stats.leadMs = lead(c,current);
+-        if (stats.hasLearnedLead && !rebaseLead) {
++        if (stats.hasLearnedLead && !rebaseLead && state == SyncState::Locked) {
+             leadErrors[nextLeadError++ % leadErrors.size()] = std::abs(stats.leadMs - stats.learnedLeadMs);
+             stats.leadJitterMs = *std::max_element(leadErrors.begin(),leadErrors.end());
+         }
+@@ -451,13 +452,12 @@ struct CleanSync {
+             }
+ 
+             Candidate* best = nullptr;
+-            float bestScore = INFINITY, priorScore = INFINITY;
++            float bestScore = INFINITY;
+             for (auto& c : candidates) {
+                 if (still || std::abs(int64_t(c.entry.frame) - expected) > 2 || !eligible(c)) continue;
+                 if (&c != e && !withinLead(c,current)) continue;
+                 const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
+                 if (&c == e) stats.rhoExpected = score;
+-                if (&c == prior) priorScore = score;
+                 if (score < bestScore || (score == bestScore && &c == e)) { bestScore = score; best = &c; }
+             }
+             if (best) stats.rhoBest = bestScore;
+@@ -502,7 +502,7 @@ struct CleanSync {
+             });
+             if (!hitch) ++expectedFrame;
+             if (prior && !hitch) stats.state = SyncState::Coast;
+-            if (!clear && prior && priorScore <= lockThreshold) {
++            if (!clear && prior && !still) {
+                 if (cutBefore(prior->entry.frame)) return nullptr;
+                 // Timing keeps depth anchored while the visual lane waits for
+                 // evidence. This does not commit a new frame offset or learn lead.
+@@ -772,7 +772,7 @@ bool replaySyncDump(const wchar_t* path, SyncReplayStats& result) {
+         }
+         if (sync.stats.matched != matched) {
+             leads.push_back(sync.stats.leadMs);
+-            if (learned) jitter.push_back(std::abs(sync.stats.leadMs - prior));
++            if (learned && sync.stats.state == SyncState::Locked) jitter.push_back(std::abs(sync.stats.leadMs - prior));
+             if (cutAt) {
+                 ++result.recoveredCuts;
+                 result.maxRecoveryFrames = std::max(result.maxRecoveryFrames,frames-cutAt);
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 3b655ac..181af4f 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -454,14 +454,15 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+         hold &= s.depthValid && !s.mvValid && s.mvHoldActive;
+     }
+     check("aux-sync: ten-pair MV hold then recovery keeps depth", hold && moving(3,3).mvValid && input.syncStats().slips == 0);
++    const auto freshDepthOnly = [](const aux::Selection& s) { return s.depthValid && !s.mvValid && !s.reusePreviousDepth; };
+     const auto holdsBeforeContradiction = input.syncStats().depthHoldCount;
+     const auto fail0 = moving(-9,9);
+-    const bool firstMiss = held(fail0) && input.syncStats().state == Coast;
++    const bool firstMiss = freshDepthOnly(fail0) && input.syncStats().rhoBest > .85f && input.syncStats().state == Coast;
+     const auto fail1 = moving(-10,10);
+     const auto fail2 = moving(-17,17);
+-    check("aux-sync: contradictions without a clear winner hold depth and preserve lead",firstMiss && held(fail1) &&
+-          held(fail2) && input.syncStats().state == Coast && input.syncStats().slips == 0 &&
+-          input.syncStats().depthHoldCount == holdsBeforeContradiction + 3 && input.syncStats().hasLearnedLead &&
++    check("aux-sync: contradictions without a clear winner refresh depth and preserve lead",firstMiss && freshDepthOnly(fail1) &&
++          freshDepthOnly(fail2) && input.syncStats().state == Coast && input.syncStats().slips == 0 &&
++          input.syncStats().depthHoldCount == holdsBeforeContradiction && input.syncStats().hasLearnedLead &&
+           std::abs(input.syncStats().learnedLeadMs-40) < .001);
+     (void)sample(0,{},true);
+ 
+@@ -485,6 +486,11 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     const auto cut = moving(0,0,aux::FLAG_CUT);
+     check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
+     check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);
++    const auto cutBeforeReset = moving(0,0,aux::FLAG_CUT);
++    (void)sample(0,{},true);
++    const auto firstAfterReset = moving(8,8);
++    check("aux-sync: graph reset clears the post-cut acquisition shortcut", cutBeforeReset.cut &&
++          !firstAfterReset.depthValid && input.syncStats().state == Search && moving(9,9).mvValid);
+ 
+     const auto after400 = veyra::pipeline::aux::qpcUs();
+     publish(2,0,after400-401'000);
+@@ -575,7 +581,7 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
+         ++frame;
+         const auto s = picture(i == 0 ? 1 : i == 1 ? 2 : -2,false,(i+1)%2);
+         contradiction &= stats.r0 > .004f && stats.r0 < .015f && stats.rhoExpected-stats.rhoBest >= .15f &&
+-            !s.mvValid && s.depthValid && s.reusePreviousDepth && stats.state == aux::SyncState::Coast;
++            !s.mvValid && s.depthValid && !s.reusePreviousDepth && stats.state == aux::SyncState::Coast;
+     }
+     std::printf("aux-sync: low-motion contradiction R0=%.5f rhoE=%.3f rhoBest=%.3f slips=%llu\n",
+                 stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<unsigned long long>(stats.slips));
+@@ -726,10 +732,12 @@ void testLeadPriorAndReplay(gfx::D3D12DeviceContext& ctx) {
+         const auto menu = f.capture(6,0);
+         check("aux-sync: a still post-cut picture rejects median MV at two pixels",firstCut.cut && !firstCut.depthValid &&
+               !menu.depthValid && f.input.syncStats().state == Search);
+-        f.publish(7,31);
++        f.publish(7,31,0,51'400);
+         const auto still = f.capture(7,0);
+         check("aux-sync: still post-cut recovery uses the learned QPC lead",still.mvValid && f.input.syncStats().state == Coast &&
+               f.input.syncStats().match.frame == 7 && std::abs(f.input.syncStats().learnedLeadMs-31.4) < .001);
++        check("aux-sync: static timing deviation is excluded from live jitter",still.mvValid &&
++              std::abs(f.input.syncStats().leadMs-51.4) < .001 && f.input.syncStats().leadJitterMs < .001);
+         f.publish(8,0,aux::FLAG_CUT);
+         const auto secondCut = f.capture(8,0);
+         f.publish(9,224);
+-- 
+2.55.0.windows.5
+

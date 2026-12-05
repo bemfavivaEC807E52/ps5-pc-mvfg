@@ -20,6 +20,7 @@ HEADER = META.size + PART.size
 CHUNK = 1140                 # a multiple of six; UDP payload is 1200 bytes
 CELL = struct.Struct("<hhH")  # +X right, +Y down; B -> A in render pixels x16
 ENTRY = struct.Struct("<4sIIIQ6HffQIII")
+MAILBOX_MAGIC = b"VGM2"
 SLOTS = 16
 ASSEMBLY_SLOTS = 4  # bound incomplete UDP frames independently of mailbox history
 MAX_W, MAX_H = 320, 180
@@ -43,8 +44,10 @@ def max_vga2_payload(gw, gh):
 def _load_vga2():
     if os.name != "nt":
         return None
+    override = os.environ.get("VEYRA_VGA2_DLL")
+    path = Path(override) if override else Path(__file__).with_name("vga2_decode.dll")
     try:
-        dll = ctypes.CDLL(str(Path(__file__).resolve().with_name("vga2_decode.dll")))
+        dll = ctypes.CDLL(str(path.resolve()))
         dll.vga2_decode_strips.argtypes = [
             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
             ctypes.c_void_p, ctypes.c_size_t,
@@ -355,18 +358,30 @@ class Mailbox:
             raise OSError("Veyra shared memory requires Windows")
         from ctypes import wintypes as w
         self.win = ctypes.WinDLL("kernel32", use_last_error=True)
+        qpc_arg = [ctypes.POINTER(ctypes.c_int64)]
         for name, args, ret in [
             ("CreateMutexW",[w.LPVOID,w.BOOL,w.LPCWSTR],w.HANDLE),
             ("ReleaseMutex",[w.HANDLE],w.BOOL),("WaitForSingleObject",[w.HANDLE,w.DWORD],w.DWORD),
-            ("CloseHandle",[w.HANDLE],w.BOOL),("GetTickCount64",[],ctypes.c_uint64)]:
+            ("CloseHandle",[w.HANDLE],w.BOOL),
+            ("QueryPerformanceCounter",qpc_arg,w.BOOL),("QueryPerformanceFrequency",qpc_arg,w.BOOL)]:
             api = getattr(self.win,name)
             api.argtypes, api.restype = args, ret
+        frequency = ctypes.c_int64()
+        if not self.win.QueryPerformanceFrequency(ctypes.byref(frequency)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._qpc_frequency = frequency.value
         self.lock = self.win.CreateMutexW(None,False,channel+".Lock")
         if not self.lock:
             raise ctypes.WinError(ctypes.get_last_error())
         self.mem = mmap.mmap(-1, SLOTS*SLOT_BYTES, tagname=channel+".Frames")
         self.published = self.busy = 0
         self.latest = [None]*SLOTS
+
+    def qpc_us(self):
+        counter = ctypes.c_int64()
+        if not self.win.QueryPerformanceCounter(ctypes.byref(counter)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return (counter.value * 1_000_000) // self._qpc_frequency
 
     def publish(self, f, data):
         slot = f.frame % SLOTS
@@ -375,8 +390,8 @@ class Mailbox:
             return False
         if len(data) != f.size or not f.valid():
             return False
-        now = self.win.GetTickCount64()
-        entry = ENTRY.pack(b"VGM1", f.stream, f.frame, f.previous, f.source_us,
+        now = self.qpc_us()
+        entry = ENTRY.pack(MAILBOX_MAGIC, f.stream, f.frame, f.previous, f.source_us,
                            f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
                            f.near_m,f.fov_y,now,f.flags,len(data),0)
         lockstate = self.win.WaitForSingleObject(self.lock, 5)

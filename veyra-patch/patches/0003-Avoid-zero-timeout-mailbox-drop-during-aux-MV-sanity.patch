@@ -1,7 +1,8 @@
 From ecc87b0536aa4a00c574c5028b812f52989ec7f1 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 08:23:39 +0800
-Subject: [PATCH 3/8] Avoid zero-timeout mailbox drop during aux MV sanity scan
+Subject: [PATCH 03/10] Avoid zero-timeout mailbox drop during aux MV sanity
+ scan
 
 ---
  tools/aux_guidance/bridge.py | 2 +-

@@ -9,7 +9,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "veyra/gfx/D3D12DeviceContext.h"
@@ -131,15 +135,15 @@ void testAuxSelection(gfx::D3D12DeviceContext& ctx) {
         box.view = static_cast<uint8_t*>(MapViewOfFile(box.mapping, FILE_MAP_WRITE, 0, 0, mappingBytes));
     aux::Input input(channel.c_str());
     const bool ready = box.lock && box.view && input.initialize(ctx.device(), width, height);
-    check("aux:isolated VGM1 mailbox and GPU upload", ready);
+    check("aux:isolated VGM2 mailbox and GPU upload", ready);
     if (!ready) return;
 
     unsigned stream = 7, frame = 0;
     const auto publish = [&](uint32_t flags = 0, unsigned count = 0, int16_t mv = 0,
-                             bool reset = false, uint32_t reserved = 0) {
+                             bool reset = false, uint32_t reserved = 0, char version = '2') {
         ++frame;
-        const aux::Entry entry{{'V', 'G', 'M', '1'}, stream, frame, frame - 1, frame * 25000ull,
-            width, height, width, height, gridW, gridH, .05f, 1.15f, GetTickCount64(),
+        const aux::Entry entry{{'V', 'G', 'M', version}, stream, frame, frame - 1, frame * 25000ull,
+            width, height, width, height, gridW, gridH, .05f, 1.15f, veyra::pipeline::aux::qpcUs(),
             flags, gridW * gridH * 6, reserved};
         auto* slot = box.view + (frame % aux::slots) * aux::slotBytes;
         std::memcpy(slot, &entry, sizeof(entry));
@@ -216,6 +220,7 @@ void testAuxSelection(gfx::D3D12DeviceContext& ctx) {
     check("aux:cut overrides MV invalid", rejected(publish(aux::FLAG_CUT | aux::FLAG_MV_INVALID)));
     check("aux:unknown flag rejects both inputs", rejected(publish(4)));
     check("aux:nonzero reserved rejects both inputs", rejected(publish(0, 0, 0, false, 1)));
+    check("aux:VGM1 is rejected even with a fresh QPC timestamp", rejected(publish(0,0,0,false,0,'1')));
     (void)publish(aux::FLAG_MV_INVALID);
     check("aux:reset clears hold and seeds FG", rejected(publish(0, 0, 0, true)) && clean(publish()));
     (void)publish(aux::FLAG_MV_INVALID);
@@ -253,9 +258,9 @@ struct AuxMailbox {
 
     void publish(uint16_t w, uint16_t h, uint16_t rw, uint16_t rh, uint16_t gw, uint16_t gh,
                  uint32_t stream, uint32_t frame, uint32_t flags, const std::vector<AuxCell>& cells,
-                 uint64_t received = GetTickCount64()) {
+                 uint64_t received = veyra::pipeline::aux::qpcUs()) {
         const uint32_t bytes = uint32_t(cells.size()*sizeof(AuxCell));
-        const aux::Entry e{{'V','G','M','1'}, stream, frame, frame-1, 25000ull*frame,
+        const aux::Entry e{{'V','G','M','2'}, stream, frame, frame-1, 25000ull*frame,
                            rw, rh, w, h, gw, gh, .05f, 1.1f, received, flags, bytes, 0};
         auto* slot = view + (frame % aux::slots)*aux::slotBytes;
         std::memcpy(slot, &e, sizeof(e));
@@ -332,26 +337,26 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
     };
     unsigned position = 0;
     uint32_t stream = 31, frame = 0;
-    const uint64_t captureMs = GetTickCount64();
+    const uint64_t captureUs = veyra::pipeline::aux::qpcUs();
     std::vector<AuxCell> cells(gw*gh);
     const auto publish = [&](int delta, uint32_t flags, uint64_t received = 0) {
         ++frame;
         const auto q4 = int16_t(std::lround(double(delta)*16*rw/aux::kThumbW));
         std::fill(cells.begin(), cells.end(), AuxCell{q4, 0, 16384});
-        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureMs-40);
+        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureUs-40'000);
     };
     const auto sample = [&](unsigned dx, aux::Marker marker = {}, bool reset = false, unsigned lumaBias = 0) {
         position += dx;
         aux::LumaThumb t{};
         t.valid = true;
-        t.captureMs = captureMs;
+        t.captureUs = captureUs;
         for (unsigned y = 0; y < aux::kThumbH; ++y)
             for (unsigned x = 0; x < aux::kThumbW; ++x)
                 t.y[y*aux::kThumbW+x] = uint8_t(std::min(255u,unsigned(texture(x+position,y))+lumaBias));
         return input.select(marker,w,h,reset,frame%2,&t);
     };
     const auto moving = [&](int mv, unsigned dx, uint32_t flags = 0) {
-        publish(mv,flags,captureMs-40);
+        publish(mv,flags,captureUs-40'000);
         return sample(dx);
     };
     using enum aux::SyncState;
@@ -380,9 +385,9 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
     check("aux-sync: exact repeats with moving sideband keep the same expectation",repeat0 && repeat1 &&
           input.syncStats().match.frame == beforeRepeat && input.syncStats().slips == 0 && sample(9).mvValid);
     check("aux-sync: static expected entry coasts", moving(0,0).mvValid && input.syncStats().state == Coast);
-    publish(0,0); // Dedup kept no capture for this static sideband frame.
-    check("aux-sync: advances across a fresh static gap", moving(5,5).mvValid &&
-          input.syncStats().state == Locked && input.syncStats().match.frame == frame);
+    publish(0,0,captureUs-65'000); // No distinct capture at the older timing.
+    check("aux-sync: still capture re-anchors across a static gap to the closer lead", moving(0,0).mvValid &&
+          input.syncStats().state == Coast && input.syncStats().match.frame == frame);
     const auto held = [](const aux::Selection& s) {
         return s.depthValid && !s.mvValid && s.reusePreviousDepth && !s.mvHoldActive;
     };
@@ -392,10 +397,10 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
     const auto beforeHitch = input.syncStats().match.frame;
     bool hitchHold = true;
     for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
-    publish(17,0,captureMs-40);
+    publish(17,0,captureUs-40'000);
     for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
-    check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame or misses",hitchHold &&
-          input.syncStats().state == Locked && input.syncStats().slips == 0 && input.syncStats().depthHoldCount == 8 &&
+    check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame",hitchHold &&
+          input.syncStats().state == Coast && input.syncStats().slips == 0 && input.syncStats().depthHoldCount == 8 &&
           sample(17).mvValid && input.syncStats().match.frame == frame);
 
     const auto holdsBeforeLoss = input.syncStats().depthHoldCount;
@@ -449,15 +454,17 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
         hold &= s.depthValid && !s.mvValid && s.mvHoldActive;
     }
     check("aux-sync: ten-pair MV hold then recovery keeps depth", hold && moving(3,3).mvValid && input.syncStats().slips == 0);
+    const auto freshDepthOnly = [](const aux::Selection& s) { return s.depthValid && !s.mvValid && !s.reusePreviousDepth; };
     const auto holdsBeforeContradiction = input.syncStats().depthHoldCount;
     const auto fail0 = moving(-9,9);
-    const bool firstMiss = held(fail0) && input.syncStats().state == Locked;
+    const bool firstMiss = freshDepthOnly(fail0) && input.syncStats().rhoBest > .85f && input.syncStats().state == Coast;
     const auto fail1 = moving(-10,10);
     const auto fail2 = moving(-17,17);
-    check("aux-sync: third contradiction drops depth and preserves learned lead",firstMiss && held(fail1) &&
-          !fail2.depthValid && input.syncStats().state == Search && input.syncStats().slips == 1 &&
-          input.syncStats().depthHoldCount == holdsBeforeContradiction + 2 && input.syncStats().hasLearnedLead &&
+    check("aux-sync: contradictions without a clear winner refresh depth and preserve lead",firstMiss && freshDepthOnly(fail1) &&
+          freshDepthOnly(fail2) && input.syncStats().state == Coast && input.syncStats().slips == 0 &&
+          input.syncStats().depthHoldCount == holdsBeforeContradiction && input.syncStats().hasLearnedLead &&
           std::abs(input.syncStats().learnedLeadMs-40) < .001);
+    (void)sample(0,{},true);
 
     const auto distract = [&](int dx, uint32_t flags, uint32_t otherFrame, uint64_t received) {
         const auto q4 = int16_t(std::lround(double(dx)*16*rw/aux::kThumbW));
@@ -465,24 +472,28 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
         box.publish(w,h,rw,rh,gw,gh,stream,otherFrame,flags,cells,received);
     };
     // Identical vectors outside the warm window would tie both residuals.
-    distract(11,0,frame+9,captureMs-175);
+    distract(11,0,frame+9,captureUs-175'000);
     const uint32_t futureCut = frame+7;
-    distract(0,aux::FLAG_CUT,futureCut,captureMs);
+    distract(0,aux::FLAG_CUT,futureCut,captureUs);
     const auto relock0 = moving(11,11);
-    distract(12,0,frame+9,captureMs-175);
+    distract(12,0,frame+9,captureUs-175'000);
     const auto relock1 = moving(12,12);
     check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
-          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 1);
+          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
     check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
     // Remove the future-cut fixture before testing exact expected CUT below.
-    distract(0,0,futureCut,captureMs-175);
+    distract(0,0,futureCut,captureUs-175'000);
     const auto cut = moving(0,0,aux::FLAG_CUT);
     check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
-    const bool cutSeed = !moving(2,2).depthValid;
-    check("aux-sync: reacquires beyond the cut",cutSeed && moving(3,3).mvValid);
+    check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);
+    const auto cutBeforeReset = moving(0,0,aux::FLAG_CUT);
+    (void)sample(0,{},true);
+    const auto firstAfterReset = moving(8,8);
+    check("aux-sync: graph reset clears the post-cut acquisition shortcut", cutBeforeReset.cut &&
+          !firstAfterReset.depthValid && input.syncStats().state == Search && moving(9,9).mvValid);
 
-    const auto after400 = GetTickCount64();
-    publish(2,0,after400-401);
+    const auto after400 = veyra::pipeline::aux::qpcUs();
+    publish(2,0,after400-401'000);
     check("aux-sync: stale entry cannot be selected", !sample(2).depthValid);
     const bool outageReady = moving(6,6).mvValid && submitAuxDepth(ctx,input,frame%2);
     const auto holdsBeforeOutage = input.syncStats().depthHoldCount;
@@ -499,9 +510,9 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
     ++stream;
     publish(1,0);
     check("aux-sync: optical marker still seeds before pairing", !sample(1,{stream,frame}).depthValid);
-    publish(1,0,GetTickCount64()-375);
+    publish(1,0,veyra::pipeline::aux::qpcUs()-375'000);
     check("aux-sync: optical identity takes precedence and accepts 375 ms", sample(1,{stream,frame}).mvValid);
-    publish(1,0,GetTickCount64()-401);
+    publish(1,0,veyra::pipeline::aux::qpcUs()-401'000);
     check("aux-sync: optical identity rejects after 400 ms", !sample(1,{stream,frame}).depthValid);
 }
 
@@ -511,14 +522,14 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
     const bool ready = box.view && input.initialize(ctx.device(),320,180);
     check("aux-sync: low-motion fixture initializes",ready);
     if (!ready) return;
-    const uint64_t now = GetTickCount64();
+    const uint64_t now = veyra::pipeline::aux::qpcUs();
     int shift = 0;
-    unsigned frame = 0, stream = 1, lead = 40;
+    unsigned frame = 0, stream = 1, lead = 40'000;
     const auto picture = [&](int step, bool reset = false, unsigned flicker = 0) {
         shift += step;
         aux::LumaThumb t{};
         t.valid = true;
-        t.captureMs = now;
+        t.captureUs = now;
         for (unsigned y = 0; y < aux::kThumbH; ++y)
             for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift+flicker*(y%2));
         return input.select({},320,180,reset,frame%2,&t);
@@ -535,15 +546,15 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
     (void)pair(9,288);
     const auto lock = pair(12,384);
     const auto& stats = input.syncStats();
-    lead = 60;
+    lead = 60'400;
     const auto shimmer = pair(1,-7,1); // R0 = 1.5/255, rho = (1.5 + 7/32)/1.5.
-    std::printf("aux-sync: low-motion shimmer R0=%.5f rhoE=%.3f rhoBest=%.3f lead=%lld ms\n",
-                stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<long long>(stats.leadMs));
+    std::printf("aux-sync: low-motion shimmer R0=%.5f rhoE=%.3f rhoBest=%.3f lead=%.1f ms\n",
+                stats.r0,stats.rhoExpected,stats.rhoBest,stats.leadMs);
     check("aux-sync: best expected frame stays locked through low-motion shimmer",lock.mvValid && shimmer.mvValid &&
           std::abs(stats.r0-.006f) < .0002f && std::abs(stats.rhoExpected-1.15f) < .01f &&
           stats.rhoExpected == stats.rhoBest && stats.state == aux::SyncState::Locked &&
-          stats.leadMs == 60 && stats.learnedLeadMs == 40.0 && stats.slips == 0);
-    lead = 40;
+          std::abs(stats.leadMs-60.4) < .001 && std::abs(stats.leadJitterMs-20.4) < .001 && stats.learnedLeadMs == 40.0 && stats.slips == 0);
+    lead = 40'000;
     const auto low = pair(2,8,1); // Two 8-bit codes R0, one quarter thumbnail pixel of warp.
     std::printf("aux-sync: adaptive low motion R0=%.5f rhoE=%.3f learnedLead=%.1f ms\n",
                 stats.r0,stats.rhoExpected,stats.learnedLeadMs);
@@ -555,7 +566,7 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
     const auto reset = picture(0,true);
     check("aux-sync: graph history reset retains the current stream's lead",!reset.depthValid &&
           stats.state == aux::SyncState::Search && stats.hasLearnedLead && stats.learnedLeadMs == 40.0);
-    lead = 150;
+    lead = 150'000;
     const auto first = pair(7,224);
     const auto second = pair(10,320);
     check("aux-sync: full-mailbox warm lock immediately rebases the lead",!first.depthValid && second.mvValid &&
@@ -570,16 +581,195 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
         ++frame;
         const auto s = picture(i == 0 ? 1 : i == 1 ? 2 : -2,false,(i+1)%2);
         contradiction &= stats.r0 > .004f && stats.r0 < .015f && stats.rhoExpected-stats.rhoBest >= .15f &&
-            !s.mvValid && (i < 2 ? s.depthValid && s.reusePreviousDepth && stats.state == aux::SyncState::Locked :
-                                    !s.depthValid && stats.state == aux::SyncState::Search);
+            !s.mvValid && s.depthValid && !s.reusePreviousDepth && stats.state == aux::SyncState::Coast;
     }
     std::printf("aux-sync: low-motion contradiction R0=%.5f rhoE=%.3f rhoBest=%.3f slips=%llu\n",
                 stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<unsigned long long>(stats.slips));
-    check("aux-sync: a stronger low-motion candidate still causes a slip after three contradictions",contradiction && stats.slips == 1);
+    check("aux-sync: low-motion contradictions cannot change phase",contradiction && stats.slips == 0 && stats.clear == 0);
     ++stream;
-    lead = 40;
+    lead = 40'000;
     check("aux-sync: only a new stream clears learned timing",!pair(9,288).depthValid &&
           stats.state == aux::SyncState::Search && !stats.hasLearnedLead && stats.learnedLeadMs == 0.0);
+}
+
+struct TimedSyncFixture {
+    AuxMailbox box;
+    aux::Input input;
+    uint64_t baseUs = 0;
+    unsigned position = 0;
+    uint32_t stream = 61;
+    bool paced = false;
+    static constexpr uint64_t leadUs = 31'400, periodUs = 25'000;
+
+    explicit TimedSyncFixture(const wchar_t* name) : box(name), input(box.channel.c_str()) {}
+
+    bool initialize(gfx::D3D12DeviceContext& ctx) {
+        const bool ok = box.view && input.initialize(ctx.device(),320,180);
+        baseUs = aux::qpcUs() - (paced ? 100'000 : 320'000);
+        return ok;
+    }
+
+    void publish(unsigned frame, int16_t q4, uint32_t flags = 0, uint64_t timingUs = leadUs) {
+        box.publish(320,180,320,180,8,4,stream,frame,flags,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),
+                    baseUs+frame*periodUs-timingUs);
+    }
+
+    aux::Selection capture(unsigned frame, unsigned dx) {
+        // The dump worker consumes at capture cadence. A zero-interval burst
+        // deliberately reaches its queue cap before the writer is scheduled.
+        if (paced) Sleep(DWORD(periodUs/1000));
+        position += dx;
+        aux::LumaThumb thumb{};
+        thumb.valid = true;
+        thumb.captureUs = baseUs + frame*periodUs;
+        for (unsigned y = 0; y < aux::kThumbH; ++y) {
+            for (unsigned x = 0; x < aux::kThumbW; ++x) {
+                uint32_t n = (x+position)*374761393u + y*668265263u;
+                n = (n ^ (n >> 13)) * 1274126177u;
+                thumb.y[y*aux::kThumbW+x] = uint8_t(n >> 24);
+            }
+        }
+        return input.select({},320,180,false,frame%2,&thumb);
+    }
+
+    static unsigned motion(unsigned frame) { return frame + 2; }
+
+    bool lock() {
+        (void)capture(0,0);
+        aux::Selection last;
+        for (unsigned frame = 1; frame <= 4; ++frame) {
+            publish(frame,int16_t(motion(frame)*32));
+            last = capture(frame,motion(frame));
+        }
+        return last.mvValid && input.syncStats().state == aux::SyncState::Locked;
+    }
+};
+
+void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
+    using enum aux::SyncState;
+    for (const int offset : {-2,-1,1,2}) {
+        const auto label = L"lag-" + std::to_wstring(offset);
+        TimedSyncFixture f(label.c_str());
+        const bool ready = f.initialize(ctx) && f.lock() && submitAuxDepth(ctx,f.input,0);
+        check("aux-lag: active fixture locks and uploads depth",ready);
+        if (!ready) continue;
+        const auto& stats = f.input.syncStats();
+        const auto checkedBefore = stats.checked;
+        bool correct = true;
+        unsigned published = 4;
+        for (unsigned sequence = 5; sequence <= 7; ++sequence) {
+            const auto target = unsigned(int(sequence) + offset);
+            while (published < std::max(sequence,target)) {
+                ++published;
+                f.publish(published,int16_t(f.motion(published)*32));
+            }
+            const auto s = f.capture(sequence,f.motion(target));
+            correct &= stats.r0 >= .015f && stats.rhoExpected-stats.rhoBest >= .15f && s.depthValid && !s.cut;
+            if (sequence < 7) correct &= !s.mvValid && s.reusePreviousDepth && stats.slips == 0 && stats.match.frame == 4;
+            else correct &= s.mvValid && stats.state == Locked && stats.slips == 1 && stats.match.frame == target;
+        }
+        const auto votes = offset == -2 ? stats.minus2 : offset == -1 ? stats.minus1 : offset == 1 ? stats.plus1 : stats.plus2;
+        std::printf("aux-lag: offset=%+d checked=%llu clear=%llu own=%llu votes=%llu slips=%llu\n",offset,
+                    static_cast<unsigned long long>(stats.checked),static_cast<unsigned long long>(stats.clear),
+                    static_cast<unsigned long long>(stats.own),static_cast<unsigned long long>(votes),
+                    static_cast<unsigned long long>(stats.slips));
+        check("aux-lag: three same-direction wins are required to shift phase",correct && votes == 3 &&
+              stats.checked == checkedBefore+3 && stats.clear == 3 && stats.own == 1);
+    }
+
+    TimedSyncFixture f(L"lag-switch");
+    const bool ready = f.initialize(ctx) && f.lock() && submitAuxDepth(ctx,f.input,0);
+    bool alternating = ready;
+    if (ready) {
+        for (unsigned sequence = 5; sequence <= 8; ++sequence) f.publish(sequence,int16_t(f.motion(sequence)*32));
+        const auto ahead = f.capture(5,f.motion(6));
+        const auto behind = f.capture(6,f.motion(5));
+        const auto again = f.capture(7,f.motion(8));
+        const auto& stats = f.input.syncStats();
+        alternating = ahead.reusePreviousDepth && behind.reusePreviousDepth && again.reusePreviousDepth &&
+                      stats.clear == 3 && stats.plus1 == 2 && stats.minus1 == 1 && stats.slips == 0;
+    }
+    check("aux-lag: a direction change breaks the phase streak",alternating);
+
+    TimedSyncFixture gap(L"lag-prior-gap");
+    bool reanchored = gap.initialize(ctx) && gap.lock();
+    if (reanchored) {
+        gap.publish(6,256);
+        const auto depth = gap.capture(5,8);
+        const auto& stats = gap.input.syncStats();
+        reanchored = depth.depthValid && !depth.mvValid && !depth.reusePreviousDepth &&
+                     stats.state == Coast && stats.match.frame == 4 && stats.slips == 0;
+        reanchored = reanchored && gap.capture(6,8).mvValid && stats.state == Locked && stats.match.frame == 6;
+    }
+    check("aux-lag: missing expected entry re-anchors depth without an unverified phase shift",reanchored);
+}
+
+void testLeadPriorAndReplay(gfx::D3D12DeviceContext& ctx) {
+    using enum aux::SyncState;
+    LARGE_INTEGER frequency{}, before{}, after{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    const auto nowUs = aux::qpcUs();
+    QueryPerformanceCounter(&after);
+    const auto toUs = [&](LARGE_INTEGER tick) { return uint64_t(double(tick.QuadPart)*1'000'000/frequency.QuadPart); };
+    check("aux-clock: microseconds are on the shared Windows QPC timeline",frequency.QuadPart >= 1'000'000 &&
+          nowUs+1 >= toUs(before) && nowUs <= toUs(after)+1);
+
+    auto path = std::filesystem::temp_directory_path() / (L"veyra-aux-phase3-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(nowUs) + L".vaux");
+    aux::SyncStats live;
+    {
+        SetEnvironmentVariableW(L"VEYRA_AUX_DUMP",path.c_str());
+        TimedSyncFixture f(L"lead-prior");
+        SetEnvironmentVariableW(L"VEYRA_AUX_DUMP",nullptr);
+        f.paced = true;
+        const bool ready = f.initialize(ctx) && f.lock();
+        check("aux-dump: fixture locks with fractional lead",ready && std::abs(f.input.syncStats().learnedLeadMs-31.4) < .001);
+        if (!ready) return;
+        f.publish(5,0,aux::FLAG_CUT);
+        const auto firstCut = f.capture(5,0);
+        f.publish(6,32);
+        const auto menu = f.capture(6,0);
+        check("aux-sync: a still post-cut picture rejects median MV at two pixels",firstCut.cut && !firstCut.depthValid &&
+              !menu.depthValid && f.input.syncStats().state == Search);
+        f.publish(7,31,0,51'400);
+        const auto still = f.capture(7,0);
+        check("aux-sync: still post-cut recovery uses the learned QPC lead",still.mvValid && f.input.syncStats().state == Coast &&
+              f.input.syncStats().match.frame == 7 && std::abs(f.input.syncStats().learnedLeadMs-31.4) < .001);
+        check("aux-sync: static timing deviation is excluded from live jitter",still.mvValid &&
+              std::abs(f.input.syncStats().leadMs-51.4) < .001 && f.input.syncStats().leadJitterMs < .001);
+        f.publish(8,0,aux::FLAG_CUT);
+        const auto secondCut = f.capture(8,0);
+        f.publish(9,224);
+        const auto moving = f.capture(9,7);
+        check("aux-sync: moving post-cut scene recovers on the first valid pair",secondCut.cut && !secondCut.depthValid &&
+              moving.mvValid && f.input.syncStats().state == Locked);
+        f.publish(10,0,aux::FLAG_CUT);
+        (void)f.capture(10,0);
+        ++f.stream;
+        for (unsigned n = 11; n <= 14; ++n) {
+            const auto dx = n-8;
+            f.publish(n,int16_t(dx*32));
+            (void)f.capture(n,dx);
+        }
+        live = f.input.syncStats();
+    }
+    aux::SyncReplayStats replay;
+    const bool read = aux::replaySyncDump(path.c_str(),replay);
+    check("aux-dump: offline matcher reproduces live state, cuts, lead and counters",read &&
+          replay.locked == 4 && replay.coast == 1 && replay.search == 10 && replay.cuts == 3 &&
+          replay.recoveredCuts == 2 && replay.unresolvedCuts == 1 && replay.maxRecoveryFrames == 2 &&
+          replay.sync.match.stream == live.match.stream && replay.sync.match.frame == live.match.frame &&
+          replay.sync.matched == live.matched && replay.sync.checked == live.checked && replay.sync.own == live.own &&
+          replay.sync.clear == live.clear && std::abs(replay.leadP50Ms-31.4) < .001 && replay.jitterP99Ms < .001);
+    if (read) std::printf("aux-dump: round-trip file=%ls\n",path.c_str());
+    if (read) {
+        auto truncated = path;
+        truncated += L".truncated";
+        std::filesystem::copy_file(path,truncated);
+        std::filesystem::resize_file(truncated,std::filesystem::file_size(truncated)-1);
+        check("aux-dump: truncated records are rejected",!aux::replaySyncDump(truncated.c_str(),replay));
+    }
 }
 
 struct TestCommands {
@@ -867,7 +1057,24 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
 
 } // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 1) {
+        aux::SyncReplayStats replay;
+        if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
+            std::fputs("Expected --replay <valid paired dump>\n",stderr);
+            return 2;
+        }
+        const auto& s = replay.sync;
+        const auto frames = replay.locked + replay.coast + replay.search;
+        std::puts(std::format("frames={} LOCKED={} COAST={} SEARCH={} coverage={:.1f}%",
+            frames,replay.locked,replay.coast,replay.search,100.0*(replay.locked+replay.coast)/frames).c_str());
+        std::puts(std::format("cuts={} recovered={} unresolved={} maxRecoveryFrames={} leadP50Ms={:.3f} leadP99Ms={:.3f} jitterP50Ms={:.3f} jitterP99Ms={:.3f}",
+            replay.cuts,replay.recoveredCuts,replay.unresolvedCuts,replay.maxRecoveryFrames,
+            replay.leadP50Ms,replay.leadP99Ms,replay.jitterP50Ms,replay.jitterP99Ms).c_str());
+        std::puts(std::format("checked={} clear={} own={} minus2={} minus1={} plus1={} plus2={} slips={}",
+            s.checked,s.clear,s.own,s.minus2,s.minus1,s.plus1,s.plus2,s.slips).c_str());
+        return 0;
+    }
     std::printf("guidance-provider: device bootstrap\n");
     gfx::D3D12DeviceContext ctx;
     gfx::DeviceContextDesc desc;
@@ -951,6 +1158,8 @@ int main() {
     testLumaThumb();
     testCleanSync(ctx);
     testNoiseAwareSync(ctx);
+    testLagHysteresis(ctx);
+    testLeadPriorAndReplay(ctx);
     testAuxNrExtentsAndFence(ctx);
     testAuxNrHud(ctx);
     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);

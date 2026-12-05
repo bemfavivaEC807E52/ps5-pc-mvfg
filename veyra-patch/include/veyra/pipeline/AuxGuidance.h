@@ -12,7 +12,7 @@ struct ID3D12Resource;
 namespace veyra::pipeline::aux {
 constexpr unsigned maxGridW = 320, maxGridH = 180, slots = 16;
 constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
-constexpr uint64_t maxAgeMs = 400;
+constexpr uint64_t maxAgeUs = 400'000;
 constexpr uint32_t FLAG_CUT = 0x01u;
 constexpr uint32_t FLAG_MV_INVALID = 0x02u;
 
@@ -28,8 +28,9 @@ constexpr unsigned kThumbW = 160, kThumbH = 90;
 struct LumaThumb {
     uint8_t y[kThumbW * kThumbH];
     bool valid = false;
-    uint64_t captureMs = 0;
+    uint64_t captureUs = 0;
 };
+uint64_t qpcUs();
 bool guidanceEnabled();
 bool nrGuidanceEnabled();
 void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bool p010, LumaThumb& out);
@@ -41,11 +42,12 @@ struct Entry {
     uint64_t sourceUs;
     uint16_t renderW, renderH, displayW, displayH, gridW, gridH;
     float nearM, fovY;
-    uint64_t receivedMs;
+    uint64_t receivedUs;
     uint32_t flags, bytes, reserved;
 };
 #pragma pack(pop)
 static_assert(sizeof(Entry) == 64);
+static_assert(offsetof(Entry, receivedUs) == 44);
 constexpr size_t slotBytes = sizeof(Entry) + maxPayload;
 
 struct Selection {
@@ -65,12 +67,23 @@ enum class SyncState { Search, Locked, Coast };
 struct SyncStats {
     SyncState state = SyncState::Search;
     Marker match{};
-    int64_t leadMs = 0;
-    double learnedLeadMs = 0;
+    double leadMs = 0, learnedLeadMs = 0, leadJitterMs = 0;
     bool hasLearnedLead = false;
     float r0 = 0, rhoExpected = -1, rhoBest = -1;
     uint64_t slips = 0, matched = 0, mvFallback = 0, depthHoldCount = 0;
+    uint64_t checked = 0, clear = 0, own = 0;
+    uint64_t minus2 = 0, minus1 = 0, plus1 = 0, plus2 = 0;
 };
+
+struct SyncReplayStats {
+    SyncStats sync;
+    unsigned locked = 0, coast = 0, search = 0;
+    unsigned cuts = 0, recoveredCuts = 0, unresolvedCuts = 0, maxRecoveryFrames = 0;
+    double leadP50Ms = 0, leadP99Ms = 0, jitterP50Ms = 0, jitterP99Ms = 0;
+};
+
+// Reads the paired observations collected with VEYRA_AUX_DUMP. No GPU required.
+bool replaySyncDump(const wchar_t* path, SyncReplayStats& result);
 
 // The caller holds the supplied textures in NON_PIXEL_SHADER_RESOURCE through record().
 struct FusionInputs {

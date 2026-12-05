@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 import io
 import math
 import mmap
@@ -23,7 +24,7 @@ DATA=CELL.pack(-37,28,5570)*(F.grid_w*F.grid_h)
 
 
 class ProtocolTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "nt", "Windows VGM1 shared memory")
+    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
     def test_mailbox_16_slot_wraparound(self):
         box = Mailbox(rf"Local\VeyraAuxV1.Test.Wrap.{os.getpid()}")
         try:
@@ -36,28 +37,55 @@ class ProtocolTests(unittest.TestCase):
             for n in range(base + 1, base + SLOTS + 1):
                 offset = n % SLOTS * SLOT_BYTES
                 header = ENTRY.unpack_from(box.mem, offset)
-                self.assertEqual(header[:4], (b"VGM1", F.stream, n, n-1))
+                self.assertEqual(header[:4], (b"VGM2", F.stream, n, n-1))
                 self.assertEqual(CELL.unpack_from(box.mem, offset + ENTRY.size), (n, -n, 5570))
             self.assertEqual((box.published, box.busy), (17, 0))
         finally:
             box.close()
 
-    @unittest.skipUnless(os.name == "nt", "Windows VGM1 shared memory")
+    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
     def test_mailbox_400_ms_window(self):
         box = Mailbox(rf"Local\VeyraAuxV1.Test.Retention.{os.getpid()}")
         try:
-            # A deterministic 40 Hz receipt clock makes the inclusive consumer
-            # cut-off test independent of Windows tick granularity.
-            clock = 10000
-            box.win.GetTickCount64 = lambda: clock
+            # A deterministic 40 Hz clock exercises the inclusive 400 ms cut-off.
+            clock = 10_000_000
+            box.qpc_us = lambda: clock
             for n in range(F.frame, F.frame + SLOTS):
                 frame = replace(F, frame=n, previous=n-1, source_us=n*25000)
                 self.assertTrue(box.publish(frame, DATA))
-                clock += 25
+                clock += 25_000
             received = [ENTRY.unpack_from(box.mem, n*SLOT_BYTES)[13] for n in range(SLOTS)]
-            self.assertEqual(sorted(clock - stamp for stamp in received), list(range(25, 401, 25)))
-            self.assertEqual(sum(0 <= clock - stamp <= 400 for stamp in received), 16)
-            self.assertEqual(sum(0 <= clock + 1 - stamp <= 400 for stamp in received), 15)
+            self.assertEqual(sorted(clock - stamp for stamp in received), list(range(25_000, 400_001, 25_000)))
+            self.assertEqual(sum(0 <= clock - stamp <= 400_000 for stamp in received), 16)
+            self.assertEqual(sum(0 <= clock + 1 - stamp <= 400_000 for stamp in received), 15)
+        finally:
+            box.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
+    def test_qpc_microseconds_and_vgm2_layout(self):
+        box = Mailbox(rf"Local\VeyraAuxV1.Test.Qpc.{os.getpid()}")
+        try:
+            start = time.perf_counter_ns() // 1000
+            self.assertTrue(box.publish(F, DATA))
+            end = time.perf_counter_ns() // 1000
+            slot = F.frame % SLOTS * SLOT_BYTES
+            self.assertEqual(ENTRY.size, 64)
+            self.assertEqual(box.mem[slot:slot+4], b"VGM2")
+            received_us, = struct.unpack_from("<Q", box.mem, slot+44)
+            self.assertLessEqual(start, received_us)
+            self.assertLessEqual(received_us, end)
+
+            # Fractional milliseconds survive the same conversion used by publish().
+            base = box._qpc_frequency * 10
+            ticks = base + box._qpc_frequency * 413 // 1_000_000
+
+            def counter(out):
+                ctypes.cast(out, ctypes.POINTER(ctypes.c_int64))[0] = ticks
+                return True
+
+            with patch.object(box.win, "QueryPerformanceCounter", side_effect=counter):
+                self.assertEqual(box.qpc_us(), (ticks * 1_000_000) // box._qpc_frequency)
+                self.assertIn(box.qpc_us() - 10_000_000, (412, 413))
         finally:
             box.close()
 
@@ -142,7 +170,7 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError): convert_dump(a)
 
 
-SNAPSHOT = Path(__file__).resolve().parents[2] / "mvexport" / "snapshots" / "ps5-mvexport-02-670.bin"
+SNAPSHOT = Path(__file__).resolve().parents[3] / "mvexport" / "snapshots" / "ps5-mvexport-02-670.bin"
 
 
 class VGA2Tests(unittest.TestCase):
@@ -290,7 +318,7 @@ class VGA2Tests(unittest.TestCase):
             with mmap.mmap(-1, bridge.SLOTS * SLOT_BYTES, tagname=channel + ".Frames",
                            access=mmap.ACCESS_READ) as reader:
                 header = bridge.ENTRY.unpack_from(reader, start)
-                self.assertEqual(header[:11], (b"VGM1", f.stream, 670, 669, f.source_us, 1984, 1116, 2560, 1440, 320, 180))
+                self.assertEqual(header[:11], (b"VGM2", f.stream, 670, 669, f.source_us, 1984, 1116, 2560, 1440, 320, 180))
                 self.assertAlmostEqual(header[11], f.near_m)
                 self.assertAlmostEqual(header[12], f.fov_y)
                 self.assertGreater(header[13], 0)
@@ -334,7 +362,7 @@ class VGA2Tests(unittest.TestCase):
                     start = frame.frame % bridge.SLOTS * SLOT_BYTES
                     header = bridge.ENTRY.unpack_from(reader, start)
                     self.assertEqual((header[0], header[2], header[14], header[15]),
-                                     (b"VGM1", frame.frame, flag, len(payload)))
+                                     (b"VGM2", frame.frame, flag, len(payload)))
                     start += bridge.ENTRY.size
                     self.assertEqual(reader[start:start+len(payload)], payload)
                 self.assertEqual((box.published, assembly.vga2, box.busy, assembly.expired, assembly.rejected),

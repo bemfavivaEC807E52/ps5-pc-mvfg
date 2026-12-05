@@ -1,7 +1,8 @@
 From 90c373b54658a6f1aebe0813e3d7b77932a53615 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 21:38:34 +0800
-Subject: [PATCH 6/8] Keep auxiliary sync through short losses and guide DLSSNR
+Subject: [PATCH 06/10] Keep auxiliary sync through short losses and guide
+ DLSSNR
 
 ---
  build-aux.ps1                               |   5 +-

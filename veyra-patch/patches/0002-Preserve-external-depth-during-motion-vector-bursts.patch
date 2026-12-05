@@ -1,7 +1,7 @@
 From 758fc7ee1ec1c294424c3604f62d72932b4d65a0 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 08:06:45 +0800
-Subject: [PATCH 2/8] Preserve external depth during motion-vector bursts
+Subject: [PATCH 02/10] Preserve external depth during motion-vector bursts
 
 ---
  include/veyra/pipeline/AuxGuidance.h        |  12 +-

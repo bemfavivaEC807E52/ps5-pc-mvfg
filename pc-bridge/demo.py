@@ -10,7 +10,7 @@ import subprocess
 import time
 import zlib
 
-from bridge import Assembler, Frame, Mailbox, packets, receive_one, stream_owned
+from bridge import Assembler, ENTRY, Frame, MAILBOX_MAGIC, Mailbox, SLOT_BYTES, SLOTS, packets, receive_one, stream_owned
 
 
 def test_live_source(directory,binary):
@@ -88,11 +88,16 @@ def run(args):
                 if mode=="corrupt":
                     altered=bytearray(parts[-1]); altered[-1]^=1; parts[-1]=bytes(altered)
                 published=0
+                started_us=box.qpc_us()
                 for part in parts:
                     tx.sendto(part,rx.getsockname())
                     published+=receive_one(rx,"127.0.0.1",mailbox,box)
                 if published!=(mode=="all"):
                     raise RuntimeError(f"Unexpected reassembly for frame {n}: {published}")
+                if published:
+                    header=ENTRY.unpack_from(box.mem,n%SLOTS*SLOT_BYTES)
+                    if header[0]!=MAILBOX_MAGIC or not started_us<=header[13]<=box.qpc_us():
+                        raise RuntimeError(f"Invalid VGM2 receipt timestamp for frame {n}")
             count=0
             def check(n, action, want, reason):
                 nonlocal count

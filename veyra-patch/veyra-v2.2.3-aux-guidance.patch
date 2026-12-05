@@ -240,10 +240,10 @@ index aba674c..066195a 100644
      // Queries FrameGeneration capability through NVSDK_NGX_GetCapabilityParameters.
 diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
 new file mode 100644
-index 0000000..b8053f1
+index 0000000..0ea8b35
 --- /dev/null
 +++ b/include/veyra/pipeline/AuxGuidance.h
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,123 @@
 +#pragma once
 +// External motion and depth, synchronized to captured pictures.
 +#include <cstddef>
@@ -258,7 +258,7 @@ index 0000000..b8053f1
 +namespace veyra::pipeline::aux {
 +constexpr unsigned maxGridW = 320, maxGridH = 180, slots = 16;
 +constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
-+constexpr uint64_t maxAgeMs = 400;
++constexpr uint64_t maxAgeUs = 400'000;
 +constexpr uint32_t FLAG_CUT = 0x01u;
 +constexpr uint32_t FLAG_MV_INVALID = 0x02u;
 +
@@ -274,8 +274,9 @@ index 0000000..b8053f1
 +struct LumaThumb {
 +    uint8_t y[kThumbW * kThumbH];
 +    bool valid = false;
-+    uint64_t captureMs = 0;
++    uint64_t captureUs = 0;
 +};
++uint64_t qpcUs();
 +bool guidanceEnabled();
 +bool nrGuidanceEnabled();
 +void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bool p010, LumaThumb& out);
@@ -287,11 +288,12 @@ index 0000000..b8053f1
 +    uint64_t sourceUs;
 +    uint16_t renderW, renderH, displayW, displayH, gridW, gridH;
 +    float nearM, fovY;
-+    uint64_t receivedMs;
++    uint64_t receivedUs;
 +    uint32_t flags, bytes, reserved;
 +};
 +#pragma pack(pop)
 +static_assert(sizeof(Entry) == 64);
++static_assert(offsetof(Entry, receivedUs) == 44);
 +constexpr size_t slotBytes = sizeof(Entry) + maxPayload;
 +
 +struct Selection {
@@ -311,12 +313,23 @@ index 0000000..b8053f1
 +struct SyncStats {
 +    SyncState state = SyncState::Search;
 +    Marker match{};
-+    int64_t leadMs = 0;
-+    double learnedLeadMs = 0;
++    double leadMs = 0, learnedLeadMs = 0, leadJitterMs = 0;
 +    bool hasLearnedLead = false;
 +    float r0 = 0, rhoExpected = -1, rhoBest = -1;
 +    uint64_t slips = 0, matched = 0, mvFallback = 0, depthHoldCount = 0;
++    uint64_t checked = 0, clear = 0, own = 0;
++    uint64_t minus2 = 0, minus1 = 0, plus1 = 0, plus2 = 0;
 +};
++
++struct SyncReplayStats {
++    SyncStats sync;
++    unsigned locked = 0, coast = 0, search = 0;
++    unsigned cuts = 0, recoveredCuts = 0, unresolvedCuts = 0, maxRecoveryFrames = 0;
++    double leadP50Ms = 0, leadP99Ms = 0, jitterP50Ms = 0, jitterP99Ms = 0;
++};
++
++// Reads the paired observations collected with VEYRA_AUX_DUMP. No GPU required.
++bool replaySyncDump(const wchar_t* path, SyncReplayStats& result);
 +
 +// The caller holds the supplied textures in NON_PIXEL_SHADER_RESOURCE through record().
 +struct FusionInputs {
@@ -391,7 +404,7 @@ index d3bd981..dea86a6 100644
  inline uint32_t captureUploadPixelBytes(AVPixelFormat format) {
      switch (format) {
 diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
-index 184831d..c1ccf00 100644
+index 184831d..a52e468 100644
 --- a/include/veyra/pipeline/EnhanceGraph.h
 +++ b/include/veyra/pipeline/EnhanceGraph.h
 @@ -1,4 +1,5 @@
@@ -420,7 +433,7 @@ index 184831d..c1ccf00 100644
 +    bool previousAuxDepth_ = false;
 +    bool previousAuxMv_ = false;
 +    unsigned previousNrAuxSource_ = 0;
-+    uint64_t nextAuxSyncLogMs_ = 0;
++    uint64_t nextAuxSyncLogUs_ = 0;
      Metrics metrics_{};
      std::string mvecSource_ = "nvof";
  };
@@ -730,10 +743,10 @@ index 0000000..90cb4f5
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
 new file mode 100644
-index 0000000..b44d419
+index 0000000..c368d77
 --- /dev/null
 +++ b/src/pipeline/AuxGuidance.cpp
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,1163 @@
 +#include "veyra/pipeline/AuxGuidance.h"
 +#include "veyra/Log.h"
 +#include "AuxFuse.h"
@@ -744,14 +757,31 @@ index 0000000..b44d419
 +#include <wrl/client.h>
 +#include <array>
 +#include <algorithm>
++#include <atomic>
 +#include <cmath>
 +#include <cstring>
++#include <filesystem>
 +#include <format>
++#include <fstream>
++#include <semaphore>
 +#include <string>
++#include <thread>
 +#include <vector>
 +
 +namespace veyra::pipeline::aux {
 +using Microsoft::WRL::ComPtr;
++
++uint64_t qpcUs() {
++    static const uint64_t frequency = [] {
++        LARGE_INTEGER value;
++        QueryPerformanceFrequency(&value);
++        return uint64_t(value.QuadPart);
++    }();
++    LARGE_INTEGER ticks;
++    QueryPerformanceCounter(&ticks);
++    const auto counter = uint64_t(ticks.QuadPart);
++    return (counter / frequency) * 1'000'000ULL + ((counter % frequency) * 1'000'000ULL) / frequency;
++}
 +
 +Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p010) {
 +    if (!luma || width < 192 || height < 8 || std::abs(int64_t(stride)) < (p010 ? 384 : 192)) return {};
@@ -829,6 +859,7 @@ index 0000000..b44d419
 +    if (!luma || width < int(kThumbW) || height < int(kThumbH) ||
 +        std::abs(int64_t(stride)) < int64_t(width)*pixelBytes) return;
 +
++    out.captureUs = qpcUs();
 +    if (width == int(16*kThumbW) && height == int(16*kThumbH)) {
 +        if (p010) boxLuma16<true>(luma,stride,out.y);
 +        else boxLuma16<false>(luma,stride,out.y);
@@ -850,7 +881,6 @@ index 0000000..b44d419
 +            }
 +        }
 +    }
-+    out.captureMs = GetTickCount64();
 +    out.valid = true;
 +}
 +
@@ -865,6 +895,9 @@ index 0000000..b44d419
 +namespace {
 +constexpr unsigned mvHoldPairs = 10;
 +constexpr float staticResidual = 0.004f;
++constexpr float activeResidual = 0.015f, lockThreshold = 0.85f;
++constexpr double leadWindowMs = 65.0;
++constexpr unsigned maxAbsentPairs = 8, shiftWins = 3;
 +constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, slipMargin = 0.15f;
 +constexpr float warmSearchThreshold = 0.80f, warmSearchMargin = 0.05f;
 +
@@ -900,14 +933,14 @@ index 0000000..b44d419
 +}
 +
 +bool validEntry(const Entry& e, uint64_t now) {
-+    return std::memcmp(e.magic,"VGM1",4)==0 && e.stream && e.frame &&
++    return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
 +        e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
 +        !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) && !e.reserved &&
 +        e.displayW && e.displayH && e.renderW && e.renderH &&
 +        e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
 +        uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
 +        e.bytes==unsigned(e.gridW)*e.gridH*6 && std::isfinite(e.nearM) && e.nearM>=.001f && e.nearM<=10 &&
-+        std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedMs<=now && now-e.receivedMs<=maxAgeMs;
++        std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedUs<=now && now-e.receivedUs<=maxAgeUs;
 +}
 +
 +bool matchesCapture(const Entry& e, unsigned width, unsigned height, unsigned workW, unsigned workH) {
@@ -929,14 +962,20 @@ index 0000000..b44d419
 +        return sanityRejected;
 +    }
 +
-+    bool staticMotion() const {
-+        if (entry.flags) return false;
-+        for (unsigned offset = 0; offset < entry.bytes; offset += 6) {
-+            const auto mv = loadMotion(payload + offset);
-+            if (std::abs(int(mv.x)) >= 4 || std::abs(int(mv.y)) >= 4 ||
-+                int(mv.x)*mv.x + int(mv.y)*mv.y >= 16) return false;
++    bool lowMedianMotion() const {
++        // Central 7x7 strata, with an odd sample count and Q4 squared lengths.
++        std::array<int64_t, 49> magnitudes;
++        for (unsigned y = 0; y < 7; ++y) {
++            const auto row = (2*y + 8) * entry.gridH / 28;
++            for (unsigned x = 0; x < 7; ++x) {
++                const auto col = (2*x + 8) * entry.gridW / 28;
++                const auto mv = loadMotion(payload + (row * entry.gridW + col) * 6);
++                magnitudes[y*7+x] = int64_t(mv.x)*mv.x + int64_t(mv.y)*mv.y;
++            }
 +        }
-+        return true;
++        auto middle = magnitudes.begin() + magnitudes.size()/2;
++        std::nth_element(magnitudes.begin(), middle, magnitudes.end());
++        return *middle < 32*32;
 +    }
 +};
 +
@@ -981,19 +1020,24 @@ index 0000000..b44d419
 +    LumaThumb previous{};
 +    SyncStats stats{};
 +    uint32_t stream = 0, cutThrough = 0, searchFrame = 0, expectedFrame = 0;
-+    unsigned streak = 0, misses = 0, absentMisses = 0;
-+    bool cut = false, streamChanged = false, holdDepth = false, slipped = false;
++    unsigned streak = 0, absentMisses = 0, phaseWins = 0;
++    int phaseDirection = 0;
++    std::array<double, 64> leadErrors{};
++    unsigned nextLeadError = 0;
++    bool cut = false, postCut = false, streamChanged = false;
++    bool holdDepth = false, depthOnly = false, slipped = false;
 +
 +    void search() {
 +        stats.state = SyncState::Search;
 +        stats.match = {stream, 0};
 +        stats.leadMs = 0;
-+        searchFrame = streak = misses = absentMisses = 0;
++        searchFrame = streak = absentMisses = phaseWins = 0;
 +        expectedFrame = 0;
 +    }
 +
 +    void reset() {
 +        search();
++        postCut = false;
 +        previous.valid = false;
 +    }
 +
@@ -1015,7 +1059,7 @@ index 0000000..b44d419
 +            c.fresh = validEntry(e, now) && e.frame % slots == i;
 +            if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
 +                c.fresh = false;
-+                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedMs >= mismatch.receivedMs))
++                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
 +                    mismatch = e;
 +            }
 +            if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
@@ -1031,21 +1075,54 @@ index 0000000..b44d419
 +        return c.fresh && c.entry.stream == stream && c.entry.frame == frame ? &c : nullptr;
 +    }
 +
-+    bool gapStatic(uint32_t expected, uint32_t frame) {
-+        if (frame <= expected || frame - expected >= slots) return false;
-+        for (uint32_t f = expected; f < frame; ++f) {
-+            auto* c = find(f);
-+            if (!c || !c->staticMotion()) return false;
++    static double lead(const Candidate& c, const LumaThumb& current) {
++        // Subtract unsigned timestamps before conversion so a newer packet
++        // yields a negative lead without truncating either timestamp.
++        const auto rx = c.entry.receivedUs;
++        return current.captureUs >= rx ? double(current.captureUs - rx) / 1000.0 :
++                                         -double(rx - current.captureUs) / 1000.0;
++    }
++
++    bool withinLead(const Candidate& c, const LumaThumb& current, double tolerance = leadWindowMs) const {
++        return !stats.hasLearnedLead || std::abs(lead(c,current) - stats.learnedLeadMs) <= tolerance;
++    }
++
++    bool eligible(Candidate& c) const {
++        return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
++               c.entry.frame > cutThrough && !c.badMotion();
++    }
++
++    Candidate* closestPrior(const LumaThumb& current, uint32_t after) {
++        if (!stats.hasLearnedLead) return nullptr;
++        Candidate* nearest = nullptr;
++        double distance = leadWindowMs;
++        for (auto& c : candidates) {
++            if (!c.fresh || c.entry.stream != stream || c.entry.frame <= after) continue;
++            const auto error = std::abs(lead(c,current) - stats.learnedLeadMs);
++            if (error > distance || (nearest && error == distance && c.entry.frame > nearest->entry.frame)) continue;
++            if (!eligible(c)) continue;
++            distance = error;
++            nearest = &c;
 +        }
++        return nearest;
++    }
++
++    void consumeCut(uint32_t frame) {
++        cutThrough = frame;
++        cut = postCut = true;
++        search();
++    }
++
++    bool cutBefore(uint32_t frame) {
++        uint32_t newestCut = cutThrough;
++        for (const auto& c : candidates) {
++            if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) &&
++                c.entry.frame > stats.match.frame && c.entry.frame < frame)
++                newestCut = std::max(newestCut,c.entry.frame);
++        }
++        if (newestCut == cutThrough) return false;
++        consumeCut(newestCut);
 +        return true;
-+    }
-+
-+    static int64_t lead(const Candidate& c, const LumaThumb& current) {
-+        return int64_t(current.captureMs) - int64_t(c.entry.receivedMs);
-+    }
-+
-+    bool withinLead(const Candidate& c, const LumaThumb& current, double tolerance) const {
-+        return !stats.hasLearnedLead || std::abs(double(lead(c,current)) - stats.learnedLeadMs) <= tolerance;
 +    }
 +
 +    void accept(const Candidate& c, const LumaThumb& current, SyncState state, bool learn = false, bool rebaseLead = false) {
@@ -1053,28 +1130,37 @@ index 0000000..b44d419
 +        stats.match = {stream, c.entry.frame};
 +        expectedFrame = c.entry.frame + 1;
 +        stats.leadMs = lead(c,current);
++        if (stats.hasLearnedLead && !rebaseLead && state == SyncState::Locked) {
++            leadErrors[nextLeadError++ % leadErrors.size()] = std::abs(stats.leadMs - stats.learnedLeadMs);
++            stats.leadJitterMs = *std::max_element(leadErrors.begin(),leadErrors.end());
++        }
 +        if (learn) {
-+            const double measured = double(stats.leadMs);
++            const double measured = stats.leadMs;
 +            const double estimate = stats.hasLearnedLead && !rebaseLead ? std::lerp(stats.learnedLeadMs,measured,0.10) : measured;
 +            stats.learnedLeadMs = std::clamp(estimate,0.0,350.0);
 +            stats.hasLearnedLead = true;
 +        }
++        if (rebaseLead) {
++            leadErrors.fill(0);
++            stats.leadJitterMs = 0;
++        }
 +        ++stats.matched;
-+        misses = absentMisses = 0;
++        absentMisses = phaseWins = 0;
++        postCut = false;
 +    }
 +
 +    Candidate* match(const LumaThumb& current) {
-+        cut = streamChanged = holdDepth = slipped = false;
++        cut = streamChanged = holdDepth = depthOnly = slipped = false;
 +        stats.r0 = previous.valid ? residual(current, previous) : 0;
 +        stats.rhoExpected = stats.rhoBest = -1;
 +        const Candidate* newest = nullptr;
 +        for (const auto& c : candidates) {
 +            if (!c.fresh) continue;
-+            if (!newest || c.entry.receivedMs > newest->entry.receivedMs) {
++            if (!newest || c.entry.receivedUs > newest->entry.receivedUs) {
 +                newest = &c;
-+            } else if (c.entry.receivedMs == newest->entry.receivedMs) {
-+                // GetTickCount64 can tie adjacent publications. Preserve the
-+                // active stream on a tie and compare sequence within it.
++            } else if (c.entry.receivedUs == newest->entry.receivedUs) {
++                // A replay or batched publisher can stamp adjacent entries at
++                // the same instant. Prefer the active stream on a tie.
 +                if (c.entry.stream == newest->entry.stream ? c.entry.frame > newest->entry.frame :
 +                    c.entry.stream == stream || (newest->entry.stream != stream && c.entry.sourceUs > newest->entry.sourceUs))
 +                    newest = &c;
@@ -1084,38 +1170,32 @@ index 0000000..b44d419
 +            streamChanged = stream != 0;
 +            stream = newest->entry.stream;
 +            cutThrough = 0;
++            postCut = false;
 +            stats.hasLearnedLead = false;
-+            stats.learnedLeadMs = 0;
++            stats.learnedLeadMs = stats.leadJitterMs = 0;
++            leadErrors.fill(0);
 +            search();
 +            if (streamChanged) return nullptr;
 +        }
 +        if (!previous.valid) return nullptr;
 +
 +        const bool still = stats.r0 < staticResidual;
-+        const bool lowMotion = stats.r0 < 0.015f;
-+        const float gapThreshold = lowMotion ? 0.96f : 0.85f;
++        const bool active = stats.r0 >= activeResidual;
 +        if (stats.state != SyncState::Search) {
 +            const uint32_t expected = expectedFrame;
 +            auto* e = find(expected);
 +            if (e && (e->entry.flags & FLAG_CUT)) {
-+                cutThrough = expected;
-+                cut = true;
-+                search();
++                consumeCut(expected);
 +                return nullptr;
 +            }
-+            const bool repeated = stats.r0 == 0.f && (!e || !e->staticMotion());
-+            if (repeated && !std::any_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
-+                return c.fresh && c.entry.stream == stream && c.entry.frame > expected;
-+            })) {
-+                holdDepth = true;
-+                return nullptr;
++            auto* prior = closestPrior(current, still ? stats.match.frame : expected - 1);
++            if (still && prior && prior->lowMedianMotion()) {
++                // Never cross a cut while re-anchoring to a newer still pair.
++                if (cutBefore(prior->entry.frame)) return nullptr;
++                accept(*prior, current, SyncState::Coast);
++                return prior;
 +            }
-+            if (still && e) {
-+                if (repeated) return nullptr;
-+                accept(*e, current, SyncState::Coast);
-+                return e;
-+            }
-+            if (e && e->badMotion()) {
++            if (e && !still && e->badMotion()) {
 +                accept(*e, current, SyncState::Locked);
 +                return e;
 +            }
@@ -1123,63 +1203,97 @@ index 0000000..b44d419
 +            Candidate* best = nullptr;
 +            float bestScore = INFINITY;
 +            for (auto& c : candidates) {
-+                if (still || !c.fresh || c.entry.stream != stream || (c.entry.flags & FLAG_CUT)) continue;
-+                const uint32_t frame = c.entry.frame;
-+                if ((uint64_t(frame) + 1 < expected || uint64_t(frame) > uint64_t(expected) + 2) &&
-+                    !gapStatic(expected, frame)) continue;
-+                if (c.badMotion()) continue;
++                if (still || std::abs(int64_t(c.entry.frame) - expected) > 2 || !eligible(c)) continue;
++                if (&c != e && !withinLead(c,current)) continue;
 +                const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
 +                if (&c == e) stats.rhoExpected = score;
-+                if (score < bestScore) { bestScore = score; best = &c; }
++                if (score < bestScore || (score == bestScore && &c == e)) { bestScore = score; best = &c; }
 +            }
 +            if (best) stats.rhoBest = bestScore;
-+            // With little visual change, lighting and temporal noise can raise
-+            // the residual even when the expected candidate is still the best.
-+            if (e && stats.rhoExpected >= 0 && withinLead(*e,current,lowMotion ? 65.0 : 85.0) &&
-+                (lowMotion || stats.rhoExpected <= 0.85f) &&
-+                (!best || stats.rhoExpected - bestScore < slipMargin)) {
++            const bool checked = active && stats.rhoExpected >= 0.f;
++            const bool contradiction = best && best != e && stats.rhoExpected - bestScore >= slipMargin;
++            const bool clear = checked && contradiction && bestScore <= lockThreshold;
++            if (checked) ++stats.checked;
++            if (clear) {
++                ++stats.clear;
++                const auto offset = int64_t(best->entry.frame) - expected;
++                if (offset == -2) ++stats.minus2;
++                if (offset == -1) ++stats.minus1;
++                if (offset == 1) ++stats.plus1;
++                if (offset == 2) ++stats.plus2;
++                const int direction = offset < 0 ? -1 : 1;
++                phaseWins = direction == phaseDirection ? phaseWins + 1 : 1;
++                phaseDirection = direction;
++                if (phaseWins >= shiftWins) {
++                    if (cutBefore(best->entry.frame)) return nullptr;
++                    ++stats.slips;
++                    accept(*best,current,SyncState::Locked,true,true);
++                    return best;
++                }
++            } else {
++                phaseWins = 0;
++            }
++            if (e && stats.rhoExpected >= 0.f && withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
++                (!active || stats.rhoExpected <= lockThreshold) && !contradiction) {
++                if (checked) ++stats.own;
 +                accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
 +                return e;
 +            }
-+            if (best && withinLead(*best,current,85.0) && bestScore <= gapThreshold && gapStatic(expected, best->entry.frame)) {
-+                accept(*best, current, SyncState::Locked);
-+                return best;
-+            }
-+            ++expectedFrame;
-+            const bool exhausted = e ? ++misses >= 3 : ++absentMisses > 8;
-+            if (!exhausted) {
-+                holdDepth = true;
++            if (e || prior) absentMisses = 0;
++            else if (++absentMisses > maxAbsentPairs) {
++                ++stats.slips;
++                slipped = true;
++                search();
 +                return nullptr;
 +            }
-+            ++stats.slips;
-+            slipped = true;
-+            search();
++            const bool hitch = stats.r0 == 0.f && std::none_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
++                return c.fresh && c.entry.stream == stream && c.entry.frame > expected;
++            });
++            if (!hitch) ++expectedFrame;
++            if (prior && !hitch) stats.state = SyncState::Coast;
++            if (!clear && prior && !still) {
++                if (cutBefore(prior->entry.frame)) return nullptr;
++                // Timing keeps depth anchored while the visual lane waits for
++                // evidence. This does not commit a new frame offset or learn lead.
++                depthOnly = true;
++                return prior;
++            }
++            holdDepth = true;
 +            return nullptr;
 +        }
 +
 +        const double cutLead = stats.hasLearnedLead ? stats.learnedLeadMs - 20.0 : 0.0;
 +        for (const auto& c : candidates) {
 +            if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) && c.entry.frame > cutThrough &&
-+                double(lead(c,current)) >= cutLead) {
++                lead(c,current) >= cutLead) {
 +                cutThrough = c.entry.frame;
 +                cut = true;
 +            }
 +        }
-+        if (cut) { search(); return nullptr; }
++        if (cut) { consumeCut(cutThrough); return nullptr; }
++        if (auto* prior = closestPrior(current, cutThrough)) {
++            if (still && prior->lowMedianMotion()) {
++                accept(*prior,current,SyncState::Coast);
++                return prior;
++            }
++            if (postCut && !still) {
++                stats.rhoBest = residual(current,previous,prior) / std::max(stats.r0,1e-4f);
++                if (stats.rhoBest <= lockThreshold) {
++                    accept(*prior,current,SyncState::Locked);
++                    return prior;
++                }
++            }
++        }
 +        if (still) return nullptr;
 +        const bool warm = stats.hasLearnedLead;
-+        const auto eligible = [&](Candidate& c) {
-+            return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
-+                   c.entry.frame > cutThrough && !c.badMotion();
-+        };
 +        const bool gateLead = warm && std::any_of(candidates.begin(),candidates.end(),[&](Candidate& c) {
-+            return eligible(c) && withinLead(c,current,65.0);
++            return eligible(c) && withinLead(c,current);
 +        });
 +        Candidate* best = nullptr;
 +        float bestScore = INFINITY;
 +        float runnerUpScore = INFINITY;
 +        for (auto& c : candidates) {
-+            if (!eligible(c) || (gateLead && !withinLead(c,current,65.0))) continue;
++            if (!eligible(c) || (gateLead && !withinLead(c,current))) continue;
 +            const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
 +            if (score < bestScore) {
 +                runnerUpScore = bestScore;
@@ -1201,6 +1315,123 @@ index 0000000..b44d419
 +        accept(*best, current, SyncState::Locked,true,warm && !gateLead);
 +        return best;
 +    }
++};
++
++constexpr char dumpMagic[] = "VAUXD01";
++constexpr unsigned dumpFrameCap = 2400;
++constexpr size_t dumpByteCap = 768 * 1024 * 1024;
++struct DumpFrame {
++    uint64_t captureUs, observedUs;
++    uint16_t fresh, changed;
++    uint32_t reset;
++};
++static_assert(sizeof(DumpFrame) == 24 && sizeof(Motion) == 4 && slots == 16);
++
++// An opt-in diagnostic writes only changed motion grids, excluding depth, on
++// a background thread. If the fixed queue fills, keep a contiguous prefix.
++class SyncDump {
++public:
++    static std::unique_ptr<SyncDump> open() {
++        const auto length = GetEnvironmentVariableW(L"VEYRA_AUX_DUMP",nullptr,0);
++        if (!length) return {};
++        std::wstring path(length,L'\0');
++        const auto copied = GetEnvironmentVariableW(L"VEYRA_AUX_DUMP",path.data(),length);
++        if (!copied || copied >= length) return {};
++        auto dump = std::make_unique<SyncDump>();
++        dump->file_ = CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
++        if (dump->file_ == INVALID_HANDLE_VALUE || !dump->write(dumpMagic,sizeof(dumpMagic))) {
++            log::warn("aux-sync",std::format("paired dump open failed win32={}",GetLastError()));
++            return {};
++        }
++        constexpr size_t recordBytes = sizeof(DumpFrame) + kThumbW*kThumbH +
++            slots*(sizeof(Entry) + maxGridW*maxGridH*sizeof(Motion));
++        for (auto& record : dump->records_) record.reserve(recordBytes);
++        dump->writer_ = std::thread([ptr = dump.get()] { ptr->drain(); });
++        return dump;
++    }
++
++    ~SyncDump() {
++        if (writer_.joinable()) {
++            stopping_.store(true,std::memory_order_release);
++            queued_.release();
++            writer_.join();
++        }
++        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
++    }
++
++    void push(const LumaThumb& thumbnail, const CleanSync& sync, uint64_t observedUs, bool reset) {
++        if (finished_ || writeFailed_.load(std::memory_order_relaxed)) return;
++        if (produced_ - consumed_.load(std::memory_order_acquire) == records_.size()) {
++            finished_ = true;
++            log::warn("aux-sync","paired dump stopped at the writer queue limit");
++            return;
++        }
++        DumpFrame header{thumbnail.captureUs,observedUs,0,0,reset};
++        size_t size = sizeof(header) + sizeof(thumbnail.y);
++        for (unsigned i = 0; i < slots; ++i) {
++            const auto& c = sync.candidates[i];
++            if (!c.fresh) continue;
++            const auto bit = uint16_t(1u << i);
++            header.fresh |= bit;
++            if (std::memcmp(&previous_[i],&c.entry,sizeof(Entry)) == 0) continue;
++            header.changed |= bit;
++            size += sizeof(Entry) + (c.entry.bytes/6)*sizeof(Motion);
++        }
++        if (bytes_ + size > dumpByteCap) { finished_ = true; return; }
++        auto& record = records_[produced_ % records_.size()];
++        record.resize(size);
++        auto* out = record.data();
++        const auto append = [&](const void* src, size_t len) { std::memcpy(out,src,len); out += len; };
++        append(&header,sizeof(header));
++        append(thumbnail.y,sizeof(thumbnail.y));
++        for (unsigned i = 0; i < slots; ++i) {
++            if (!(header.changed & (1u << i))) continue;
++            const auto& c = sync.candidates[i];
++            append(&c.entry,sizeof(c.entry));
++            for (unsigned offset = 0; offset < c.entry.bytes; offset += 6) append(c.payload+offset,sizeof(Motion));
++            previous_[i] = c.entry;
++        }
++        bytes_ += size;
++        finished_ = ++produced_ == dumpFrameCap;
++        published_.store(produced_,std::memory_order_release);
++        queued_.release();
++    }
++
++private:
++    bool write(const void* data, DWORD size) {
++        DWORD written = 0;
++        return WriteFile(file_,data,size,&written,nullptr) && written == size;
++    }
++
++    void drain() {
++        unsigned consumed = 0;
++        for (;;) {
++            queued_.acquire();
++            const bool stopping = stopping_.load(std::memory_order_acquire);
++            if (consumed == published_.load(std::memory_order_acquire)) {
++                if (stopping) return;
++                continue;
++            }
++            const auto& record = records_[consumed % records_.size()];
++            if (!writeFailed_.load(std::memory_order_relaxed) && !write(record.data(),DWORD(record.size()))) {
++                writeFailed_.store(true,std::memory_order_relaxed);
++                log::warn("aux-sync",std::format("paired dump write failed win32={}",GetLastError()));
++            }
++            consumed_.store(++consumed,std::memory_order_release);
++        }
++    }
++
++    HANDLE file_ = INVALID_HANDLE_VALUE;
++    std::array<Entry, slots> previous_{};
++    static constexpr unsigned buffers = 4;
++    std::array<std::vector<uint8_t>, buffers> records_;
++    std::counting_semaphore<buffers+1> queued_{0};
++    std::atomic<unsigned> published_{0}, consumed_{0};
++    std::atomic<bool> stopping_{false}, writeFailed_{false};
++    unsigned produced_ = 0;
++    size_t bytes_ = sizeof(dumpMagic);
++    bool finished_ = false;
++    std::thread writer_;
 +};
 +
 +// Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
@@ -1237,6 +1468,81 @@ index 0000000..b44d419
 +}
 +} // namespace
 +
++bool replaySyncDump(const wchar_t* path, SyncReplayStats& result) {
++    result = {};
++    std::ifstream file(std::filesystem::path(path),std::ios::binary);
++    char magic[sizeof(dumpMagic)];
++    if (!file.read(magic,sizeof(magic)) || std::memcmp(magic,dumpMagic,sizeof(magic)) != 0) return false;
++    const auto read = [&](void* data, size_t size) {
++        return bool(file.read(static_cast<char*>(data),static_cast<std::streamsize>(size)));
++    };
++    CleanSync sync;
++    sync.prepare();
++    std::vector<uint8_t> motion(maxGridW*maxGridH*sizeof(Motion));
++    std::vector<double> leads, jitter;
++    unsigned frames = 0, cutAt = 0;
++    while (file.peek() != EOF) {
++        DumpFrame header;
++        LumaThumb thumb{};
++        if (++frames > dumpFrameCap || !read(&header,sizeof(header)) || !read(thumb.y,sizeof(thumb.y)) ||
++            (header.changed & ~header.fresh) || header.reset > 1) return false;
++        thumb.captureUs = header.captureUs;
++        thumb.valid = true;
++        if (header.reset) sync.reset();
++        for (unsigned i = 0; i < slots; ++i) {
++            auto& c = sync.candidates[i];
++            const auto bit = 1u << i;
++            c.fresh = (header.fresh & bit) != 0;
++            if (header.changed & bit) {
++                if (!read(&c.entry,sizeof(c.entry)) || !validEntry(c.entry,header.observedUs)) return false;
++                const auto cells = c.entry.bytes/6;
++                if (!read(motion.data(),cells*sizeof(Motion))) return false;
++                for (unsigned n = 0; n < cells; ++n)
++                    std::memcpy(c.payload + n*6,motion.data() + n*sizeof(Motion),sizeof(Motion));
++                c.sanityKnown = c.sanityRejected = false;
++            }
++            if (c.fresh && (!validEntry(c.entry,header.observedUs) || c.entry.frame % slots != i)) return false;
++        }
++        if (file.tellg() > static_cast<std::streamoff>(dumpByteCap)) return false;
++        const auto prior = sync.stats.learnedLeadMs;
++        const bool learned = sync.stats.hasLearnedLead;
++        const auto matched = sync.stats.matched;
++        sync.match(thumb);
++        sync.previous = thumb;
++        if (sync.streamChanged) cutAt = 0;
++        switch (sync.stats.state) {
++        case SyncState::Locked: ++result.locked; break;
++        case SyncState::Coast: ++result.coast; break;
++        case SyncState::Search: ++result.search; break;
++        }
++        if (sync.cut) {
++            ++result.cuts;
++            cutAt = frames;
++        }
++        if (sync.stats.matched != matched) {
++            leads.push_back(sync.stats.leadMs);
++            if (learned && sync.stats.state == SyncState::Locked) jitter.push_back(std::abs(sync.stats.leadMs - prior));
++            if (cutAt) {
++                ++result.recoveredCuts;
++                result.maxRecoveryFrames = std::max(result.maxRecoveryFrames,frames-cutAt);
++                cutAt = 0;
++            }
++        }
++    }
++    const auto percentile = [](std::vector<double>& values, size_t pct) {
++        if (values.empty()) return 0.0;
++        std::sort(values.begin(),values.end());
++        return values[(values.size()*pct+99)/100-1];
++    };
++    result.unresolvedCuts = result.cuts - result.recoveredCuts;
++    result.leadP50Ms = percentile(leads,50);
++    result.leadP99Ms = percentile(leads,99);
++    result.jitterP50Ms = percentile(jitter,50);
++    result.jitterP99Ms = percentile(jitter,99);
++    result.sync = sync.stats;
++    return frames && !file.bad();
++}
++
 +struct Input::Impl {
 +    explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
 +    std::wstring mapName, lockName;
@@ -1254,6 +1560,8 @@ index 0000000..b44d419
 +    Entry meta{};
 +    unsigned mvHoldPairsRemaining = 0;
 +    CleanSync sync;
++    std::unique_ptr<SyncDump> dump = SyncDump::open();
++    bool dumpReset = false;
 +    std::array<unsigned,3> warnedMapping{};
 +    std::array<unsigned,5> warnedExtent{};
 +    Mode configured = readMode();
@@ -1278,7 +1586,7 @@ index 0000000..b44d419
 +    bool connect(ULONGLONG now, unsigned captureW, unsigned captureH, uint32_t stream) {
 +        if (view) return true;
 +        if (now < retryAt) return false;
-+        retryAt = now + 250;
++        retryAt = now + 250'000;
 +        if (!mutex) mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE,FALSE,lockName.c_str());
 +        if (!mapping) mapping = OpenFileMappingW(FILE_MAP_READ,FALSE,mapName.c_str());
 +        if (mutex && mapping) {
@@ -1445,14 +1753,18 @@ index 0000000..b44d419
 +        p.mvHoldPairsRemaining = 0;
 +        p.invalidateOutputs();
 +    }
-+    if (reset) p.sync.reset();
++    if (reset) {
++        p.sync.reset();
++        p.dumpReset = true;
++    }
 +    if (!p.fg.unpack || parity > 1) return {};
 +    // If a discarded list never reached submitted(), its outputs are not ready.
 +    p.fgRecorded[parity] = p.nrRecorded[parity] = false;
-+    const auto now = GetTickCount64();
++    const auto now = qpcUs();
 +    if (current || !thumbnail || !thumbnail->valid) {
 +        if (current && p.sync.previous.valid) {
 +            p.sync.reset();
++            p.dumpReset = true;
 +            p.mvHoldPairsRemaining = 0;
 +            p.invalidateOutputs();
 +        }
@@ -1483,6 +1795,10 @@ index 0000000..b44d419
 +    } else {
 +        for (auto& c : p.sync.candidates) c.fresh = false;
 +    }
++    if (p.dump) {
++        p.dump->push(*thumbnail,p.sync,now,p.dumpReset);
++        p.dumpReset = false;
++    }
 +    auto* candidate = p.sync.match(*thumbnail);
 +    p.sync.previous = *thumbnail;
 +    if (p.sync.streamChanged || p.sync.cut) {
@@ -1502,6 +1818,7 @@ index 0000000..b44d419
 +    }
 +
 +    auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
++    if (p.sync.depthOnly) result.mvValid = false;
 +    if (!result.mvValid) ++p.sync.stats.mvFallback;
 +    return result;
 +}
@@ -1594,7 +1911,7 @@ index 0000000..b44d419
 +float Input::fovY() const { return p_->fgFovY; }
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
-index b68855b..b60ea81 100644
+index b68855b..c4b3b76 100644
 --- a/src/pipeline/EnhanceGraph.cpp
 +++ b/src/pipeline/EnhanceGraph.cpp
 @@ -1191,6 +1191,15 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
@@ -1721,7 +2038,7 @@ index b68855b..b60ea81 100644
      if (desc_.stageMark) desc_.stageMark("nr");
      cpuTrace.mark("nr");
      if(previewCheckpoint&&!reset)previewCheckpoint();
-@@ -5887,7 +5942,37 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -5887,7 +5942,38 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
      const bool fgBackendAvailable=fgEnabled_&&fgCreated();
      const unsigned fgMultiplier=previewMultiplier&&fgBackendAvailable?std::clamp(previewMultiplier,2u,desc_.fgMultiplier):desc_.fgMultiplier;
      out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
@@ -1732,14 +2049,15 @@ index b68855b..b60ea81 100644
 +    const aux::FusionInputs auxFusion = useExternalMv ? aux::FusionInputs{fgFrame, fgInput(1-parity), fgMotion} : aux::FusionInputs{};
 +    const auto auxMode = useExternalMv ? auxInput_->mode(auxFusion) : aux::Mode::Raw;
 +    if (auxInput_ && !captureMarker && captureThumb && captureThumb->valid &&
-+        captureThumb->captureMs >= nextAuxSyncLogMs_) {
-+        nextAuxSyncLogMs_ = captureThumb->captureMs + 1000;
++        captureThumb->captureUs >= nextAuxSyncLogUs_) {
++        nextAuxSyncLogUs_ = captureThumb->captureUs + 1'000'000;
 +        const auto& sync = auxInput_->syncStats();
 +        const char* state = sync.state == aux::SyncState::Search ? "SEARCH" :
 +                            sync.state == aux::SyncState::Coast ? "COAST" : "LOCKED";
-+        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={} learnedLeadMs={:.1f} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} depthHoldCount={} mode={}",
++        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={:.1f} learnedLeadMs={:.1f} leadJitterMs={:.1f} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} depthHoldCount={} checked={} clear={} own={} minus2={} minus1={} plus1={} plus2={} mode={}",
 +            state, sync.match.stream, sync.match.frame, sync.leadMs, sync.hasLearnedLead ? sync.learnedLeadMs : -1.0,
-+            sync.r0, sync.rhoExpected, sync.rhoBest, sync.slips, sync.matched, sync.mvFallback, sync.depthHoldCount,
++            sync.leadJitterMs, sync.r0, sync.rhoExpected, sync.rhoBest, sync.slips, sync.matched, sync.mvFallback,
++            sync.depthHoldCount, sync.checked, sync.clear, sync.own, sync.minus2, sync.minus1, sync.plus1, sync.plus2,
 +            aux::modeName(auxInput_->configuredMode())));
 +    }
 +    if (auxSel.cut) log::info("aux-sync", std::format("cut frame={} seed=1", sourceFrameId));
@@ -1760,7 +2078,7 @@ index b68855b..b60ea81 100644
      const bool historyValid=!resetFg;
      // VEYRA_TEST_VFG_SKIP_RESETS_HISTORY=1 restores the pre-2026-10-10 rule
      // (a VFG pair skipped for budget resets history) for same-EXE A/B runs.
-@@ -6194,12 +6279,30 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -6194,12 +6280,30 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
              continue;
          }
          auto* flist=ring_->acquireNext(slot,st); if(!flist)return false;
@@ -1793,7 +2111,7 @@ index b68855b..b60ea81 100644
              tracker_.queueTransition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
              // One status resource for the whole input-frame pair, just like the
              // unchanged input parameters. Later MFG calls may retain its value.
-@@ -6212,7 +6315,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -6212,7 +6316,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
              tracker_.flushBarriers(flist);
          }
          ngx::DlssFgBackend::EvalDesc fe{};
@@ -1804,7 +2122,7 @@ index b68855b..b60ea81 100644
          fe.outputInterpolated=genFrame_[generatedSlot].Get(); fe.reset=resetFg;
          fe.outputDisableInterpolation=fgDisable_[parity].Get();
          fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
-@@ -6220,9 +6325,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -6220,9 +6326,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
          // ANR consumes current->previous pixel motion directly. NVIDIA DLSSG
          // consumes normalized reverse motion. Verified against exact translated
          // image truth; keep this conversion at the consumer, not in shared flow.
@@ -1816,7 +2134,7 @@ index b68855b..b60ea81 100644
          const auto timingStage=static_cast<GpuStage>(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage);
          cpuTrace.mark("fgPrepare");
          if(previewCheckpoint&&!reset)previewCheckpoint();
-@@ -6230,12 +6334,12 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -6230,12 +6335,12 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
              // The SDK restores all externally registered textures to COMMON.
              tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_COMMON);
              tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_COMMON);
@@ -1832,7 +2150,7 @@ index b68855b..b60ea81 100644
                  failedBackend_=engine::FailedBackend::Fg;return false;
              }
          }else if(!fgBackend_->evaluate(flist,ngxParams_,fe,st)){failedBackend_=engine::FailedBackend::Fg;return false;}
-@@ -6269,7 +6373,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+@@ -6269,7 +6374,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
          tracker_.queueTransition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
          if(sub==fgCalls){
              tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_COMMON);
@@ -1843,11 +2161,11 @@ index b68855b..b60ea81 100644
          }
          tracker_.flushBarriers(flist);
          if(sub==fgCalls)gpuTimer_.resolve(flist);
-@@ -6816,6 +6922,7 @@ void EnhanceGraph::shutdown()
+@@ -6816,6 +6923,7 @@ void EnhanceGraph::shutdown()
      fsrSrZeroMotion_.Reset();upFsrSrZeroMotion_.Reset();
      upFsrSrDepth_.Reset();
      fsrFgBackend_.reset();
-+    auxInput_.reset(); previousAuxDepth_=false; previousAuxMv_=false; previousNrAuxSource_=0; nextAuxSyncLogMs_=0;
++    auxInput_.reset(); previousAuxDepth_=false; previousAuxMv_=false; previousNrAuxSource_=0; nextAuxSyncLogUs_=0;
      vfgBackend_.reset();
      amdVfgBackend_.reset();
      amfFrc_.reset();
@@ -1903,10 +2221,10 @@ index bb9eca1..e0d4bf9 100644
          return true;
      }
 diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
-index aeb175a..3130a19 100644
+index aeb175a..181af4f 100644
 --- a/tests/integration/GuidanceProviderTests.cpp
 +++ b/tests/integration/GuidanceProviderTests.cpp
-@@ -4,11 +4,18 @@
+@@ -4,11 +4,22 @@
  // contents are all zero, metadata (provenance/sequence/epoch/reset flag) is
  // honest, and the reset boundary flag behaves.
  #include <cstdio>
@@ -1915,7 +2233,11 @@ index aeb175a..3130a19 100644
 +#include <chrono>
 +#include <cmath>
  #include <cstring>
++#include <filesystem>
++#include <format>
++#include <fstream>
 +#include <string>
++#include <string_view>
  #include <vector>
  
  #include "veyra/gfx/D3D12DeviceContext.h"
@@ -1925,7 +2247,7 @@ index aeb175a..3130a19 100644
  
  using namespace veyra;
  using namespace veyra::guidance;
-@@ -27,9 +34,10 @@ void check(const char* name, bool ok) {
+@@ -27,9 +38,10 @@ void check(const char* name, bool ok) {
  // Diagnostic readback of a texture's first row region through a staging
  // texture (test-only path).
  bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
@@ -1938,7 +2260,7 @@ index aeb175a..3130a19 100644
          : (format == DXGI_FORMAT_R32_FLOAT) ? 4 : 1;
      const uint64_t rowBytes = static_cast<uint64_t>(w) * bpp;
      const uint64_t rowPitch = (rowBytes + 255) & ~255ull;
-@@ -57,7 +65,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+@@ -57,7 +69,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
      D3D12_RESOURCE_BARRIER toSrc{};
      toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
      toSrc.Transition.pResource = tex;
@@ -1947,7 +2269,7 @@ index aeb175a..3130a19 100644
      toSrc.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
      toSrc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
      list->ResourceBarrier(1, &toSrc);
-@@ -82,7 +90,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+@@ -82,7 +94,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
      back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
      back.Transition.pResource = tex;
      back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1956,7 +2278,7 @@ index aeb175a..3130a19 100644
      back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
      list->ResourceBarrier(1, &back);
      list->Close();
-@@ -101,13 +109,773 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+@@ -101,13 +113,976 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
      return true;
  }
  
@@ -1982,15 +2304,15 @@ index aeb175a..3130a19 100644
 +        box.view = static_cast<uint8_t*>(MapViewOfFile(box.mapping, FILE_MAP_WRITE, 0, 0, mappingBytes));
 +    aux::Input input(channel.c_str());
 +    const bool ready = box.lock && box.view && input.initialize(ctx.device(), width, height);
-+    check("aux:isolated VGM1 mailbox and GPU upload", ready);
++    check("aux:isolated VGM2 mailbox and GPU upload", ready);
 +    if (!ready) return;
 +
 +    unsigned stream = 7, frame = 0;
 +    const auto publish = [&](uint32_t flags = 0, unsigned count = 0, int16_t mv = 0,
-+                             bool reset = false, uint32_t reserved = 0) {
++                             bool reset = false, uint32_t reserved = 0, char version = '2') {
 +        ++frame;
-+        const aux::Entry entry{{'V', 'G', 'M', '1'}, stream, frame, frame - 1, frame * 25000ull,
-+            width, height, width, height, gridW, gridH, .05f, 1.15f, GetTickCount64(),
++        const aux::Entry entry{{'V', 'G', 'M', version}, stream, frame, frame - 1, frame * 25000ull,
++            width, height, width, height, gridW, gridH, .05f, 1.15f, veyra::pipeline::aux::qpcUs(),
 +            flags, gridW * gridH * 6, reserved};
 +        auto* slot = box.view + (frame % aux::slots) * aux::slotBytes;
 +        std::memcpy(slot, &entry, sizeof(entry));
@@ -2067,6 +2389,7 @@ index aeb175a..3130a19 100644
 +    check("aux:cut overrides MV invalid", rejected(publish(aux::FLAG_CUT | aux::FLAG_MV_INVALID)));
 +    check("aux:unknown flag rejects both inputs", rejected(publish(4)));
 +    check("aux:nonzero reserved rejects both inputs", rejected(publish(0, 0, 0, false, 1)));
++    check("aux:VGM1 is rejected even with a fresh QPC timestamp", rejected(publish(0,0,0,false,0,'1')));
 +    (void)publish(aux::FLAG_MV_INVALID);
 +    check("aux:reset clears hold and seeds FG", rejected(publish(0, 0, 0, true)) && clean(publish()));
 +    (void)publish(aux::FLAG_MV_INVALID);
@@ -2104,9 +2427,9 @@ index aeb175a..3130a19 100644
 +
 +    void publish(uint16_t w, uint16_t h, uint16_t rw, uint16_t rh, uint16_t gw, uint16_t gh,
 +                 uint32_t stream, uint32_t frame, uint32_t flags, const std::vector<AuxCell>& cells,
-+                 uint64_t received = GetTickCount64()) {
++                 uint64_t received = veyra::pipeline::aux::qpcUs()) {
 +        const uint32_t bytes = uint32_t(cells.size()*sizeof(AuxCell));
-+        const aux::Entry e{{'V','G','M','1'}, stream, frame, frame-1, 25000ull*frame,
++        const aux::Entry e{{'V','G','M','2'}, stream, frame, frame-1, 25000ull*frame,
 +                           rw, rh, w, h, gw, gh, .05f, 1.1f, received, flags, bytes, 0};
 +        auto* slot = view + (frame % aux::slots)*aux::slotBytes;
 +        std::memcpy(slot, &e, sizeof(e));
@@ -2183,26 +2506,26 @@ index aeb175a..3130a19 100644
 +    };
 +    unsigned position = 0;
 +    uint32_t stream = 31, frame = 0;
-+    const uint64_t captureMs = GetTickCount64();
++    const uint64_t captureUs = veyra::pipeline::aux::qpcUs();
 +    std::vector<AuxCell> cells(gw*gh);
 +    const auto publish = [&](int delta, uint32_t flags, uint64_t received = 0) {
 +        ++frame;
 +        const auto q4 = int16_t(std::lround(double(delta)*16*rw/aux::kThumbW));
 +        std::fill(cells.begin(), cells.end(), AuxCell{q4, 0, 16384});
-+        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureMs-40);
++        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureUs-40'000);
 +    };
 +    const auto sample = [&](unsigned dx, aux::Marker marker = {}, bool reset = false, unsigned lumaBias = 0) {
 +        position += dx;
 +        aux::LumaThumb t{};
 +        t.valid = true;
-+        t.captureMs = captureMs;
++        t.captureUs = captureUs;
 +        for (unsigned y = 0; y < aux::kThumbH; ++y)
 +            for (unsigned x = 0; x < aux::kThumbW; ++x)
 +                t.y[y*aux::kThumbW+x] = uint8_t(std::min(255u,unsigned(texture(x+position,y))+lumaBias));
 +        return input.select(marker,w,h,reset,frame%2,&t);
 +    };
 +    const auto moving = [&](int mv, unsigned dx, uint32_t flags = 0) {
-+        publish(mv,flags,captureMs-40);
++        publish(mv,flags,captureUs-40'000);
 +        return sample(dx);
 +    };
 +    using enum aux::SyncState;
@@ -2231,9 +2554,9 @@ index aeb175a..3130a19 100644
 +    check("aux-sync: exact repeats with moving sideband keep the same expectation",repeat0 && repeat1 &&
 +          input.syncStats().match.frame == beforeRepeat && input.syncStats().slips == 0 && sample(9).mvValid);
 +    check("aux-sync: static expected entry coasts", moving(0,0).mvValid && input.syncStats().state == Coast);
-+    publish(0,0); // Dedup kept no capture for this static sideband frame.
-+    check("aux-sync: advances across a fresh static gap", moving(5,5).mvValid &&
-+          input.syncStats().state == Locked && input.syncStats().match.frame == frame);
++    publish(0,0,captureUs-65'000); // No distinct capture at the older timing.
++    check("aux-sync: still capture re-anchors across a static gap to the closer lead", moving(0,0).mvValid &&
++          input.syncStats().state == Coast && input.syncStats().match.frame == frame);
 +    const auto held = [](const aux::Selection& s) {
 +        return s.depthValid && !s.mvValid && s.reusePreviousDepth && !s.mvHoldActive;
 +    };
@@ -2243,10 +2566,10 @@ index aeb175a..3130a19 100644
 +    const auto beforeHitch = input.syncStats().match.frame;
 +    bool hitchHold = true;
 +    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
-+    publish(17,0,captureMs-40);
++    publish(17,0,captureUs-40'000);
 +    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
-+    check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame or misses",hitchHold &&
-+          input.syncStats().state == Locked && input.syncStats().slips == 0 && input.syncStats().depthHoldCount == 8 &&
++    check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame",hitchHold &&
++          input.syncStats().state == Coast && input.syncStats().slips == 0 && input.syncStats().depthHoldCount == 8 &&
 +          sample(17).mvValid && input.syncStats().match.frame == frame);
 +
 +    const auto holdsBeforeLoss = input.syncStats().depthHoldCount;
@@ -2300,15 +2623,17 @@ index aeb175a..3130a19 100644
 +        hold &= s.depthValid && !s.mvValid && s.mvHoldActive;
 +    }
 +    check("aux-sync: ten-pair MV hold then recovery keeps depth", hold && moving(3,3).mvValid && input.syncStats().slips == 0);
++    const auto freshDepthOnly = [](const aux::Selection& s) { return s.depthValid && !s.mvValid && !s.reusePreviousDepth; };
 +    const auto holdsBeforeContradiction = input.syncStats().depthHoldCount;
 +    const auto fail0 = moving(-9,9);
-+    const bool firstMiss = held(fail0) && input.syncStats().state == Locked;
++    const bool firstMiss = freshDepthOnly(fail0) && input.syncStats().rhoBest > .85f && input.syncStats().state == Coast;
 +    const auto fail1 = moving(-10,10);
 +    const auto fail2 = moving(-17,17);
-+    check("aux-sync: third contradiction drops depth and preserves learned lead",firstMiss && held(fail1) &&
-+          !fail2.depthValid && input.syncStats().state == Search && input.syncStats().slips == 1 &&
-+          input.syncStats().depthHoldCount == holdsBeforeContradiction + 2 && input.syncStats().hasLearnedLead &&
++    check("aux-sync: contradictions without a clear winner refresh depth and preserve lead",firstMiss && freshDepthOnly(fail1) &&
++          freshDepthOnly(fail2) && input.syncStats().state == Coast && input.syncStats().slips == 0 &&
++          input.syncStats().depthHoldCount == holdsBeforeContradiction && input.syncStats().hasLearnedLead &&
 +          std::abs(input.syncStats().learnedLeadMs-40) < .001);
++    (void)sample(0,{},true);
 +
 +    const auto distract = [&](int dx, uint32_t flags, uint32_t otherFrame, uint64_t received) {
 +        const auto q4 = int16_t(std::lround(double(dx)*16*rw/aux::kThumbW));
@@ -2316,24 +2641,28 @@ index aeb175a..3130a19 100644
 +        box.publish(w,h,rw,rh,gw,gh,stream,otherFrame,flags,cells,received);
 +    };
 +    // Identical vectors outside the warm window would tie both residuals.
-+    distract(11,0,frame+9,captureMs-175);
++    distract(11,0,frame+9,captureUs-175'000);
 +    const uint32_t futureCut = frame+7;
-+    distract(0,aux::FLAG_CUT,futureCut,captureMs);
++    distract(0,aux::FLAG_CUT,futureCut,captureUs);
 +    const auto relock0 = moving(11,11);
-+    distract(12,0,frame+9,captureMs-175);
++    distract(12,0,frame+9,captureUs-175'000);
 +    const auto relock1 = moving(12,12);
 +    check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
-+          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 1);
++          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
 +    check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
 +    // Remove the future-cut fixture before testing exact expected CUT below.
-+    distract(0,0,futureCut,captureMs-175);
++    distract(0,0,futureCut,captureUs-175'000);
 +    const auto cut = moving(0,0,aux::FLAG_CUT);
 +    check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
-+    const bool cutSeed = !moving(2,2).depthValid;
-+    check("aux-sync: reacquires beyond the cut",cutSeed && moving(3,3).mvValid);
++    check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);
++    const auto cutBeforeReset = moving(0,0,aux::FLAG_CUT);
++    (void)sample(0,{},true);
++    const auto firstAfterReset = moving(8,8);
++    check("aux-sync: graph reset clears the post-cut acquisition shortcut", cutBeforeReset.cut &&
++          !firstAfterReset.depthValid && input.syncStats().state == Search && moving(9,9).mvValid);
 +
-+    const auto after400 = GetTickCount64();
-+    publish(2,0,after400-401);
++    const auto after400 = veyra::pipeline::aux::qpcUs();
++    publish(2,0,after400-401'000);
 +    check("aux-sync: stale entry cannot be selected", !sample(2).depthValid);
 +    const bool outageReady = moving(6,6).mvValid && submitAuxDepth(ctx,input,frame%2);
 +    const auto holdsBeforeOutage = input.syncStats().depthHoldCount;
@@ -2350,9 +2679,9 @@ index aeb175a..3130a19 100644
 +    ++stream;
 +    publish(1,0);
 +    check("aux-sync: optical marker still seeds before pairing", !sample(1,{stream,frame}).depthValid);
-+    publish(1,0,GetTickCount64()-375);
++    publish(1,0,veyra::pipeline::aux::qpcUs()-375'000);
 +    check("aux-sync: optical identity takes precedence and accepts 375 ms", sample(1,{stream,frame}).mvValid);
-+    publish(1,0,GetTickCount64()-401);
++    publish(1,0,veyra::pipeline::aux::qpcUs()-401'000);
 +    check("aux-sync: optical identity rejects after 400 ms", !sample(1,{stream,frame}).depthValid);
 +}
 +
@@ -2362,14 +2691,14 @@ index aeb175a..3130a19 100644
 +    const bool ready = box.view && input.initialize(ctx.device(),320,180);
 +    check("aux-sync: low-motion fixture initializes",ready);
 +    if (!ready) return;
-+    const uint64_t now = GetTickCount64();
++    const uint64_t now = veyra::pipeline::aux::qpcUs();
 +    int shift = 0;
-+    unsigned frame = 0, stream = 1, lead = 40;
++    unsigned frame = 0, stream = 1, lead = 40'000;
 +    const auto picture = [&](int step, bool reset = false, unsigned flicker = 0) {
 +        shift += step;
 +        aux::LumaThumb t{};
 +        t.valid = true;
-+        t.captureMs = now;
++        t.captureUs = now;
 +        for (unsigned y = 0; y < aux::kThumbH; ++y)
 +            for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift+flicker*(y%2));
 +        return input.select({},320,180,reset,frame%2,&t);
@@ -2386,15 +2715,15 @@ index aeb175a..3130a19 100644
 +    (void)pair(9,288);
 +    const auto lock = pair(12,384);
 +    const auto& stats = input.syncStats();
-+    lead = 60;
++    lead = 60'400;
 +    const auto shimmer = pair(1,-7,1); // R0 = 1.5/255, rho = (1.5 + 7/32)/1.5.
-+    std::printf("aux-sync: low-motion shimmer R0=%.5f rhoE=%.3f rhoBest=%.3f lead=%lld ms\n",
-+                stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<long long>(stats.leadMs));
++    std::printf("aux-sync: low-motion shimmer R0=%.5f rhoE=%.3f rhoBest=%.3f lead=%.1f ms\n",
++                stats.r0,stats.rhoExpected,stats.rhoBest,stats.leadMs);
 +    check("aux-sync: best expected frame stays locked through low-motion shimmer",lock.mvValid && shimmer.mvValid &&
 +          std::abs(stats.r0-.006f) < .0002f && std::abs(stats.rhoExpected-1.15f) < .01f &&
 +          stats.rhoExpected == stats.rhoBest && stats.state == aux::SyncState::Locked &&
-+          stats.leadMs == 60 && stats.learnedLeadMs == 40.0 && stats.slips == 0);
-+    lead = 40;
++          std::abs(stats.leadMs-60.4) < .001 && std::abs(stats.leadJitterMs-20.4) < .001 && stats.learnedLeadMs == 40.0 && stats.slips == 0);
++    lead = 40'000;
 +    const auto low = pair(2,8,1); // Two 8-bit codes R0, one quarter thumbnail pixel of warp.
 +    std::printf("aux-sync: adaptive low motion R0=%.5f rhoE=%.3f learnedLead=%.1f ms\n",
 +                stats.r0,stats.rhoExpected,stats.learnedLeadMs);
@@ -2406,7 +2735,7 @@ index aeb175a..3130a19 100644
 +    const auto reset = picture(0,true);
 +    check("aux-sync: graph history reset retains the current stream's lead",!reset.depthValid &&
 +          stats.state == aux::SyncState::Search && stats.hasLearnedLead && stats.learnedLeadMs == 40.0);
-+    lead = 150;
++    lead = 150'000;
 +    const auto first = pair(7,224);
 +    const auto second = pair(10,320);
 +    check("aux-sync: full-mailbox warm lock immediately rebases the lead",!first.depthValid && second.mvValid &&
@@ -2421,16 +2750,195 @@ index aeb175a..3130a19 100644
 +        ++frame;
 +        const auto s = picture(i == 0 ? 1 : i == 1 ? 2 : -2,false,(i+1)%2);
 +        contradiction &= stats.r0 > .004f && stats.r0 < .015f && stats.rhoExpected-stats.rhoBest >= .15f &&
-+            !s.mvValid && (i < 2 ? s.depthValid && s.reusePreviousDepth && stats.state == aux::SyncState::Locked :
-+                                    !s.depthValid && stats.state == aux::SyncState::Search);
++            !s.mvValid && s.depthValid && !s.reusePreviousDepth && stats.state == aux::SyncState::Coast;
 +    }
 +    std::printf("aux-sync: low-motion contradiction R0=%.5f rhoE=%.3f rhoBest=%.3f slips=%llu\n",
 +                stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<unsigned long long>(stats.slips));
-+    check("aux-sync: a stronger low-motion candidate still causes a slip after three contradictions",contradiction && stats.slips == 1);
++    check("aux-sync: low-motion contradictions cannot change phase",contradiction && stats.slips == 0 && stats.clear == 0);
 +    ++stream;
-+    lead = 40;
++    lead = 40'000;
 +    check("aux-sync: only a new stream clears learned timing",!pair(9,288).depthValid &&
 +          stats.state == aux::SyncState::Search && !stats.hasLearnedLead && stats.learnedLeadMs == 0.0);
++}
++
++struct TimedSyncFixture {
++    AuxMailbox box;
++    aux::Input input;
++    uint64_t baseUs = 0;
++    unsigned position = 0;
++    uint32_t stream = 61;
++    bool paced = false;
++    static constexpr uint64_t leadUs = 31'400, periodUs = 25'000;
++
++    explicit TimedSyncFixture(const wchar_t* name) : box(name), input(box.channel.c_str()) {}
++
++    bool initialize(gfx::D3D12DeviceContext& ctx) {
++        const bool ok = box.view && input.initialize(ctx.device(),320,180);
++        baseUs = aux::qpcUs() - (paced ? 100'000 : 320'000);
++        return ok;
++    }
++
++    void publish(unsigned frame, int16_t q4, uint32_t flags = 0, uint64_t timingUs = leadUs) {
++        box.publish(320,180,320,180,8,4,stream,frame,flags,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),
++                    baseUs+frame*periodUs-timingUs);
++    }
++
++    aux::Selection capture(unsigned frame, unsigned dx) {
++        // The dump worker consumes at capture cadence. A zero-interval burst
++        // deliberately reaches its queue cap before the writer is scheduled.
++        if (paced) Sleep(DWORD(periodUs/1000));
++        position += dx;
++        aux::LumaThumb thumb{};
++        thumb.valid = true;
++        thumb.captureUs = baseUs + frame*periodUs;
++        for (unsigned y = 0; y < aux::kThumbH; ++y) {
++            for (unsigned x = 0; x < aux::kThumbW; ++x) {
++                uint32_t n = (x+position)*374761393u + y*668265263u;
++                n = (n ^ (n >> 13)) * 1274126177u;
++                thumb.y[y*aux::kThumbW+x] = uint8_t(n >> 24);
++            }
++        }
++        return input.select({},320,180,false,frame%2,&thumb);
++    }
++
++    static unsigned motion(unsigned frame) { return frame + 2; }
++
++    bool lock() {
++        (void)capture(0,0);
++        aux::Selection last;
++        for (unsigned frame = 1; frame <= 4; ++frame) {
++            publish(frame,int16_t(motion(frame)*32));
++            last = capture(frame,motion(frame));
++        }
++        return last.mvValid && input.syncStats().state == aux::SyncState::Locked;
++    }
++};
++
++void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
++    using enum aux::SyncState;
++    for (const int offset : {-2,-1,1,2}) {
++        const auto label = L"lag-" + std::to_wstring(offset);
++        TimedSyncFixture f(label.c_str());
++        const bool ready = f.initialize(ctx) && f.lock() && submitAuxDepth(ctx,f.input,0);
++        check("aux-lag: active fixture locks and uploads depth",ready);
++        if (!ready) continue;
++        const auto& stats = f.input.syncStats();
++        const auto checkedBefore = stats.checked;
++        bool correct = true;
++        unsigned published = 4;
++        for (unsigned sequence = 5; sequence <= 7; ++sequence) {
++            const auto target = unsigned(int(sequence) + offset);
++            while (published < std::max(sequence,target)) {
++                ++published;
++                f.publish(published,int16_t(f.motion(published)*32));
++            }
++            const auto s = f.capture(sequence,f.motion(target));
++            correct &= stats.r0 >= .015f && stats.rhoExpected-stats.rhoBest >= .15f && s.depthValid && !s.cut;
++            if (sequence < 7) correct &= !s.mvValid && s.reusePreviousDepth && stats.slips == 0 && stats.match.frame == 4;
++            else correct &= s.mvValid && stats.state == Locked && stats.slips == 1 && stats.match.frame == target;
++        }
++        const auto votes = offset == -2 ? stats.minus2 : offset == -1 ? stats.minus1 : offset == 1 ? stats.plus1 : stats.plus2;
++        std::printf("aux-lag: offset=%+d checked=%llu clear=%llu own=%llu votes=%llu slips=%llu\n",offset,
++                    static_cast<unsigned long long>(stats.checked),static_cast<unsigned long long>(stats.clear),
++                    static_cast<unsigned long long>(stats.own),static_cast<unsigned long long>(votes),
++                    static_cast<unsigned long long>(stats.slips));
++        check("aux-lag: three same-direction wins are required to shift phase",correct && votes == 3 &&
++              stats.checked == checkedBefore+3 && stats.clear == 3 && stats.own == 1);
++    }
++
++    TimedSyncFixture f(L"lag-switch");
++    const bool ready = f.initialize(ctx) && f.lock() && submitAuxDepth(ctx,f.input,0);
++    bool alternating = ready;
++    if (ready) {
++        for (unsigned sequence = 5; sequence <= 8; ++sequence) f.publish(sequence,int16_t(f.motion(sequence)*32));
++        const auto ahead = f.capture(5,f.motion(6));
++        const auto behind = f.capture(6,f.motion(5));
++        const auto again = f.capture(7,f.motion(8));
++        const auto& stats = f.input.syncStats();
++        alternating = ahead.reusePreviousDepth && behind.reusePreviousDepth && again.reusePreviousDepth &&
++                      stats.clear == 3 && stats.plus1 == 2 && stats.minus1 == 1 && stats.slips == 0;
++    }
++    check("aux-lag: a direction change breaks the phase streak",alternating);
++
++    TimedSyncFixture gap(L"lag-prior-gap");
++    bool reanchored = gap.initialize(ctx) && gap.lock();
++    if (reanchored) {
++        gap.publish(6,256);
++        const auto depth = gap.capture(5,8);
++        const auto& stats = gap.input.syncStats();
++        reanchored = depth.depthValid && !depth.mvValid && !depth.reusePreviousDepth &&
++                     stats.state == Coast && stats.match.frame == 4 && stats.slips == 0;
++        reanchored = reanchored && gap.capture(6,8).mvValid && stats.state == Locked && stats.match.frame == 6;
++    }
++    check("aux-lag: missing expected entry re-anchors depth without an unverified phase shift",reanchored);
++}
++
++void testLeadPriorAndReplay(gfx::D3D12DeviceContext& ctx) {
++    using enum aux::SyncState;
++    LARGE_INTEGER frequency{}, before{}, after{};
++    QueryPerformanceFrequency(&frequency);
++    QueryPerformanceCounter(&before);
++    const auto nowUs = aux::qpcUs();
++    QueryPerformanceCounter(&after);
++    const auto toUs = [&](LARGE_INTEGER tick) { return uint64_t(double(tick.QuadPart)*1'000'000/frequency.QuadPart); };
++    check("aux-clock: microseconds are on the shared Windows QPC timeline",frequency.QuadPart >= 1'000'000 &&
++          nowUs+1 >= toUs(before) && nowUs <= toUs(after)+1);
++
++    auto path = std::filesystem::temp_directory_path() / (L"veyra-aux-phase3-" +
++        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(nowUs) + L".vaux");
++    aux::SyncStats live;
++    {
++        SetEnvironmentVariableW(L"VEYRA_AUX_DUMP",path.c_str());
++        TimedSyncFixture f(L"lead-prior");
++        SetEnvironmentVariableW(L"VEYRA_AUX_DUMP",nullptr);
++        f.paced = true;
++        const bool ready = f.initialize(ctx) && f.lock();
++        check("aux-dump: fixture locks with fractional lead",ready && std::abs(f.input.syncStats().learnedLeadMs-31.4) < .001);
++        if (!ready) return;
++        f.publish(5,0,aux::FLAG_CUT);
++        const auto firstCut = f.capture(5,0);
++        f.publish(6,32);
++        const auto menu = f.capture(6,0);
++        check("aux-sync: a still post-cut picture rejects median MV at two pixels",firstCut.cut && !firstCut.depthValid &&
++              !menu.depthValid && f.input.syncStats().state == Search);
++        f.publish(7,31,0,51'400);
++        const auto still = f.capture(7,0);
++        check("aux-sync: still post-cut recovery uses the learned QPC lead",still.mvValid && f.input.syncStats().state == Coast &&
++              f.input.syncStats().match.frame == 7 && std::abs(f.input.syncStats().learnedLeadMs-31.4) < .001);
++        check("aux-sync: static timing deviation is excluded from live jitter",still.mvValid &&
++              std::abs(f.input.syncStats().leadMs-51.4) < .001 && f.input.syncStats().leadJitterMs < .001);
++        f.publish(8,0,aux::FLAG_CUT);
++        const auto secondCut = f.capture(8,0);
++        f.publish(9,224);
++        const auto moving = f.capture(9,7);
++        check("aux-sync: moving post-cut scene recovers on the first valid pair",secondCut.cut && !secondCut.depthValid &&
++              moving.mvValid && f.input.syncStats().state == Locked);
++        f.publish(10,0,aux::FLAG_CUT);
++        (void)f.capture(10,0);
++        ++f.stream;
++        for (unsigned n = 11; n <= 14; ++n) {
++            const auto dx = n-8;
++            f.publish(n,int16_t(dx*32));
++            (void)f.capture(n,dx);
++        }
++        live = f.input.syncStats();
++    }
++    aux::SyncReplayStats replay;
++    const bool read = aux::replaySyncDump(path.c_str(),replay);
++    check("aux-dump: offline matcher reproduces live state, cuts, lead and counters",read &&
++          replay.locked == 4 && replay.coast == 1 && replay.search == 10 && replay.cuts == 3 &&
++          replay.recoveredCuts == 2 && replay.unresolvedCuts == 1 && replay.maxRecoveryFrames == 2 &&
++          replay.sync.match.stream == live.match.stream && replay.sync.match.frame == live.match.frame &&
++          replay.sync.matched == live.matched && replay.sync.checked == live.checked && replay.sync.own == live.own &&
++          replay.sync.clear == live.clear && std::abs(replay.leadP50Ms-31.4) < .001 && replay.jitterP99Ms < .001);
++    if (read) std::printf("aux-dump: round-trip file=%ls\n",path.c_str());
++    if (read) {
++        auto truncated = path;
++        truncated += L".truncated";
++        std::filesystem::copy_file(path,truncated);
++        std::filesystem::resize_file(truncated,std::filesystem::file_size(truncated)-1);
++        check("aux-dump: truncated records are rejected",!aux::replaySyncDump(truncated.c_str(),replay));
++    }
 +}
 +
 +struct TestCommands {
@@ -2718,7 +3226,25 @@ index aeb175a..3130a19 100644
 +
  } // namespace
  
- int main() {
+-int main() {
++int wmain(int argc, wchar_t** argv) {
++    if (argc != 1) {
++        aux::SyncReplayStats replay;
++        if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
++            std::fputs("Expected --replay <valid paired dump>\n",stderr);
++            return 2;
++        }
++        const auto& s = replay.sync;
++        const auto frames = replay.locked + replay.coast + replay.search;
++        std::puts(std::format("frames={} LOCKED={} COAST={} SEARCH={} coverage={:.1f}%",
++            frames,replay.locked,replay.coast,replay.search,100.0*(replay.locked+replay.coast)/frames).c_str());
++        std::puts(std::format("cuts={} recovered={} unresolved={} maxRecoveryFrames={} leadP50Ms={:.3f} leadP99Ms={:.3f} jitterP50Ms={:.3f} jitterP99Ms={:.3f}",
++            replay.cuts,replay.recoveredCuts,replay.unresolvedCuts,replay.maxRecoveryFrames,
++            replay.leadP50Ms,replay.leadP99Ms,replay.jitterP50Ms,replay.jitterP99Ms).c_str());
++        std::puts(std::format("checked={} clear={} own={} minus2={} minus1={} plus1={} plus2={} slips={}",
++            s.checked,s.clear,s.own,s.minus2,s.minus1,s.plus1,s.plus2,s.slips).c_str());
++        return 0;
++    }
      std::printf("guidance-provider: device bootstrap\n");
      gfx::D3D12DeviceContext ctx;
      gfx::DeviceContextDesc desc;
@@ -2731,7 +3257,7 @@ index aeb175a..3130a19 100644
      Status status;
      if (!ctx.initialize(desc, status)) {
          std::printf("guidance-provider: device init FAILED (no GPU run)\n");
-@@ -177,6 +945,34 @@ int main() {
+@@ -177,6 +1152,36 @@ int main() {
          check("zero:confidence-gpu-all-zero", false);
      }
  
@@ -2741,6 +3267,8 @@ index aeb175a..3130a19 100644
 +    testLumaThumb();
 +    testCleanSync(ctx);
 +    testNoiseAwareSync(ctx);
++    testLagHysteresis(ctx);
++    testLeadPriorAndReplay(ctx);
 +    testAuxNrExtentsAndFence(ctx);
 +    testAuxNrHud(ctx);
 +    testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
@@ -2875,10 +3403,10 @@ index 0000000..818a25c
 +Write-Output "AMD SDK files staged under $base"
 diff --git a/tools/aux_guidance/README.zh-CN.md b/tools/aux_guidance/README.zh-CN.md
 new file mode 100644
-index 0000000..6c0860c
+index 0000000..1e4bdaf
 --- /dev/null
 +++ b/tools/aux_guidance/README.zh-CN.md
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,155 @@
 +# PS5 画面与外部运动矢量接入 Veyra
 +核实与复现记录 · 2026-12-03
 +
@@ -2968,7 +3496,7 @@ index 0000000..6c0860c
 +## 逐帧接入和回退
 +
 +1. 受控生产者在一帧内生成画面、运动和深度。测试渲染器将帧号同时写入颜色图块和回读记录，三个 staging 槽轮换。拷贝完成后用事件查询和非阻塞 Map 读回，槽忙时舍弃本次导出。按 GPU 提供的行距分别取运动、深度及亮度。实时模式把已完成的网格放入三项有界队列，独立线程向发送进程交接，发送进程随即发出 UDP。生产者可复用 `bridge.transmit(sock, address, frame, packed_grid)`。PS5 商业游戏上的连续生产者仍缺少能提供这三个同步输出的接口。
-+2. 接收端按会话和帧号重组，校验语义、分片长度及整帧 CRC，再将原始网格发布到 Windows 同一登录会话的 16 槽共享内存。PS5 的 VGA2 包使用交付目录的 `handoff-poc/02-poc/bridge.py receive`。采集画面带有效帧码时优先精确配对。纯净 HDMI 使用去重保留画面的 160×90 亮度缩略图，比较当前亮度与按候选运动回采上一帧亮度的残差。连续三对匹配后锁定，静态时按顺序跟进，两次矛盾后重新搜索。`aux-sync` 每秒报告状态、残差、领先时间和回退次数。
++2. 接收端按会话和帧号重组 VGA1 与 VGA2，验证整帧 CRC 后把原始网格发布到 Windows 同一登录会话的 16 槽 `VGM2` 共享内存。采集画面有有效帧码时优先精确配对。纯净 HDMI 比较 160×90 亮度缩略图和候选运动回采残差。冷启动需要三次连续匹配。静止时优先选择接收领先时间最接近已学习值的候选，并要求中心运动中位数小于 2 个渲染像素。明显运动时，连续三次同向候选比分超过预期帧至少 0.15 才切换相位。`aux-sync` 每秒报告亚毫秒领先时间、最近 64 次已匹配领先时间的最大偏差、残差和相位检查计数。
 +3. 把 `VEYRA_AUX_GUIDANCE=1` 设在新启动的测试应用进程，选择采集预览、P010、自动内容去重、插帧运动源“光流”或适用的“自动”。有效标记进入 Veyra 原有的 `ContentDedup`。使用 FSR 3.1 时选 2×。使用 ANR 时，只有已装运行组件报告支持两个生成帧，3× 才能作为 40→120 的候选。DLSS-G 同样遵守设备能力查询。NVIDIA VFG 保留原有图像输入。[上游后端选择与倍率检查](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/EnhanceGraph.cpp) · [NVIDIA DLSS 硬件功能表](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
 +4. 对连续、同会话、尺寸吻合的图像对，计算着色器把压紧网格展开为工作画面的 RG16F 运动和 R32F 深度。深度通过校验时，MV 无效标志、至少 8 格达到 Q4 限幅，或至少 1% 的格子超过 512 像素都会让该对继续使用外部深度和视场，运动切换至已配置的光流。随后 10 个干净对保持光流，第 11 个恢复外部 MV。MV 单独切换保留 FG 历史，日志记录 `mv-fallback ... seed=0`。外部深度与图内深度切换时重新建立历史，日志记录 `source=... seed=1`。
 +5. GPU 上传使用每个槽自己的提交 fence。渲染线程尝试共享内存锁与 GPU 槽时均不等候。原型保持原有光流计算处于可用状态，便于逐帧回退，因此外部数据生效也仍有光流计算成本。
@@ -2983,6 +3511,16 @@ index 0000000..6c0860c
 +
 +要在第二台 Windows 机器从自有 GPU 测试场景实时发包，运行 `py -3 -B .\bridge.py send-owned --work .\work --to 192.168.1.40`。命令在 GPU 回读完成时发送 12 帧，并将同次渲染的 P010 原图和帧号保存在工作目录。该示例离屏渲染，可用来单独排查网络段。实际采集配对还要求视频源输出同一次渲染的画面与标记。
 +
++## 录制与离线复核同步
++
++在一次新的调试运行中，将 `VEYRA_AUX_DUMP` 设为尚不存在的输出文件路径。转储记录配对输入，包括亮度缩略图、收包时戳和发生变化的运动网格。后台写入最多 2400 帧或 768 MiB。写盘跟不上时保留连续的开头。关闭该次运行后，用同一个版本的测试程序回放：
++
++```powershell
++.\veyra_guidance_tests.exe --replay .\capture.vaux
++```
++
++回放直接运行同步跟踪器，输出 LOCKED、COAST、SEARCH 覆盖率、切镜恢复帧数、领先时间及偏差的 P50/P99 和相位检查计数。
++
 +普通的 PS5 HDMI 画面也有可直接使用的替代路径。用上游 Veyra 打开 4K Pro，核对实际协商的 2560×1440、120 Hz、P010 和 PQ，开启自动内容去重，再选择 RTX 上可用的 NVIDIA VFG 和界面提供的 3× 倍率。用视频统计分别观察独立源帧率、生成数和实际呈现率。这条路径用图像估算运动，能够与原生数据原型分开做画质、HUD 和输入延迟对比。[Veyra NVIDIA 构建](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.3) · [VFG 格式与倍率门控](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/VfgBackend.cpp)
 +
 +## 数据协议 v1
@@ -2993,7 +3531,7 @@ index 0000000..6c0860c
 +| 帧标识 | 会话使用新的非零 32 位 ID。帧号从 1 开始，连续有效对须 A=B−1。重启、计数回卷时换新会话。bit 0（`CUT`）拒绝该对外部引导。bit 1（`MV_INVALID`）只使外部运动失效。其余标志位保留，接收端会拒绝含未知位的条目。 |
 +| 运动和深度 | 从上到下逐行，每格小端 `<hhH` 共 6 字节。前两项是有符号位移乘 16，原点在左上，右和下为正，从 B 指向 A，以渲染像素计量，约定已去除投影抖动、含摄像机运动。最后一项为无限远反向 Z 乘 65535，0 代表无穷远。采样为全视口，无裁切、旋转和信箱黑边。本原型支持最大 320×180 网格，低分辨率前景轮廓会损失细节。 |
 +| 坐标换算 | X、Y 位移分别乘工作宽/渲染宽、工作高/渲染高。设源近平面 n，反向深度 d，供后端的普通 Z 为 `clamp((1000/999.9) × (1 − 0.1 × d/n), 0, 1)`，对应 Veyra 的 0.1–1000 米投影。传入垂直视场，视图基底沿用 Veyra 的虚拟相机。DLSS-G 仅在使用 `raw` 外部 MV 时设置 `motionVectorsDilated=1`。`hybrid`、`native` 和原有光流路径使用 `0`。FSR 3.1 的 PrepareV2 以 `motionVectorScale={1,1}` 接收工作像素位移。 |
-+| 分片与失效 | 每片最多 1140 字节载荷，单个 UDP 数据报不超过 1200 字节。CRC32 覆盖固定元数据和整个原始网格。重复及乱序分片可恢复。最多并行重组四帧，重组期限 50 ms。共享内存保留 16 帧，自 PC 接收并发布起 400 ms 内可用。接收 socket 请求 4 MiB 缓冲，读侧以零超时尝试共享内存锁。 |
++| 分片与失效 | 每片最多 1140 字节载荷，单个 UDP 数据报不超过 1200 字节。CRC32 覆盖固定元数据和线上载荷，VGA2 在校验后解压。重复及乱序分片可恢复。最多并行重组四帧，重组期限 50 ms。共享内存保留 16 帧，64 字节 `VGM2` 头的偏移 44 存放 Windows QPC 微秒时间戳，400 ms 内可用。接收 socket 请求 4 MiB 缓冲，读侧以零超时尝试共享内存锁。 |
 +| 光学帧码 | 原显示分辨率左上 192×8 像素，48×2 个 4×4 格，12 字节，高位先。前 10 字节是 VG、会话号和帧号（大端），最后是 CRC16-CCITT，初始值 0xffff。P010 的低、高亮度码值为 100/900。相同源帧的每个 HDMI 重复画面保留同一码。采集缩放、裁切或识别失败时回退。这个可见小块属于受控测试画面。 |
 +
 +## 复用已经持有的上游诊断文件
@@ -3103,11 +3641,11 @@ index 0000000..7e14be3
 +    raise SystemExit(0 if run(w,h,a.frames) else 1)
 diff --git a/tools/aux_guidance/bridge.py b/tools/aux_guidance/bridge.py
 new file mode 100644
-index 0000000..2c35926
+index 0000000..00bd100
 --- /dev/null
 +++ b/tools/aux_guidance/bridge.py
-@@ -0,0 +1,360 @@
-+"""Veyra auxiliary frame protocol v1. Python 3.10+, standard library only."""
+@@ -0,0 +1,637 @@
++"""Veyra VGA1/VGA2 auxiliary frames. Python 3.10+, optional native VGA2 codec."""
 +import argparse
 +import binascii
 +import ctypes
@@ -3121,7 +3659,7 @@ index 0000000..2c35926
 +import tempfile
 +import time
 +import zlib
-+from dataclasses import dataclass
++from dataclasses import dataclass, field
 +
 +META = struct.Struct("!4sBBHIIIQ6HffI")
 +PART = struct.Struct("!IHH")
@@ -3129,6 +3667,7 @@ index 0000000..2c35926
 +CHUNK = 1140                 # a multiple of six; UDP payload is 1200 bytes
 +CELL = struct.Struct("<hhH")  # +X right, +Y down; B -> A in render pixels x16
 +ENTRY = struct.Struct("<4sIIIQ6HffQIII")
++MAILBOX_MAGIC = b"VGM2"
 +SLOTS = 16
 +ASSEMBLY_SLOTS = 4  # bound incomplete UDP frames independently of mailbox history
 +MAX_W, MAX_H = 320, 180
@@ -3138,7 +3677,170 @@ index 0000000..2c35926
 +FLAG_CUT = 0x01
 +FLAG_MV_INVALID = 0x02  # Motion only. Forward the depth and original flags.
 +KNOWN_FLAGS = FLAG_CUT | FLAG_MV_INVALID
++WIRE_MAGIC = {1: b"VGA1", 2: b"VGA2"}
++STRIP = struct.Struct("!II")
++STRIP_ROWS = 32
++MVEX = struct.Struct("<4sIQ8I4f")
 +assert HEADER == 60 and ENTRY.size == 64
++
++
++def max_vga2_payload(gw, gh):
++    return gw * gh * CELL.size + STRIP.size * ((gh + STRIP_ROWS - 1) // STRIP_ROWS)
++
++
++def _load_vga2():
++    if os.name != "nt":
++        return None
++    override = os.environ.get("VEYRA_VGA2_DLL")
++    path = Path(override) if override else Path(__file__).with_name("vga2_decode.dll")
++    try:
++        dll = ctypes.CDLL(str(path.resolve()))
++        dll.vga2_decode_strips.argtypes = [
++            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
++            ctypes.c_void_p, ctypes.c_size_t,
++        ]
++        dll.vga2_encode_strips.argtypes = [
++            ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
++            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
++        ]
++        dll.vga2_decode_strips.restype = dll.vga2_encode_strips.restype = ctypes.c_int
++        return dll
++    except (OSError, AttributeError):
++        return None
++
++
++_VGA2 = _load_vga2()
++DECODER = "native-dll" if _VGA2 is not None else "python"
++
++
++def _vga2_grid_size(gw, gh):
++    if not (0 < gw <= MAX_W and 0 < gh <= MAX_H):
++        raise ValueError("Invalid VGA2 grid")
++    return gw * gh * CELL.size
++
++
++def _lz4_block(src, expected):
++    """Decode one LZ4 block with no dictionary and an exact output length."""
++    out = bytearray()
++    pos = 0
++    matched = False
++
++    def length(base):
++        nonlocal pos
++        if base == 15:
++            while True:
++                if pos >= len(src):
++                    raise ValueError("Truncated LZ4 length")
++                extra = src[pos]
++                pos += 1
++                base += extra
++                if extra != 255:
++                    break
++        return base
++
++    while pos < len(src):
++        token = src[pos]
++        pos += 1
++        literals = length(token >> 4)
++        if literals > len(src) - pos or literals > expected - len(out):
++            raise ValueError("LZ4 literal run exceeds strip")
++        out.extend(src[pos:pos + literals])
++        pos += literals
++        if pos == len(src):
++            if len(out) == expected and (not matched or literals >= 5):
++                return out
++            break
++        if len(src) - pos < 2 or expected - len(out) < 12:
++            raise ValueError("Invalid LZ4 match position")
++        offset = src[pos] | (src[pos + 1] << 8)
++        pos += 2
++        match = length(token & 15) + 4
++        if not 0 < offset <= len(out) or match > expected - len(out) - 5:
++            raise ValueError("Invalid LZ4 match")
++        start = len(out) - offset
++        if match <= offset:
++            out.extend(out[start:start + match])
++        else:
++            out.extend((out[start:] * ((match + offset - 1) // offset))[:match])
++        matched = True
++    raise ValueError("LZ4 output length mismatch")
++
++
++def decode_vga2_python(src, gw, gh):
++    out = bytearray(_vga2_grid_size(gw, gh))
++    src = memoryview(src)
++    pos = 0
++    for y in range(0, gh, STRIP_ROWS):
++        rows = min(STRIP_ROWS, gh - y)
++        cells = rows * gw
++        if len(src) - pos < STRIP.size:
++            raise ValueError("Truncated VGA2 strip header")
++        raw, comp = STRIP.unpack_from(src, pos)
++        pos += STRIP.size
++        if raw != cells * CELL.size or comp >= raw or (comp or raw) > len(src) - pos:
++            raise ValueError("Invalid VGA2 strip length")
++        block = src[pos:pos + (comp or raw)]
++        planes = _lz4_block(block, raw) if comp else block
++        pos += comp or raw
++        for b in range(CELL.size):
++            plane = planes[b*cells:(b+1)*cells]
++            for row in range(rows):
++                start = row * gw
++                dst = ((y + row) * gw) * CELL.size + b
++                value = 0
++                for delta in plane[start:start + gw]:
++                    value ^= delta
++                    out[dst] = value
++                    dst += CELL.size
++    if pos != len(src):
++        raise ValueError("Trailing bytes after VGA2 strips")
++    return out
++
++
++def decode_vga2_native(src, gw, gh):
++    out = bytearray(_vga2_grid_size(gw, gh))
++    dst = (ctypes.c_uint8 * len(out)).from_buffer(out)
++    rc = _VGA2.vga2_decode_strips(bytes(src), len(src), gw, gh, dst, len(out))
++    if rc:
++        raise ValueError(f"Invalid VGA2 payload (native error {rc})")
++    return out
++
++
++def decode_vga2(src, gw, gh):
++    if _VGA2 is not None:
++        return decode_vga2_native(src, gw, gh)
++    return decode_vga2_python(src, gw, gh)
++
++
++def encode_vga2(src, gw, gh):
++    if len(src) != _vga2_grid_size(gw, gh):
++        raise ValueError("Grid length mismatch")
++    if _VGA2 is not None:
++        dst = ctypes.create_string_buffer(max_vga2_payload(gw, gh))
++        written = ctypes.c_size_t()
++        rc = _VGA2.vga2_encode_strips(bytes(src), gw, gh, dst, len(dst), ctypes.byref(written))
++        if rc:
++            raise ValueError(f"VGA2 encode failed (native error {rc})")
++        return dst[:written.value]
++
++    # Raw planes are a valid VGA2 strip representation without the native encoder.
++    wire = bytearray()
++    for y in range(0, gh, STRIP_ROWS):
++        rows = min(STRIP_ROWS, gh - y)
++        cells = rows * gw
++        planes = bytearray(cells * CELL.size)
++        for b in range(CELL.size):
++            for row in range(rows):
++                start = ((y + row) * gw) * CELL.size + b
++                dst = b * cells + row * gw
++                previous = 0
++                for value in src[start:start + gw*CELL.size:CELL.size]:
++                    planes[dst] = value ^ previous
++                    dst += 1
++                    previous = value
++        wire.extend(STRIP.pack(len(planes), 0))
++        wire.extend(planes)
++    return wire
 +
 +
 +@dataclass(frozen=True)
@@ -3156,6 +3858,8 @@ index 0000000..2c35926
 +    near_m: float
 +    fov_y: float
 +    flags: int = 0
++    version: int = 1
++    wire_size: int | None = field(default=None, compare=False)
 +
 +    @property
 +    def size(self):
@@ -3164,7 +3868,7 @@ index 0000000..2c35926
 +    def valid(self):
 +        return (0 < self.stream <= 0xffffffff and 0 < self.frame <= 0xffffffff
 +                and self.previous == self.frame-1 and 0 < self.source_us < 2**64
-+                and self.flags in range(KNOWN_FLAGS + 1)
++                and self.flags in range(KNOWN_FLAGS + 1) and self.version in WIRE_MAGIC
 +                and 0 < self.grid_w <= min(self.render_w, MAX_W)
 +                and 0 < self.grid_h <= min(self.render_h, MAX_H)
 +                and max(self.render_w, self.render_h, self.display_w, self.display_h) <= 8192
@@ -3172,29 +3876,40 @@ index 0000000..2c35926
 +                and self.render_w * self.display_h == self.render_h * self.display_w
 +                and .001 <= self.near_m <= 10 and .1 <= self.fov_y <= 3.1)
 +
-+    def metadata(self):
++    def valid_wire_size(self, size):
++        if self.version == 1:
++            return size == self.size
++        return size is not None and 0 < size <= max_vga2_payload(self.grid_w, self.grid_h)
++
++    def metadata(self, wire_size=None):
 +        if not self.valid():
 +            raise ValueError("Unsupported frame geometry, identity, projection or flags")
-+        return META.pack(b"VGA1", 1, self.flags, HEADER, self.stream, self.frame,
++        if wire_size is None:
++            wire_size = self.size if self.version == 1 else self.wire_size
++        if not self.valid_wire_size(wire_size):
++            raise ValueError("Invalid wire payload length")
++        return META.pack(WIRE_MAGIC[self.version], self.version, self.flags, HEADER, self.stream, self.frame,
 +                         self.previous, self.source_us, self.render_w, self.render_h,
 +                         self.display_w, self.display_h, self.grid_w, self.grid_h,
-+                         self.near_m, self.fov_y, self.size)
++                         self.near_m, self.fov_y, wire_size)
 +
 +    @classmethod
 +    def parse(cls, data):
 +        magic, version, flags, header, *values, size = META.unpack_from(data)
-+        if (magic, version, header) != (b"VGA1", 1, HEADER):
++        if header != HEADER or WIRE_MAGIC.get(version) != magic:
 +            raise ValueError("Unknown wire layout")
-+        frame = cls(*values, flags)
-+        if not frame.valid() or size != frame.size:
++        frame = cls(*values, flags, version, size if version == 2 else None)
++        if not frame.valid() or not frame.valid_wire_size(size):
 +            raise ValueError("Inconsistent metadata")
 +        return frame
 +
 +
 +def packets(frame, payload):
-+    meta = frame.metadata()
 +    if len(payload) != frame.size:
 +        raise ValueError("Grid length mismatch")
++    if frame.version == 2:
++        payload = encode_vga2(payload, frame.grid_w, frame.grid_h)
++    meta = frame.metadata(len(payload))
 +    crc = zlib.crc32(payload, zlib.crc32(meta))
 +    count = (len(payload) + CHUNK-1)//CHUNK
 +    for i in range(count):
@@ -3207,14 +3922,14 @@ index 0000000..2c35926
 +        self.finished = {}
 +        self.rejected = 0
 +        self.expired = 0
++        self.vga1 = self.vga2 = self.wire_bytes = self.decode_ns = 0
 +
 +    def retire(self, key, now):
 +        self.finished[key] = now
 +        if len(self.finished) > 64:
 +            del self.finished[next(iter(self.finished))]
 +
-+    def ingest(self, packet, now=None):
-+        now = time.monotonic() if now is None else now
++    def expire(self, now):
 +        for key, item in list(self.pending.items()):
 +            if now-item[0] > ASSEMBLY_S:
 +                del self.pending[key]
@@ -3223,6 +3938,10 @@ index 0000000..2c35926
 +        for key, when in list(self.finished.items()):
 +            if now-when > .25:
 +                del self.finished[key]
++
++    def ingest(self, packet, now=None):
++        now = time.monotonic() if now is None else now
++        self.expire(now)
 +        if len(packet) <= HEADER or len(packet) > HEADER+CHUNK:
 +            self.rejected += 1
 +            return None
@@ -3235,9 +3954,10 @@ index 0000000..2c35926
 +        key = (frame.stream, frame.frame)
 +        if key in self.finished:
 +            return None
-+        expected = (frame.size + CHUNK-1)//CHUNK
++        wire_size = frame.size if frame.version == 1 else frame.wire_size
++        expected = (wire_size + CHUNK-1)//CHUNK
 +        body = memoryview(packet)[HEADER:]
-+        if count != expected or index >= count or len(body) != min(CHUNK,frame.size-index*CHUNK):
++        if count != expected or index >= count or len(body) != min(CHUNK, wire_size-index*CHUNK):
 +            self.rejected += 1
 +            return None
 +        meta = packet[:META.size]
@@ -3247,7 +3967,7 @@ index 0000000..2c35926
 +                del self.pending[oldest]
 +                self.retire(oldest, now)
 +                self.expired += 1
-+            self.pending[key] = (now, meta, crc, bytearray(frame.size), set())
++            self.pending[key] = (now, meta, crc, bytearray(wire_size), set())
 +        _, stored_meta, check, buf, seen = self.pending[key]
 +        offset = index*CHUNK
 +        if check != crc or stored_meta != meta or (index in seen and body != buf[offset:offset+len(body)]):
@@ -3264,6 +3984,18 @@ index 0000000..2c35926
 +        if zlib.crc32(buf,zlib.crc32(meta)) != crc:
 +            self.rejected += 1
 +            return None
++        if frame.version == 2:
++            started = time.perf_counter_ns()
++            try:
++                buf = decode_vga2(buf, frame.grid_w, frame.grid_h)
++            except ValueError:
++                self.rejected += 1
++                return None
++            self.decode_ns += time.perf_counter_ns() - started
++            self.vga2 += 1
++        else:
++            self.vga1 += 1
++        self.wire_bytes += wire_size + count * HEADER
 +        return frame, buf
 +
 +
@@ -3273,18 +4005,30 @@ index 0000000..2c35926
 +            raise OSError("Veyra shared memory requires Windows")
 +        from ctypes import wintypes as w
 +        self.win = ctypes.WinDLL("kernel32", use_last_error=True)
++        qpc_arg = [ctypes.POINTER(ctypes.c_int64)]
 +        for name, args, ret in [
 +            ("CreateMutexW",[w.LPVOID,w.BOOL,w.LPCWSTR],w.HANDLE),
 +            ("ReleaseMutex",[w.HANDLE],w.BOOL),("WaitForSingleObject",[w.HANDLE,w.DWORD],w.DWORD),
-+            ("CloseHandle",[w.HANDLE],w.BOOL),("GetTickCount64",[],ctypes.c_uint64)]:
++            ("CloseHandle",[w.HANDLE],w.BOOL),
++            ("QueryPerformanceCounter",qpc_arg,w.BOOL),("QueryPerformanceFrequency",qpc_arg,w.BOOL)]:
 +            api = getattr(self.win,name)
 +            api.argtypes, api.restype = args, ret
++        frequency = ctypes.c_int64()
++        if not self.win.QueryPerformanceFrequency(ctypes.byref(frequency)):
++            raise ctypes.WinError(ctypes.get_last_error())
++        self._qpc_frequency = frequency.value
 +        self.lock = self.win.CreateMutexW(None,False,channel+".Lock")
 +        if not self.lock:
 +            raise ctypes.WinError(ctypes.get_last_error())
 +        self.mem = mmap.mmap(-1, SLOTS*SLOT_BYTES, tagname=channel+".Frames")
 +        self.published = self.busy = 0
 +        self.latest = [None]*SLOTS
++
++    def qpc_us(self):
++        counter = ctypes.c_int64()
++        if not self.win.QueryPerformanceCounter(ctypes.byref(counter)):
++            raise ctypes.WinError(ctypes.get_last_error())
++        return (counter.value * 1_000_000) // self._qpc_frequency
 +
 +    def publish(self, f, data):
 +        slot = f.frame % SLOTS
@@ -3293,8 +4037,8 @@ index 0000000..2c35926
 +            return False
 +        if len(data) != f.size or not f.valid():
 +            return False
-+        now = self.win.GetTickCount64()
-+        entry = ENTRY.pack(b"VGM1", f.stream, f.frame, f.previous, f.source_us,
++        now = self.qpc_us()
++        entry = ENTRY.pack(MAILBOX_MAGIC, f.stream, f.frame, f.previous, f.source_us,
 +                           f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
 +                           f.near_m,f.fov_y,now,f.flags,len(data),0)
 +        lockstate = self.win.WaitForSingleObject(self.lock, 5)
@@ -3334,10 +4078,42 @@ index 0000000..2c35926
 +def read_record(path):
 +    with Path(path).open("rb") as source:
 +        frame = Frame.parse(source.read(META.size))
-+        data = source.read(frame.size+1)
-+        if len(data)!=frame.size:
++        size = frame.size if frame.version == 1 else frame.wire_size
++        data = source.read(size + 1)
++        if len(data) != size:
 +            raise ValueError("Offline record length mismatch")
++        if frame.version == 2:
++            data = decode_vga2(data, frame.grid_w, frame.grid_h)
 +        return frame,data
++
++
++def read_mvex(path, fps=40.0):
++    if not math.isfinite(fps) or fps <= 0:
++        raise ValueError("MVEX replay FPS must be positive and finite")
++    with Path(path).open("rb") as source:
++        header = source.read(MVEX.size)
++        if len(header) != MVEX.size:
++            raise ValueError("Truncated MVEX header")
++        magic, version, seq, rw, rh, gw, gh, bad, _, _, cut, fov, *_ = MVEX.unpack(header)
++        if (magic, version) != (b"MVEX", 1) or not 0 < seq <= 0xffffffff or cut not in (0, 1):
++            raise ValueError("Invalid MVEX identity or flags")
++        # Snapshots have no timestamp. Use the sequence at the replay source rate.
++        source_us = max(1, round(seq * 1_000_000 / fps))
++        flags = (FLAG_CUT if cut else 0) | (FLAG_MV_INVALID if bad >= 16 else 0)
++        fov = fov if .1 <= fov <= 3.1 else 1.05
++        frame = Frame(0x50353031, seq, seq-1, source_us, rw, rh, 2560, 1440,
++                      gw, gh, .05, fov, flags, version=2)
++        if not frame.valid():
++            raise ValueError("Invalid MVEX geometry or timing")
++        cells = gw * gh
++        data = source.read(cells * 8 + 1)
++        if len(data) != cells * 8:
++            raise ValueError("MVEX grid length mismatch")
++    # The final two bytes of each console cell contain luma and scan flags.
++    raw = bytearray(frame.size)
++    for b in range(CELL.size):
++        raw[b::CELL.size] = data[b::8]
++    return frame, raw
 +
 +
 +def transmit(sock, address, frame, data):
@@ -3345,12 +4121,12 @@ index 0000000..2c35926
 +        sock.sendto(datagram,address)
 +
 +
-+def replay(args):
++def replay(args, load_record=read_record):
 +    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
 +        start = time.monotonic()
 +        origin = None
 +        for path in args.records:
-+            frame,data=read_record(path)
++            frame,data=load_record(path)
 +            if origin is None:
 +                origin=frame.source_us
 +            delay = start+(frame.source_us-origin)/1e6-time.monotonic()
@@ -3358,6 +4134,10 @@ index 0000000..2c35926
 +                time.sleep(delay)
 +            transmit(sock,(args.to,args.port),frame,data)
 +    print(f"Sent {len(args.records)} sideband frames")
++
++
++def replay_mvex(args):
++    replay(args, lambda path: read_mvex(path, args.fps))
 +
 +
 +def stream_owned(producer, parent, address):
@@ -3390,26 +4170,54 @@ index 0000000..2c35926
 +
 +def receive_one(sock, allowed_peer, assembler, box):
 +    packet, peer = sock.recvfrom(65535)
-+    if peer[0] != allowed_peer:
++    if allowed_peer not in ("any", "0.0.0.0") and peer[0] != allowed_peer:
 +        return False
 +    result = assembler.ingest(packet)
 +    return bool(result and box.publish(*result))
 +
 +
 +def receive(args):
++    interval = getattr(args, "stats_interval", 2.0)
 +    assembler, box = Assembler(), Mailbox()
 +    try:
 +        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
 +            sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4*1024*1024)
 +            sock.bind((args.bind,args.port))
++            sock.settimeout(min(interval, .25) if interval else .25)
 +            print(f"Receiving {sock.getsockname()} from {args.peer}; Ctrl+C stops",flush=True)
++            last = time.monotonic()
++            last_frames = last_vga2 = last_bytes = last_decode = 0
 +            while True:
-+                receive_one(sock,args.peer,assembler,box)
++                try:
++                    receive_one(sock,args.peer,assembler,box)
++                except socket.timeout:
++                    assembler.expire(time.monotonic())
++                now = time.monotonic()
++                if interval and now-last >= interval:
++                    frames = assembler.vga1 + assembler.vga2
++                    n = frames - last_frames
++                    n2 = assembler.vga2 - last_vga2
++                    avg_wire = (assembler.wire_bytes - last_bytes) / n if n else 0
++                    decode_ms = (assembler.decode_ns - last_decode) / n2 / 1e6 if n2 else 0
++                    print(f"rx_fps={n/(now-last):.2f} published={box.published} "
++                          f"vga1={assembler.vga1} vga2={assembler.vga2} avg_wire={avg_wire:.0f}B "
++                          f"decode_ms={decode_ms:.3f} busy={box.busy} expired={assembler.expired} "
++                          f"rejected={assembler.rejected} decoder={DECODER}", flush=True)
++                    last = now
++                    last_frames, last_vga2 = frames, assembler.vga2
++                    last_bytes, last_decode = assembler.wire_bytes, assembler.decode_ns
 +    except KeyboardInterrupt:
 +        pass
 +    finally:
 +        print(f"published={box.published} busy={box.busy} expired={assembler.expired} rejected={assembler.rejected}")
 +        box.close()
++
++
++def stats_interval(value):
++    seconds = float(value)
++    if not math.isfinite(seconds) or seconds < 0:
++        raise argparse.ArgumentTypeError("stats interval must be finite and nonnegative")
++    return seconds
 +
 +
 +def convert_dump(a):
@@ -3439,14 +4247,21 @@ index 0000000..2c35926
 +    s=p.add_subparsers(required=True)
 +    r=s.add_parser("receive",help="Windows UDP receiver for the patched Veyra")
 +    r.add_argument("--bind",default="127.0.0.1")
-+    r.add_argument("--peer",default="127.0.0.1",help="exact sender IPv4 address")
++    r.add_argument("--peer",default="127.0.0.1",help="exact sender IPv4 address, or any")
 +    r.add_argument("--port",type=int,default=45941)
++    r.add_argument("--stats-interval",type=stats_interval,default=2.0,help="seconds between stats, or 0 to disable")
 +    r.set_defaults(run=receive)
 +    r=s.add_parser("replay",help="send offline records to a receiver in source-time order")
 +    r.add_argument("records",nargs="+")
 +    r.add_argument("--to",default="127.0.0.1")
 +    r.add_argument("--port",type=int,default=45941)
 +    r.set_defaults(run=replay)
++    r=s.add_parser("replay-mvex",help="replay PS5 MVEX snapshots as VGA2")
++    r.add_argument("records",nargs="+",type=Path)
++    r.add_argument("--to",default="127.0.0.1")
++    r.add_argument("--port",type=int,default=45941)
++    r.add_argument("--fps",type=float,default=40.0,help="source FPS for snapshot sequence timing")
++    r.set_defaults(run=replay_mvex)
 +    r=s.add_parser("send-owned",help="stream completed GPU readbacks live from the included renderer")
 +    r.add_argument("--producer",type=Path,default=Path(__file__).with_name("owned_capture.exe"))
 +    r.add_argument("--work",type=Path,required=True)
@@ -3469,10 +4284,10 @@ index 0000000..2c35926
 +    main()
 diff --git a/tools/aux_guidance/demo.py b/tools/aux_guidance/demo.py
 new file mode 100644
-index 0000000..bff4aaa
+index 0000000..fd7b8bf
 --- /dev/null
 +++ b/tools/aux_guidance/demo.py
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,154 @@
 +"""Replay an owned two-layer scene across real loopback UDP and D3D12 WARP."""
 +import argparse
 +import csv
@@ -3485,7 +4300,7 @@ index 0000000..bff4aaa
 +import time
 +import zlib
 +
-+from bridge import Assembler, Frame, Mailbox, packets, receive_one, stream_owned
++from bridge import Assembler, ENTRY, Frame, MAILBOX_MAGIC, Mailbox, SLOT_BYTES, SLOTS, packets, receive_one, stream_owned
 +
 +
 +def test_live_source(directory,binary):
@@ -3563,11 +4378,16 @@ index 0000000..bff4aaa
 +                if mode=="corrupt":
 +                    altered=bytearray(parts[-1]); altered[-1]^=1; parts[-1]=bytes(altered)
 +                published=0
++                started_us=box.qpc_us()
 +                for part in parts:
 +                    tx.sendto(part,rx.getsockname())
 +                    published+=receive_one(rx,"127.0.0.1",mailbox,box)
 +                if published!=(mode=="all"):
 +                    raise RuntimeError(f"Unexpected reassembly for frame {n}: {published}")
++                if published:
++                    header=ENTRY.unpack_from(box.mem,n%SLOTS*SLOT_BYTES)
++                    if header[0]!=MAILBOX_MAGIC or not started_us<=header[13]<=box.qpc_us():
++                        raise RuntimeError(f"Invalid VGM2 receipt timestamp for frame {n}")
 +            count=0
 +            def check(n, action, want, reason):
 +                nonlocal count
@@ -3962,10 +4782,10 @@ index 0000000..4a01db2
 +} catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 diff --git a/tools/aux_guidance/pc_check.cpp b/tools/aux_guidance/pc_check.cpp
 new file mode 100644
-index 0000000..5f364a8
+index 0000000..e5c3e87
 --- /dev/null
 +++ b/tools/aux_guidance/pc_check.cpp
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,187 @@
 +// Exercises the same Input, marker decoder, shader and textures used by the Veyra patch.
 +// The probe waits only to inspect its own test results; Input never waits on the network.
 +#include "veyra/pipeline/AuxGuidance.h"
@@ -4116,6 +4936,8 @@ index 0000000..5f364a8
 +    verifyCadence(argv[1]);
 +    std::string name=argv[2]; std::wstring wide(name.begin(),name.end());
 +    aux::Input input(wide.c_str()); Probe probe(input);
++    std::clog << "VGM2 reader QPC clockUs=" << aux::qpcUs()
++              << " retentionUs=" << aux::maxAgeUs << '\n';
 +#ifdef AUX_FSR_CHECK
 +    FsrTest fsr;fsr.open(probe.dev.Get());
 +    std::cout<<"READY FSR3"<<std::endl;
@@ -4153,19 +4975,29 @@ index 0000000..5f364a8
 +} catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 diff --git a/tools/aux_guidance/test_bridge.py b/tools/aux_guidance/test_bridge.py
 new file mode 100644
-index 0000000..6b6bf6c
+index 0000000..471bf48
 --- /dev/null
 +++ b/tools/aux_guidance/test_bridge.py
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,390 @@
 +import argparse
++import ctypes
++import io
 +import math
++import mmap
 +import os
++import random
++import socket
++import statistics
 +from dataclasses import replace
 +import struct
++import time
 +import unittest
++from unittest.mock import patch
 +from pathlib import Path
 +import tempfile
++import zlib
 +
++import bridge
 +from bridge import Assembler, CELL, CHUNK, ENTRY, Frame, HEADER, Mailbox, META, PART, SLOTS, SLOT_BYTES, convert_dump, packets, read_record
 +
 +F=Frame(7,12,11,300000,2560,1440,2560,1440,33,11,.05,1.05)
@@ -4173,7 +5005,7 @@ index 0000000..6b6bf6c
 +
 +
 +class ProtocolTests(unittest.TestCase):
-+    @unittest.skipUnless(os.name == "nt", "Windows VGM1 shared memory")
++    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
 +    def test_mailbox_16_slot_wraparound(self):
 +        box = Mailbox(rf"Local\VeyraAuxV1.Test.Wrap.{os.getpid()}")
 +        try:
@@ -4186,28 +5018,55 @@ index 0000000..6b6bf6c
 +            for n in range(base + 1, base + SLOTS + 1):
 +                offset = n % SLOTS * SLOT_BYTES
 +                header = ENTRY.unpack_from(box.mem, offset)
-+                self.assertEqual(header[:4], (b"VGM1", F.stream, n, n-1))
++                self.assertEqual(header[:4], (b"VGM2", F.stream, n, n-1))
 +                self.assertEqual(CELL.unpack_from(box.mem, offset + ENTRY.size), (n, -n, 5570))
 +            self.assertEqual((box.published, box.busy), (17, 0))
 +        finally:
 +            box.close()
 +
-+    @unittest.skipUnless(os.name == "nt", "Windows VGM1 shared memory")
++    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
 +    def test_mailbox_400_ms_window(self):
 +        box = Mailbox(rf"Local\VeyraAuxV1.Test.Retention.{os.getpid()}")
 +        try:
-+            # A deterministic 40 Hz receipt clock makes the inclusive consumer
-+            # cut-off test independent of Windows tick granularity.
-+            clock = 10000
-+            box.win.GetTickCount64 = lambda: clock
++            # A deterministic 40 Hz clock exercises the inclusive 400 ms cut-off.
++            clock = 10_000_000
++            box.qpc_us = lambda: clock
 +            for n in range(F.frame, F.frame + SLOTS):
 +                frame = replace(F, frame=n, previous=n-1, source_us=n*25000)
 +                self.assertTrue(box.publish(frame, DATA))
-+                clock += 25
++                clock += 25_000
 +            received = [ENTRY.unpack_from(box.mem, n*SLOT_BYTES)[13] for n in range(SLOTS)]
-+            self.assertEqual(sorted(clock - stamp for stamp in received), list(range(25, 401, 25)))
-+            self.assertEqual(sum(0 <= clock - stamp <= 400 for stamp in received), 16)
-+            self.assertEqual(sum(0 <= clock + 1 - stamp <= 400 for stamp in received), 15)
++            self.assertEqual(sorted(clock - stamp for stamp in received), list(range(25_000, 400_001, 25_000)))
++            self.assertEqual(sum(0 <= clock - stamp <= 400_000 for stamp in received), 16)
++            self.assertEqual(sum(0 <= clock + 1 - stamp <= 400_000 for stamp in received), 15)
++        finally:
++            box.close()
++
++    @unittest.skipUnless(os.name == "nt", "Windows VGM2 shared memory")
++    def test_qpc_microseconds_and_vgm2_layout(self):
++        box = Mailbox(rf"Local\VeyraAuxV1.Test.Qpc.{os.getpid()}")
++        try:
++            start = time.perf_counter_ns() // 1000
++            self.assertTrue(box.publish(F, DATA))
++            end = time.perf_counter_ns() // 1000
++            slot = F.frame % SLOTS * SLOT_BYTES
++            self.assertEqual(ENTRY.size, 64)
++            self.assertEqual(box.mem[slot:slot+4], b"VGM2")
++            received_us, = struct.unpack_from("<Q", box.mem, slot+44)
++            self.assertLessEqual(start, received_us)
++            self.assertLessEqual(received_us, end)
++
++            # Fractional milliseconds survive the same conversion used by publish().
++            base = box._qpc_frequency * 10
++            ticks = base + box._qpc_frequency * 413 // 1_000_000
++
++            def counter(out):
++                ctypes.cast(out, ctypes.POINTER(ctypes.c_int64))[0] = ticks
++                return True
++
++            with patch.object(box.win, "QueryPerformanceCounter", side_effect=counter):
++                self.assertEqual(box.qpc_us(), (ticks * 1_000_000) // box._qpc_frequency)
++                self.assertIn(box.qpc_us() - 10_000_000, (412, 413))
 +        finally:
 +            box.close()
 +
@@ -4290,6 +5149,222 @@ index 0000000..6b6bf6c
 +            with self.assertRaises(ValueError): convert_dump(a)
 +            source.write_bytes(b"short")
 +            with self.assertRaises(ValueError): convert_dump(a)
++
++
++SNAPSHOT = Path(__file__).resolve().parents[3] / "mvexport" / "snapshots" / "ps5-mvexport-02-670.bin"
++
++
++class VGA2Tests(unittest.TestCase):
++    def snapshot(self):
++        if not SNAPSHOT.is_file():
++            self.skipTest(f"PS5 snapshot missing: {SNAPSHOT}")
++        return bridge.read_mvex(SNAPSHOT)
++
++    def snapshot_bytes(self):
++        # Read the console cells independently of read_mvex's byte-plane extraction.
++        cells = SNAPSHOT.read_bytes()[64:]
++        return b"".join(CELL.pack(mx, my, depth) for mx, my, depth, _ in struct.iter_unpack("<hhHH", cells))
++
++    def require_native(self):
++        self.assertIsNotNone(bridge._VGA2, "build vga2_decode.dll before running VGA2 native tests")
++
++    def wire_packets(self, frame, wire):
++        meta = frame.metadata(len(wire))
++        crc = zlib.crc32(wire, zlib.crc32(meta))
++        count = (len(wire) + CHUNK - 1) // CHUNK
++        return [meta + PART.pack(crc, i, count) + wire[i*CHUNK:(i+1)*CHUNK] for i in range(count)]
++
++    def test_native_python_parity_and_raw_strip(self):
++        self.require_native()
++        self.assertEqual(bridge.DECODER, "native-dll")
++        for gw, gh in ((1, 1), (31, 17), (320, 180)):
++            with self.subTest(grid=(gw, gh)):
++                raw = b"".join(CELL.pack(i % 13 - 6, -(i % 17), i % 41) for i in range(gw * gh))
++                wire = bridge.encode_vga2(raw, gw, gh)
++                self.assertEqual(bridge.decode_vga2_native(wire, gw, gh), raw)
++                self.assertEqual(bridge.decode_vga2_python(wire, gw, gh), raw)
++                if gw > 1:
++                    self.assertGreater(bridge.STRIP.unpack_from(wire)[1], 0)
++        raw = random.Random(732).randbytes(31 * 17 * CELL.size)
++        wire = bridge.encode_vga2(raw, 31, 17)
++        self.assertEqual(bridge.STRIP.unpack_from(wire), (len(raw), 0))
++        self.assertEqual(bridge.decode_vga2_native(wire, 31, 17), raw)
++        self.assertEqual(bridge.decode_vga2_python(wire, 31, 17), raw)
++
++    def test_snapshot_native_python_parity(self):
++        f, raw = self.snapshot()
++        self.require_native()
++        self.assertEqual((f.frame, f.render_w, f.render_h, f.grid_w, f.grid_h), (670, 1984, 1116, 320, 180))
++        self.assertEqual(raw, self.snapshot_bytes())
++        wire = bridge.encode_vga2(raw, f.grid_w, f.grid_h)
++        self.assertGreater(bridge.STRIP.unpack_from(wire)[1], 0)
++        self.assertEqual(bridge.decode_vga2_native(wire, f.grid_w, f.grid_h), raw)
++        self.assertEqual(bridge.decode_vga2_python(wire, f.grid_w, f.grid_h), raw)
++
++    def test_reorder_duplicate_and_corrupt_crc(self):
++        f = replace(F, version=2)
++        raw = random.Random(1).randbytes(f.size)
++        first, last = packets(f, raw)
++        a = Assembler()
++        self.assertIsNone(a.ingest(last, 1))
++        self.assertIsNone(a.ingest(last, 1.001))
++        decoded, cells = a.ingest(first, 1.002)
++        self.assertEqual(decoded.version, 2)
++        self.assertEqual(decoded.metadata(), first[:META.size])
++        self.assertEqual(cells, raw)
++        self.assertIsNone(a.ingest(first, 1.003))
++        self.assertEqual((a.vga1, a.vga2, a.wire_bytes, a.rejected), (0, 1, len(first) + len(last), 0))
++
++        a = Assembler()
++        self.assertIsNone(a.ingest(first))
++        corrupt = last[:-1] + bytes([last[-1] ^ 1])
++        self.assertIsNone(a.ingest(corrupt))
++        self.assertEqual((a.vga2, a.rejected), (0, 1))
++
++    def test_bad_strip_payloads_with_valid_crc(self):
++        self.require_native()
++        f = replace(F, grid_w=2, grid_h=2, version=2)
++        raw_len = f.size
++        cases = {
++            "truncated header": b"\0" * 7,
++            "truncated raw strip": bridge.STRIP.pack(raw_len, 0) + bytes(raw_len - 1),
++            "wrong raw length": bridge.STRIP.pack(raw_len - 1, 0) + bytes(raw_len - 1),
++            "truncated compressed strip": bridge.STRIP.pack(raw_len, 7) + b"\0" * 6,
++            "oversized compressed strip": bridge.STRIP.pack(raw_len, raw_len + 1) + bytes(raw_len - 1),
++            "invalid LZ4 match": bridge.STRIP.pack(raw_len, 9) + b"\x0f\x01\x00\x00\x40abcd",
++            "zero LZ4 match distance": bridge.STRIP.pack(raw_len, 10) + b"\x1e\x00\x00\x00\x50ABCDE",
++            "wrong LZ4 output length": bridge.STRIP.pack(raw_len, 3) + b"\x20ab",
++        }
++        padded_frame = replace(f, grid_h=33)
++        wire = bridge.encode_vga2(bytes(padded_frame.size), padded_frame.grid_w, padded_frame.grid_h)
++        for decoder in (bridge.decode_vga2_native, bridge.decode_vga2_python):
++            with patch.object(bridge, "decode_vga2", decoder):
++                for label, payload in cases.items():
++                    with self.subTest(case=label, decoder=decoder.__name__):
++                        a = Assembler()
++                        for packet in self.wire_packets(f, payload):
++                            self.assertIsNone(a.ingest(packet))
++                        self.assertEqual((a.vga2, a.rejected), (0, 1))
++                a = Assembler()
++                for packet in self.wire_packets(padded_frame, wire + b"X"):
++                    self.assertIsNone(a.ingest(packet))
++                self.assertEqual((a.vga2, a.rejected), (0, 1))
++
++    def test_wire_size_bounds_and_python_fallback(self):
++        f = replace(F, version=2)
++        raw = CELL.pack(234, -125, 1548) * (f.grid_w * f.grid_h)
++        with patch.object(bridge, "_VGA2", None):
++            datagrams = list(packets(f, raw))
++            self.assertEqual(Frame.parse(datagrams[0]).wire_size, bridge.max_vga2_payload(f.grid_w, f.grid_h))
++            a = Assembler()
++            for pkt in datagrams:
++                result = a.ingest(pkt)
++            self.assertEqual(result[1], raw)
++        for size in (0, bridge.max_vga2_payload(f.grid_w, f.grid_h) + 1):
++            bad = bytearray(datagrams[0])
++            struct.pack_into("!I", bad, META.size - 4, size)
++            a = Assembler()
++            self.assertIsNone(a.ingest(bad))
++            self.assertEqual(a.rejected, 1)
++
++    def test_vga2_offline_record(self):
++        f = replace(F, version=2)
++        wire = bridge.encode_vga2(DATA, f.grid_w, f.grid_h)
++        exact = f.metadata(len(wire)) + wire
++        with patch.object(Path, "open", return_value=io.BytesIO(exact)):
++            decoded, raw = read_record("sample.vga")
++        self.assertEqual(decoded.metadata(), exact[:META.size])
++        self.assertEqual(raw, DATA)
++
++    def test_loopback_snapshot_to_windows_mailbox(self):
++        f, raw = self.snapshot()
++        self.require_native()
++        channel = rf"Local\VeyraAuxV1.Test.{os.getpid()}.{time.monotonic_ns()}"
++        box = bridge.Mailbox(channel)
++        assembly = Assembler()
++        try:
++            with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx,
++                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx):
++                rx.bind(("127.0.0.1", 0))
++                rx.settimeout(1)
++                tx.sendto(next(packets(f, raw)), rx.getsockname())
++                self.assertFalse(bridge.receive_one(rx, "127.0.0.2", assembly, box))
++                self.assertFalse(assembly.pending)
++                for datagram in reversed(list(packets(f, raw))):
++                    tx.sendto(datagram, rx.getsockname())
++                    bridge.receive_one(rx, "127.0.0.1", assembly, box)
++                self.assertEqual((box.published, assembly.vga2, assembly.rejected, assembly.expired), (1, 1, 0, 0))
++
++            start = f.frame % bridge.SLOTS * SLOT_BYTES
++            with mmap.mmap(-1, bridge.SLOTS * SLOT_BYTES, tagname=channel + ".Frames",
++                           access=mmap.ACCESS_READ) as reader:
++                header = bridge.ENTRY.unpack_from(reader, start)
++                self.assertEqual(header[:11], (b"VGM2", f.stream, 670, 669, f.source_us, 1984, 1116, 2560, 1440, 320, 180))
++                self.assertAlmostEqual(header[11], f.near_m)
++                self.assertAlmostEqual(header[12], f.fov_y)
++                self.assertGreater(header[13], 0)
++                self.assertEqual(header[14:], (0, 345600, 0))
++                payload_at = start + bridge.ENTRY.size
++                self.assertEqual(reader[payload_at:payload_at + f.size], self.snapshot_bytes())
++        finally:
++            box.close()
++
++    def test_flagged_vga2_burst_preserves_mailbox_depth_and_flags(self):
++        self.require_native()
++        f = replace(F, grid_w=320, grid_h=180, version=2)
++        cells = f.grid_w * f.grid_h
++        # 60% clamped motion, independent 16-bit depth on every cell.
++        raw = b"".join(CELL.pack(32767 if i % 5 < 3 else 16,
++                                 -32767 if i % 5 < 3 else -24, i % 1024)
++                       for i in range(cells))
++        clean = CELL.pack(16, -24, 256) * cells
++        channel = rf"Local\VeyraAuxV1.Test.Burst.{os.getpid()}.{time.monotonic_ns()}"
++        box = bridge.Mailbox(channel)
++        assembly = Assembler()
++        try:
++            with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx,
++                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx,
++                  mmap.mmap(-1, bridge.SLOTS * SLOT_BYTES, tagname=channel + ".Frames",
++                            access=mmap.ACCESS_READ) as reader):
++                rx.bind(("127.0.0.1", 0))
++                rx.settimeout(2)
++                # More than three seconds of source-time motion corruption
++                # bracketed by clean frames. Use 25 ms source timestamps.
++                flags = [0] + [bridge.FLAG_MV_INVALID] * 124 + [0, bridge.KNOWN_FLAGS]
++                for i, flag in enumerate(flags):
++                    frame = replace(f, frame=f.frame+i, previous=f.previous+i,
++                                    source_us=f.source_us+i*25000, flags=flag)
++                    payload = raw if flag & bridge.FLAG_MV_INVALID else clean
++                    count = 0
++                    for datagram in packets(frame, payload):
++                        self.assertEqual(tx.sendto(datagram, rx.getsockname()), len(datagram))
++                        count += bridge.receive_one(rx, "127.0.0.1", assembly, box)
++                    self.assertEqual(count, 1, f"VGA2 publish at frame {frame.frame}")
++                    start = frame.frame % bridge.SLOTS * SLOT_BYTES
++                    header = bridge.ENTRY.unpack_from(reader, start)
++                    self.assertEqual((header[0], header[2], header[14], header[15]),
++                                     (b"VGM2", frame.frame, flag, len(payload)))
++                    start += bridge.ENTRY.size
++                    self.assertEqual(reader[start:start+len(payload)], payload)
++                self.assertEqual((box.published, assembly.vga2, box.busy, assembly.expired, assembly.rejected),
++                                 (len(flags), len(flags), 0, 0, 0))
++        finally:
++            box.close()
++
++    def test_snapshot_40_frame_decode_timing(self):
++        f, raw = self.snapshot()
++        self.require_native()
++        wire = bridge.encode_vga2(raw, f.grid_w, f.grid_h)
++        for name, decoder in (("native-dll", bridge.decode_vga2_native), ("python", bridge.decode_vga2_python)):
++            samples = []
++            for _ in range(40):
++                start = time.perf_counter_ns()
++                result = decoder(wire, f.grid_w, f.grid_h)
++                samples.append((time.perf_counter_ns() - start) / 1e6)
++                self.assertEqual(result, raw)
++            p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
++            print(f"VGA2 {name} 40 x 320x180 (MVEX 02-670): median={statistics.median(samples):.3f} ms "
++                  f"p95={p95:.3f} ms wire={len(wire)} B", flush=True)
 +
 +
 +if __name__=="__main__":

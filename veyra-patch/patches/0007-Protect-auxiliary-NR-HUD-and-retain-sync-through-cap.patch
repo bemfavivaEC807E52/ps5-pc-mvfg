@@ -1,8 +1,8 @@
 From 20fe7cd835739fafdd335c20e4978375cbf03ca7 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 22:04:57 +0800
-Subject: [PATCH 7/8] Protect auxiliary NR HUD and retain sync through capture
- hitches
+Subject: [PATCH 07/10] Protect auxiliary NR HUD and retain sync through
+ capture hitches
 
 ---
  src/pipeline/AuxFuse.h                      | 45 ++++++++-------

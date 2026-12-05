@@ -180,15 +180,15 @@ A low ρ means the candidate's own motion vectors explain how the capture change
 | Mechanism | Behaviour (from source) |
 |---|---|
 | **SEARCH → LOCKED** | Needs 3 consecutive matched pairs from a cold start, or 2 when a lead has already been learned. Threshold is `ρ ≤ 0.75` with a 0.08 margin over the runner-up. A warm re-lock uses `ρ ≤ 0.80` with a 0.05 margin |
-| **Learned lead** | `leadMs = captureMs − receivedMs` for each accepted match. A per-stream `learnedLeadMs` EMA (α = 0.10, clamped to 0–350 ms) settles at about **30–35 ms** on the reference rig |
+| **Learned lead (QPC µs)** | Both the bridge and Veyra stamp frames with `QueryPerformanceCounter` microseconds (`captureUs`, `receivedUs` in `VGM2`), avoiding 15.6 ms OS timer quantization. Per-stream `learnedLeadMs` EMA (α = 0.10, clamped to 0–350 ms) settles at about **30–35 ms** on the reference rig |
 | **Warm ±65 ms re-lock** | Once a lead is learned, re-acquisition only considers candidates within ±65 ms of `learnedLeadMs` |
-| **LOCKED tracking** | Follows the expected next frame. Accepts it within the lead window (±65 ms at low motion, ±85 ms otherwise) unless another candidate beats it by the slip margin (0.15). Can skip over gaps of frames that are verifiably static |
-| **COAST** | When the screen is still (`R0 < 0.004`), keeps advancing frame by frame without residual evidence |
-| **Low-motion hold** | When `R0 < 0.015`, lighting and temporal noise can raise ρ even for the correct frame. The expected frame is kept as long as no other candidate contradicts it |
-| **Miss tolerance** | 3 misses when the expected frame is present but rejected. A separate **8-frame `absentMisses`** budget when it never arrived (packet gap). During either, the previous depth is held (`depthHoldCount`, `mvFallback`) without resetting FG history (`seed=0`). After that, the frame counts as a slip and sync returns to SEARCH |
-| **Scene cuts** | `FLAG_CUT` sends sync back to SEARCH, invalidates the guidance outputs and resets FG history (`seed=1`) |
+| **Static & post-cut lead-prior** | When `learnedLeadMs` is known and the screen is still (`R0 < 0.004`) or right after a cut, Veyra anchors to the closest-lead valid candidate within the window without updating `learnedLeadMs` — rejecting the candidate if the capture is still while the candidate's median MV magnitude is ≥ 2.0 render px |
+| **LOCKED tracking & `lag` hysteresis** | Follows the expected next frame within the lead window. Shifting phase by ±1/±2 frames requires **3 consecutive clear wins** (margin ≥ 0.15, same direction, active motion `R0 ≥ 0.015`). When motion has high residual without a clear better offset, Veyra refreshes depth from the closest-lead candidate with MV fallback instead of freezing stale depth |
+| **COAST & low-motion hold** | Holds cleanly when still (`R0 < 0.004`) or during low-motion noise (`R0 < 0.015`) unless another candidate clearly contradicts it |
+| **Absent-frame tolerance** | Separate **8-frame `absentMisses`** budget when the stream pauses or drops packets, holding previous depth (`depthHoldCount`, `seed=0`) before returning to `SEARCH` |
+| **Scene cuts** | `FLAG_CUT` resets FG history (`seed=1`) on the cut frame itself, then re-acquires via lead-prior within 1–2 frames |
 
-Once per second, Veyra logs an `aux-sync` line: `state`, `leadMs`, `learnedLeadMs`, `R0`, `rhoE`, `rhoBest`, `slips`, `matched`, `mvFallback`, `depthHoldCount` and `mode`.
+Once per second, Veyra logs an `aux-sync` line with sub-millisecond `leadMs`, `learnedLeadMs`, active-motion `leadJitterMs`, `R0`, `rhoE`, `rhoBest`, `slips`, `matched`, `mvFallback`, `depthHoldCount`, `mode`, and `lag`-verification counters (`checked`, `clear`, `own`, `minus1`, `minus2`, `plus1`, `plus2`).
 
 ### 4. Hybrid motion fusion (`AuxFuse.h`)
 
@@ -274,8 +274,8 @@ Sending the full-resolution native `RG16F` + `R32F` buffers would need about 9.4
 | Socket | UDP `45941`, `SO_RCVBUF = 4 MiB`, exact peer-IP filter |
 | Reassembly | Up to 4 frames in flight, **50 ms** deadline. Out-of-order and duplicate chunks are tolerated. Chunks that disagree with each other, or a bad CRC, cause the frame to be rejected |
 | Mailbox | `Local\VeyraAuxV1.Frames` (file mapping) and `Local\VeyraAuxV1.Lock` (mutex) |
-| Slots | **16** slots, indexed by `frame % 16`. Each slot is a 64-byte `VGM1` entry plus 345,600 payload bytes (345,664 B per slot) |
-| Retention | Veyra ignores entries older than **400 ms**, measured from PC publication (`receivedMs`) |
+| Slots | **16** slots, indexed by `frame % 16`. Each slot is a 64-byte `VGM2` entry (with QPC microsecond `receivedUs`) plus 345,600 payload bytes (345,664 B per slot). Legacy `VGM1` entries are rejected |
+| Retention | Veyra ignores entries older than **400 ms** (`400,000 µs`), measured from PC publication (`receivedUs`) |
 | Producer | Writes the payload, then the entry, under the mutex (5 ms wait) |
 | Consumer | Zero-timeout try-lock. Copies only entries that changed, then releases the lock immediately |
 
@@ -434,6 +434,7 @@ Logs are written to `/data/ps5-framegen-logs/`: `ps5-mvexport.txt`, `ps5-mvexpor
 | `VEYRA_AUX_GUIDANCE` | `1` | Master switch. Without it, the patched Veyra behaves exactly like upstream |
 | `VEYRA_AUX_MODE` | **`hybrid`** (default), `native`, `raw` | `hybrid`: native, NVOF and static candidates at edges. `native`: native and static candidates only. `raw`: nearest-cell unpack, no fusion. Any unrecognized value defaults to `hybrid` |
 | `VEYRA_AUX_NR` | `1` (default) / `0` | Routes guidance to DLSSNR. `0` keeps it for FG only (`-DisableNrGuidance`) |
+| `VEYRA_AUX_DUMP` | *(unset by default)* / `<path>` | Optional diagnostic paired dump (capture QPC timestamps, `160 × 90` thumbnails, and mailbox snapshots; capped at 2,400 frames / 768 MiB; zero overhead when unset). Replay offline via `veyra_guidance_tests.exe --replay <path>` |
 
 **In the Veyra UI:** select the Elgato capture source in **P010**, turn on **automatic content dedup**, set the frame-generation motion source to **Optical Flow** (or **Auto** where it applies), choose **DLSS FG 3×**, and turn on **DLSSNR**. External guidance only attaches when FG and NR are using flow-based motion. When it attaches, Veyra logs `aux-guidance ready for P010/NV12 capture pairs fg=… nr=…`.
 
@@ -489,7 +490,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patch ──
 │   ├── veyra-v2.2.3-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo a5934c8
-│   ├── patches/0001…0008-*.patch          the same change as a `git am` series
+│   ├── patches/0001…0010-*.patch          the same change as a `git am` series
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja build and runtime staging
 │   ├── include/veyra/pipeline/AuxGuidance.h  ┐
 │   ├── src/pipeline/AuxGuidance.cpp          │ reference copies of the key sources
@@ -541,7 +542,7 @@ git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux a5934c8
 
-# Either: the 8-commit series (Git Bash)
+# Either: the 10-commit series (Git Bash)
 git am ../ps5-pc-mvfg/veyra-patch/patches/*.patch
 # or: the single combined diff
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
@@ -615,7 +616,7 @@ The launcher restarts any `bridge.py receive` process that is older than the `br
 
 | Suite | Scope | Result |
 |---|---|---|
-| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (fast and generic paths, NV12 and P010, flipped strides), sync state machine (lock, coast, slips, learned lead, low-motion hold, absent-frame tolerance), raw, native and hybrid fusion, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **110 / 110** on RTX 4090 |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (fast and generic paths, NV12 and P010, flipped strides), `VGM2` QPC microsecond timing & `VGM1` rejection, sync state machine (lock, coast, static/post-cut lead-prior & 2 px MV guard, 3-win `lag` hysteresis, learned lead, absent-frame tolerance), paired dump + `--replay`, raw/native/hybrid fusion, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **130 / 130** on RTX 4090 |
 | `pc_check.cpp` | Same `Input`, marker decoder, shaders and textures as the Veyra patch, over real loopback UDP and D3D12 WARP | **15 / 15** capture decisions (first frame, reorder, duplicate, loss, bad CRC, corrupt marker, expiry, session, size, GPU slot busy, cut and recovery) and **3** GPU readback pairs, each checked at 4 pixel positions |
 | `fsr_check.h` | Real FSR 3.1.6 provider fed with guidance received over UDP, RGB10/PQ input | **11** dispatches, **9 / 9** PQ midpoint comparisons hit the midpoint between neighbouring frames |
 | `test_bridge.py` | 60-byte framing, CRC, reorder, duplicate and conflicting fragments, 50 ms / 4-frame reassembly budget, 16-slot wraparound, 400 ms retention, VGA2 native vs Python parity | Python `unittest` |

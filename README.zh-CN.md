@@ -180,15 +180,15 @@ R0 = mean |Y_cur − Y_prev|                              （缩略图中心区�
 | 机制 | 实现逻辑（对应源码） |
 |---|---|
 | **SEARCH → LOCKED** | 冷启动需连续 3 对匹配成功，已学到延迟后仅需 2 对；冷启门槛 `ρ ≤ 0.75` 且领先次优候选至少 `0.08`，热重锁放宽至 `ρ ≤ 0.80` / 差值 `0.05` |
-| **学习链路提前量** | 每次命中记录 `leadMs = captureMs − receivedMs`，按流维护 `learnedLeadMs` 指数滑动平均（`α = 0.10`，限幅 `0–350 ms`），实机稳定收敛在 **`30–35 ms`** |
+| **学习链路提前量（QPC 微秒）** | 桥接器与 Veyra 均使用 `QueryPerformanceCounter` 微秒时间戳（`VGM2` 的 `receivedUs` 与 `captureUs`），消除 15.6 ms 系统时钟格点量化；按流维护 `learnedLeadMs` 指数滑动平均（`α = 0.10`，限幅 `0–350 ms`），实机稳定收敛在 **`30–35 ms`** |
 | **±65 ms 热重锁窗口** | 学到链路延迟后，重锁搜索仅考察距离 `learnedLeadMs` ±65 ms 内的候选帧，既快又不易误锁 |
-| **LOCKED 锁帧跟踪** | 沿预期下一帧连续递进，在提前量窗口内（低运动 ±65 ms、正常 ±85 ms）除非有其他候选以 `≥ 0.15` 显著胜出，否则保持锁定；可自动跨过可证实静止的空帧 |
-| **COAST 惯性滑行** | 当画面几乎静止（`R0 < 0.004`）时，无需强残差证据即可按帧序平稳推进 |
-| **低运动非矛盾保持** | 当 `R0 < 0.015` 时，光照抖动与时序噪点容易推高真实帧的 `ρ`；只要没有其他候选显著反超，就继续保持锁定不误脱锁 |
-| **容错与断包保深度** | 预期帧到达但被拒绝的容错为 3 帧；针对网络偶发缺帧单独设有 **8 帧 `absentMisses` 预算**。期间自动沿用上一帧深度（`depthHoldCount` / `mvFallback`）且**不重置 FG 历史（`seed=0`）**；超限后才记为一次滑移并退回 `SEARCH` |
-| **切镜处理** | 收到 `FLAG_CUT` 时退回 `SEARCH`、失效当前引导并通知 FG 重置历史（`seed=1`） |
+| **静止与切镜后按 `lead` 取数** | 已知 `learnedLeadMs` 且画面静止（`R0 < 0.004`）或刚发生切镜时，直接按最接近 `learnedLeadMs` 的有效候选锚定（不污染 `learnedLeadMs`）；若画面静止而候选运动矢量中位数 `≥ 2.0` 渲染像素则自动拒绝，防止静态 2D 菜单误吃运动 3D 数据 |
+| **LOCKED 锁帧与 `lag` 滞后守门** | 沿预期下一帧连续递进；偏移 `±1/±2` 帧需要**连续 3 次明确胜出**（活跃运动 `R0 ≥ 0.015`、同方向、领先 ≥ `0.15`）才移相。运动中高残差但无明确更优候选时，按 `lead` 刷新新鲜深度并回退 MV，避免无限期冻结旧深度 |
+| **COAST 与低运动保持** | 画面静止（`R0 < 0.004`）或低运动噪点期（`R0 < 0.015`）平稳保持，除非出现显著反超候选 |
+| **断包保深度容错** | 针对网络断流/主机暂停单独设有 **8 帧 `absentMisses` 预算**，期间保深度（`depthHoldCount`、`seed=0`），超限后退回 `SEARCH` |
+| **切镜处理** | `FLAG_CUT` 当帧重置 FG 历史（`seed=1`），随后借助已学习的 `lead` 在 1–2 帧内快速恢复原生引导 |
 
-Veyra 每秒输出一条 `aux-sync` 状态日志，包含 `state`、`leadMs`、`learnedLeadMs`、`R0`、`rhoE`、`rhoBest`、`slips`、`matched`、`mvFallback`、`depthHoldCount` 与 `mode`。
+Veyra 每秒输出一条 `aux-sync` 状态日志，包含小数 `leadMs`、`learnedLeadMs`、活跃运动 `leadJitterMs`、`R0`、`rhoE`、`rhoBest`、`slips`、`matched`、`mvFallback`、`depthHoldCount`、`mode` 以及 `lag` 校验计数（`checked`、`clear`、`own`、`minus1`、`minus2`、`plus1`、`plus2`）。
 
 ### 4. 混合运动融合（`AuxFuse.h`）
 
@@ -274,8 +274,8 @@ raw     := 6 个字节平面 [mx_lo | mx_hi | my_lo | my_hi | d_lo | d_hi]，每
 | UDP 套接字 | 端口 `45941`，`SO_RCVBUF = 4 MiB`，精确源 IP 过滤 |
 | 分片重组 | 最多同时缓存 4 个未完成帧，**`50 ms` 超时**；容忍乱序与重复分片，分片内容冲突或 CRC 校验失败直接整帧丢弃 |
 | 共享内存邮箱 | `Local\VeyraAuxV1.Frames`（内存映射）+ `Local\VeyraAuxV1.Lock`（互斥量） |
-| 槽位布局 | **16 个槽位**，按 `frame % 16` 索引；每槽含 64 字节 `VGM1` 头 + `345,600` 字节载荷（单槽 `345,664 B`） |
-| 有效保留期 | Veyra 忽略距离 PC 写入时间（`receivedMs`）超过 **`400 ms`** 的旧条目 |
+| 槽位布局 | **16 个槽位**，按 `frame % 16` 索引；每槽含 64 字节 `VGM2` 头（带 QPC 微秒 `receivedUs`）+ `345,600` 字节载荷（单槽 `345,664 B`），旧版 `VGM1` 自动拒绝 |
+| 有效保留期 | Veyra 忽略距离 PC 写入时间（`receivedUs`）超过 **`400 ms`**（`400,000 µs`）的旧条目 |
 | 生产者写入 | 在互斥锁下（5 ms 等待上限）先写载荷、再写头信息 |
 | 消费者读取 | 零超时 `try-lock`，仅拷贝发生更新的槽位后立即解锁 |
 
@@ -436,6 +436,7 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 | `VEYRA_AUX_GUIDANCE` | `1` | 外部原生引导总开关；不设置时，打完补丁的 Veyra 行为与上游完全一致 |
 | `VEYRA_AUX_MODE` | **`hybrid`**（默认）、`native`、`raw` | `hybrid`：边缘在原生 MV、NVOF 与静止候选间融合；`native`：仅在原生 MV 与静止间选择；`raw`：纯最近网格展开，不做融合。其他未识别值默认按 `hybrid` 处理 |
 | `VEYRA_AUX_NR` | `1`（默认）/ `0` | 是否同步向 DLSSNR 注入原生引导；设为 `0`（或加 `-DisableNrGuidance`）仅用于 FG |
+| `VEYRA_AUX_DUMP` | *（默认不设置）* / `<路径>` | 可选诊断配对抓取（记录 QPC 采集时间戳、`160 × 90` 缩略图与邮箱快照；硬上限 2,400 帧 / 768 MiB；未设置时零开销）；可通过 `veyra_guidance_tests.exe --replay <路径>` 离线回放验证 |
 
 **Veyra 界面设置：** 选择 Elgato 采集源的 **P010** 格式，开启**自动去重（content dedup）**，将帧生成运动来源设为**光流（Optical Flow）**，选择 **DLSS 帧生成 3×** 并开启 **DLSSNR**。外部引导仅在 FG 与 NR 处于基于光流的运动模式下挂载；挂载成功后日志会打印 `aux-guidance ready for P010/NV12 capture pairs fg=… nr=…`。
 
@@ -491,7 +492,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁 ──
 │   ├── veyra-v2.2.3-aux-guidance.patch   基于 Likely7/Veyra-NRVideo a5934c8 的完整合并补丁
-│   ├── patches/0001…0008-*.patch          等价的 8 提交 `git am` 补丁序列
+│   ├── patches/0001…0010-*.patch          等价的 10 提交 `git am` 补丁序列
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与运行期打包脚本
 │   ├── include/veyra/pipeline/AuxGuidance.h  ┐
 │   ├── src/pipeline/AuxGuidance.cpp          │ 核心新增源码的独立查阅副本
@@ -542,7 +543,7 @@ git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux a5934c8
 
-# 方式一：保留完整 8 个提交历史（推荐，Git Bash）
+# 方式一：保留完整 10 个提交历史（推荐，Git Bash）
 git am ../ps5-pc-mvfg/veyra-patch/patches/*.patch
 # 方式二：一次性应用合并补丁
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
@@ -616,7 +617,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
 
 | 测试套件 | 覆盖范围 | 结果 |
 |---|---|---|
-| `GuidanceProviderTests`（`veyra_guidance_tests`） | 光学标记解码、亮度缩略图（快路径与通用路径、NV12/P010、翻转步长）、同步状态机（锁帧/滑行/滑移/学习延迟/低运动保持/断包容错）、`raw`/`native`/`hybrid` 融合、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`110 / 110`** 通过 |
+| `GuidanceProviderTests`（`veyra_guidance_tests`） | 光学标记解码、亮度缩略图（快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（锁帧/滑行/静止与切镜按 `lead` 取数及 2 px MV 守门/3 次胜出 `lag` 滞后/学习延迟/断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid` 融合、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`130 / 130`** 通过 |
 | `pc_check.cpp` | 复用与 Veyra 补丁完全一致的 `Input`、着色器与纹理，通过真实本机回环 UDP 与 D3D12 WARP 运行 | **`15 / 15`** 采集判定通过 + **`3` 组** GPU 回读（每组 4 像素坐标校验）通过 |
 | `fsr_check.h` | 真实 AMD FSR 3.1.6 插帧提供方接收 UDP 引导（RGB10/PQ 输入） | **`11` 次**调度、**`9 / 9`** PQ 中点像素校验全部命中相邻帧中点 |
 | `test_bridge.py` | 60 字节帧头、CRC32、乱序/重复/冲突分片、50 ms / 4 帧重组上限、16 槽回绕、400 ms 过期窗口、`VGA2` 原生库与纯 Python 一致性 | Python `unittest` 全部通过（无本地 `.bin` 快照时自动跳过 3 项快照用例） |

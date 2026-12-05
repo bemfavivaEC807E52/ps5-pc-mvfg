@@ -148,6 +148,8 @@ int main(int argc,char** argv) try {
     verifyCadence(argv[1]);
     std::string name=argv[2]; std::wstring wide(name.begin(),name.end());
     aux::Input input(wide.c_str()); Probe probe(input);
+    std::clog << "VGM2 reader QPC clockUs=" << aux::qpcUs()
+              << " retentionUs=" << aux::maxAgeUs << '\n';
 #ifdef AUX_FSR_CHECK
     FsrTest fsr;fsr.open(probe.dev.Get());
     std::cout<<"READY FSR3"<<std::endl;

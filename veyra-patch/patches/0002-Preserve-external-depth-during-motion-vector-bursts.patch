@@ -1,0 +1,520 @@
+From 758fc7ee1ec1c294424c3604f62d72932b4d65a0 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 08:06:45 +0800
+Subject: [PATCH 2/8] Preserve external depth during motion-vector bursts
+
+---
+ include/veyra/pipeline/AuxGuidance.h        |  12 +-
+ include/veyra/pipeline/EnhanceGraph.h       |   3 +-
+ src/pipeline/AuxGuidance.cpp                |  51 ++++++--
+ src/pipeline/EnhanceGraph.cpp               |  44 ++++---
+ tests/integration/GuidanceProviderTests.cpp | 125 +++++++++++++++++++-
+ tools/aux_guidance/README.zh-CN.md          |   6 +-
+ tools/aux_guidance/bridge.py                |   7 +-
+ tools/aux_guidance/pc_check.cpp             |   2 +-
+ 8 files changed, 213 insertions(+), 37 deletions(-)
+
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index 53615e8..9358765 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -12,6 +12,8 @@ struct ID3D12Resource;
+ namespace veyra::pipeline::aux {
+ constexpr unsigned maxGridW = 320, maxGridH = 180, slots = 4;
+ constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
++constexpr uint32_t FLAG_CUT = 0x01u;
++constexpr uint32_t FLAG_MV_INVALID = 0x02u;
+ 
+ struct Marker {
+     uint32_t stream = 0, frame = 0;
+@@ -35,6 +37,14 @@ struct Entry {
+ static_assert(sizeof(Entry) == 64);
+ constexpr size_t slotBytes = sizeof(Entry) + maxPayload;
+ 
++struct Selection {
++    bool depthValid = false;
++    bool mvValid = false;
++    bool mvFlaggedInvalid = false;
++    bool mvSanityRejected = false;
++    bool mvHoldActive = false;
++};
++
+ // The render thread only tries the local shared-memory mutex; it never waits
+ // for the network. A busy upload slot falls back until its own fence completes.
+ class Input {
+@@ -44,7 +54,7 @@ public:
+     Input(const Input&) = delete;
+     Input& operator=(const Input&) = delete;
+     bool initialize(ID3D12Device* device, unsigned workW, unsigned workH);
+-    bool select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity);
++    Selection select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity);
+     void record(ID3D12GraphicsCommandList* list, unsigned parity);
+     void submitted(unsigned parity, ID3D12Fence* fence, uint64_t value);
+     ID3D12Resource* motion() const;
+diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
+index aaad73b..e72af88 100644
+--- a/include/veyra/pipeline/EnhanceGraph.h
++++ b/include/veyra/pipeline/EnhanceGraph.h
+@@ -1493,7 +1493,8 @@ private:
+     bool nvofSwap_ = false;
+     bool fgHistorySkipped_ = false;
+     std::unique_ptr<aux::Input> auxInput_;
+-    bool previousAux_ = false;
++    bool previousAuxDepth_ = false;
++    bool previousAuxMv_ = false;
+     Metrics metrics_{};
+     std::string mvecSource_ = "nvof";
+ };
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 19d867a..f050bea 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -42,6 +42,22 @@ Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p
+ }
+ 
+ namespace {
++constexpr unsigned mvHoldPairs = 10;
++
++bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
++    unsigned clampCells = 0, hugeCells = 0;
++    const unsigned hugeLimit = (totalCells + 99) / 100;
++    for (unsigned i = 0; i < totalCells; ++i, payload += 6) {
++        int16_t mv[2];
++        std::memcpy(mv, payload, sizeof(mv));
++        const int x = std::abs(int(mv[0])), y = std::abs(int(mv[1]));
++        clampCells += x >= 32767 || y >= 32767;
++        hugeCells += x > 8192 || y > 8192;
++        if (clampCells >= 8 || hugeCells >= hugeLimit) return true;
++    }
++    return false;
++}
++
+ // Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
+ // Convert geometry to FSR's existing normal-Z 0.1..1000 metre projection.
+ constexpr char unpack[] = R"(
+@@ -81,6 +97,7 @@ struct Input::Impl {
+     unsigned width = 0, height = 0;
+     Marker last{};
+     Entry meta{};
++    unsigned mvHoldPairsRemaining = 0;
+     ComPtr<ID3D12RootSignature> root;
+     ComPtr<ID3D12PipelineState> pso;
+     ComPtr<ID3D12DescriptorHeap> descriptors;
+@@ -160,42 +177,56 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
+     return true;
+ }
+ 
+-bool Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity) {
++Selection Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity) {
+     auto& p=*p_;
+     const Marker previous=p.last;
+     p.last=current;
++    if (reset || (current && current.stream != p.meta.stream)) p.mvHoldPairsRemaining = 0;
+     if (!p.pso || parity>1 || reset || !current || !previous || current.stream!=previous.stream ||
+-        current.frame<=previous.frame) return false;
++        current.frame<=previous.frame) return {};
+     if (p.uploadFence[parity]) {
+         const auto completed=p.uploadFence[parity]->GetCompletedValue();
+-        if (completed==UINT64_MAX || completed<p.readThrough[parity]) return false;
++        if (completed==UINT64_MAX || completed<p.readThrough[parity]) return {};
+     }
+     const ULONGLONG now=GetTickCount64();
+-    if (!p.connect(now)) return false;
++    if (!p.connect(now)) return {};
+     const auto lock=WaitForSingleObject(p.mutex,0);
+     if (lock!=WAIT_OBJECT_0) {
+         if (lock==WAIT_ABANDONED) ReleaseMutex(p.mutex);
+-        return false;
++        return {};
+     }
+     const auto* base=p.view+(current.frame%slots)*slotBytes;
+     Entry e;
+     std::memcpy(&e,base,sizeof(e));
+-    const bool valid=std::memcmp(e.magic,"VGM1",4)==0 && e.stream==current.stream && e.frame==current.frame &&
++    Selection result;
++    result.depthValid=std::memcmp(e.magic,"VGM1",4)==0 && e.stream==current.stream && e.frame==current.frame &&
+         e.previous==previous.frame && e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
+         (p.meta.stream!=e.stream || p.meta.frame!=e.previous || e.sourceUs>p.meta.sourceUs) &&
+-        !e.flags && !e.reserved && e.displayW==width && e.displayH==height && e.renderW && e.renderH &&
++        !(e.flags & FLAG_CUT) && !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) &&
++        !e.reserved && e.displayW==width && e.displayH==height && e.renderW && e.renderH &&
+         e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
+         uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
+         uint64_t(p.width)*e.displayH==uint64_t(p.height)*e.displayW &&
+         e.bytes==unsigned(e.gridW)*e.gridH*6 && std::isfinite(e.nearM) && e.nearM>=.001f && e.nearM<=10 &&
+         std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedMs<=now && now-e.receivedMs<=100;
+-    if (valid) {
+-        std::memcpy(p.mapped[parity],base+sizeof(Entry),e.bytes);
++    if (result.depthValid) {
++        const auto* payload = base + sizeof(Entry);
++        result.mvFlaggedInvalid = (e.flags & FLAG_MV_INVALID) != 0;
++        result.mvSanityRejected = !result.mvFlaggedInvalid && motionFailsSanity(payload, unsigned(e.gridW) * e.gridH);
++        if (result.mvFlaggedInvalid || result.mvSanityRejected) {
++            p.mvHoldPairsRemaining = mvHoldPairs;
++        } else if (p.mvHoldPairsRemaining > 0) {
++            --p.mvHoldPairsRemaining;
++            result.mvHoldActive = true;
++        } else {
++            result.mvValid = true;
++        }
++        std::memcpy(p.mapped[parity],payload,e.bytes);
+         std::memset(p.mapped[parity]+e.bytes,0,4); // pad the final aligned GPU load
+         p.meta=e;
+     }
+     ReleaseMutex(p.mutex);
+-    return valid;
++    return result;
+ }
+ 
+ void Input::record(ID3D12GraphicsCommandList* list,unsigned parity) {
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 606f795..1ee2581 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -5899,13 +5899,24 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     const bool fgBackendAvailable=fgEnabled_&&fgCreated();
+     const unsigned fgMultiplier=previewMultiplier&&fgBackendAvailable?std::clamp(previewMultiplier,2u,desc_.fgMultiplier):desc_.fgMultiplier;
+     out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
+-    bool external=false;
++    aux::Selection auxSel;
+     if (auxInput_)
+-        external=auxInput_->select(captureMarker,srcW_,srcH_,reset||!prevValid_||fgHistorySkipped_,parity);
+-    const bool guidanceChanged=previousAux_!=external;
+-    if (guidanceChanged)
+-        log::info("aux-guidance",std::format("source={} frame={} seed=1",external?"external":"configured-flow",sourceFrameId));
+-    previousAux_=external;
++        auxSel = auxInput_->select(captureMarker, srcW_, srcH_, reset || !prevValid_, parity);
++    const bool useExternalDepth = auxSel.depthValid;
++    const bool useExternalMv = useExternalDepth && auxSel.mvValid;
++    const bool guidanceChanged = previousAuxDepth_ != useExternalDepth;
++    if (guidanceChanged) {
++        const char* source = !useExternalDepth ? "configured-flow" :
++            useExternalMv ? "external-depth-and-mv" : "external-depth-nvof-mv";
++        log::info("aux-guidance", std::format("source={} frame={} seed=1", source, sourceFrameId));
++    } else if (useExternalDepth && previousAuxMv_ != useExternalMv) {
++        const char* reason = useExternalMv ? "recovered" : auxSel.mvFlaggedInvalid ? "flag" :
++            auxSel.mvSanityRejected ? "sanity" : "hold";
++        log::info("aux-guidance", std::format("mv-fallback {} reason={} frame={} seed=0",
++            useExternalMv ? "exit" : "enter", reason, sourceFrameId));
++    }
++    previousAuxDepth_ = useExternalDepth;
++    previousAuxMv_ = useExternalMv;
+     bool resetFg=reset||!prevValid_||fgHistorySkipped_||guidanceChanged;
+     const bool historyValid=!resetFg;
+     // VEYRA_TEST_VFG_SKIP_RESETS_HISTORY=1 restores the pre-2026-10-10 rule
+@@ -6214,9 +6225,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         }
+         auto* flist=ring_->acquireNext(slot,st); if(!flist)return false;
+         // 边缘神盾: the refined vectors, same current->previous work-pixel units as baseFlow_.
+-        if (external && sub==1) auxInput_->record(flist,parity);
+-        auto* motion=external?auxInput_->motion():fgMotion;
+-        auto* depth=external?auxInput_->depth():depthTex_.Get();
++        if (useExternalDepth && sub == 1) auxInput_->record(flist, parity);
++        auto* motion = useExternalMv ? auxInput_->motion() : fgMotion;
++        auto* depth = useExternalDepth ? auxInput_->depth() : depthTex_.Get();
+         if(!fsrFgBackend_){
+             tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+             if(!desc_.fgMotionProbe)tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+@@ -6234,7 +6245,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         }
+         ngx::DlssFgBackend::EvalDesc fe{};
+         fe.hdr=hdr10Output();fe.backbuffer=fgFrame; fe.depth=depth; fe.mvecs=motion;
+-        if (external) fe.externalFovY=auxInput_->fovY();
++        if (useExternalDepth) fe.externalFovY=auxInput_->fovY();
+         fe.outputInterpolated=genFrame_[generatedSlot].Get(); fe.reset=resetFg;
+         fe.outputDisableInterpolation=fgDisable_[parity].Get();
+         fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
+@@ -6242,8 +6253,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         // ANR consumes current->previous pixel motion directly. NVIDIA DLSSG
+         // consumes normalized reverse motion. Verified against exact translated
+         // image truth; keep this conversion at the consumer, not in shared flow.
+-        fe.mvecScaleX=(external||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
+-        fe.mvecScaleY=(external||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
++        fe.mvecScaleX=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
++        fe.mvecScaleY=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
+         if(sub==1)gpuTimer_.mark(flist,GpuStage::FgBatch);
+         const auto timingStage=static_cast<GpuStage>(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage);
+         cpuTrace.mark("fgPrepare");
+@@ -6257,7 +6268,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             tracker_.flushBarriers(flist);
+             const float interval=prevValid_&&ptsMs>prevPtsMs_?float(ptsMs-prevPtsMs_):16.6667f;
+             if(!fsrFgBackend_->generate(flist,fgFrame,motion,depth,
+-                    genFrame_[generatedSlot].Get(),resetFg,interval,external?auxInput_->fovY():1.f)){
++                    genFrame_[generatedSlot].Get(),resetFg,interval,useExternalDepth?auxInput_->fovY():1.f)){
+                 failedBackend_=engine::FailedBackend::Fg;return false;
+             }
+         }else if(!fgBackend_->evaluate(flist,ngxParams_,fe,st)){failedBackend_=engine::FailedBackend::Fg;return false;}
+@@ -6292,12 +6303,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         if(sub==fgCalls){
+             tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_COMMON);
+             tracker_.queueTransition(flist,depth,D3D12_RESOURCE_STATE_COMMON);
+-            if(external)tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_COMMON);
++            // The tracked flow resources keep their existing lifecycle.
++            if(useExternalMv)tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_COMMON);
+         }
+         tracker_.flushBarriers(flist);
+         if(sub==fgCalls)gpuTimer_.resolve(flist);
+         if(!submitGraph(slot))return false;
+-        if(external && sub==1)auxInput_->submitted(parity,ring_->fence(),ring_->lastSignaledValue());
++        if(useExternalDepth && sub==1)auxInput_->submitted(parity,ring_->fence(),ring_->lastSignaledValue());
+         if(borderGuard_)borderGuard_->submitted(ring_->lastSignaledValue());
+         if(sub==fgCalls)gpuTimer_.submitted(ring_->lastSignaledValue());
+         out.hasGenerated=!resetFg;
+@@ -6840,7 +6852,7 @@ void EnhanceGraph::shutdown()
+     fsrSrZeroMotion_.Reset();upFsrSrZeroMotion_.Reset();
+     upFsrSrDepth_.Reset();
+     fsrFgBackend_.reset();
+-    auxInput_.reset(); previousAux_=false;
++    auxInput_.reset(); previousAuxDepth_=false; previousAuxMv_=false;
+     vfgBackend_.reset();
+     amdVfgBackend_.reset();
+     amfFrc_.reset();
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index aeb175a..5e89dc4 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -4,11 +4,14 @@
+ // contents are all zero, metadata (provenance/sequence/epoch/reset flag) is
+ // honest, and the reset boundary flag behaves.
+ #include <cstdio>
++#include <cmath>
+ #include <cstring>
++#include <string>
+ #include <vector>
+ 
+ #include "veyra/gfx/D3D12DeviceContext.h"
+ #include "veyra/guidance/ZeroGuidanceProvider.h"
++#include "veyra/pipeline/AuxGuidance.h"
+ 
+ using namespace veyra;
+ using namespace veyra::guidance;
+@@ -27,7 +30,8 @@ void check(const char* name, bool ok) {
+ // Diagnostic readback of a texture's first row region through a staging
+ // texture (test-only path).
+ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+-    DXGI_FORMAT format, uint32_t w, uint32_t h, std::vector<uint8_t>& out)
++    DXGI_FORMAT format, uint32_t w, uint32_t h, std::vector<uint8_t>& out,
++    D3D12_RESOURCE_STATES initial = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+ {
+     const unsigned bpp = (format == DXGI_FORMAT_R16G16_FLOAT) ? 8
+         : (format == DXGI_FORMAT_R32_FLOAT) ? 4 : 1;
+@@ -57,7 +61,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+     D3D12_RESOURCE_BARRIER toSrc{};
+     toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     toSrc.Transition.pResource = tex;
+-    toSrc.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    toSrc.Transition.StateBefore = initial;
+     toSrc.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     toSrc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     list->ResourceBarrier(1, &toSrc);
+@@ -82,7 +86,7 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+     back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     back.Transition.pResource = tex;
+     back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-    back.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    back.Transition.StateAfter = initial;
+     back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     list->ResourceBarrier(1, &back);
+     list->Close();
+@@ -101,6 +105,120 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+     return true;
+ }
+ 
++void testAuxSelection(gfx::D3D12DeviceContext& ctx) {
++    namespace aux = pipeline::aux;
++    constexpr unsigned width = 320, height = 180, gridW = 40, gridH = 25;
++    constexpr uint16_t rawDepth = 16384;
++    const auto channel = L"Local\\VeyraAuxV1.Test.Guidance." + std::to_wstring(GetCurrentProcessId());
++    struct Mailbox {
++        HANDLE lock = nullptr, mapping = nullptr;
++        uint8_t* view = nullptr;
++        ~Mailbox() {
++            if (view) UnmapViewOfFile(view);
++            if (mapping) CloseHandle(mapping);
++            if (lock) CloseHandle(lock);
++        }
++    } box;
++    constexpr DWORD mappingBytes = static_cast<DWORD>(aux::slots * aux::slotBytes);
++    box.lock = CreateMutexW(nullptr, FALSE, (channel + L".Lock").c_str());
++    box.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, mappingBytes,
++                                     (channel + L".Frames").c_str());
++    if (box.mapping)
++        box.view = static_cast<uint8_t*>(MapViewOfFile(box.mapping, FILE_MAP_WRITE, 0, 0, mappingBytes));
++    aux::Input input(channel.c_str());
++    const bool ready = box.lock && box.view && input.initialize(ctx.device(), width, height);
++    check("aux:isolated VGM1 mailbox and GPU upload", ready);
++    if (!ready) return;
++
++    unsigned stream = 7, frame = 0;
++    const auto publish = [&](uint32_t flags = 0, unsigned count = 0, int16_t mv = 0,
++                             bool reset = false, uint32_t reserved = 0) {
++        ++frame;
++        const aux::Entry entry{{'V', 'G', 'M', '1'}, stream, frame, frame - 1, frame * 25000ull,
++            width, height, width, height, gridW, gridH, .05f, 1.15f, GetTickCount64(),
++            flags, gridW * gridH * 6, reserved};
++        auto* slot = box.view + (frame % aux::slots) * aux::slotBytes;
++        std::memcpy(slot, &entry, sizeof(entry));
++        auto* payload = slot + sizeof(entry);
++        for (unsigned i = 0; i < gridW * gridH; ++i) {
++            const int16_t x = i < count ? mv : 16;
++            const int16_t y = i < count ? int16_t(-mv) : -16;
++            std::memcpy(payload + 6*i, &x, 2);
++            std::memcpy(payload + 6*i + 2, &y, 2);
++            std::memcpy(payload + 6*i + 4, &rawDepth, 2);
++        }
++        return input.select({stream, frame}, width, height, reset, frame % 2);
++    };
++    const auto clean = [](const aux::Selection& s) {
++        return s.depthValid && s.mvValid && !s.mvFlaggedInvalid && !s.mvSanityRejected && !s.mvHoldActive;
++    };
++    const auto rejected = [](const aux::Selection& s) { return !s.depthValid && !s.mvValid; };
++    const auto held = [&] {
++        bool all = true;
++        for (unsigned i = 0; i < 10; ++i) {
++            const auto s = publish();
++            all &= s.depthValid && !s.mvValid && s.mvHoldActive && !s.mvFlaggedInvalid && !s.mvSanityRejected;
++        }
++        return all;
++    };
++    check("aux:first picture seeds history", rejected(publish()));
++    check("aux:clean pair selects both inputs", clean(publish()));
++    for (unsigned i = 0; i < 124; ++i) {
++        const auto s = publish(aux::FLAG_MV_INVALID, 600, 32767);
++        if (!s.depthValid || s.mvValid || !s.mvFlaggedInvalid || s.mvSanityRejected || s.mvHoldActive) {
++            check("aux:124 flagged pairs keep depth", false);
++            return;
++        }
++    }
++    check("aux:124 flagged pairs keep depth", true);
++
++    gfx::ComPtr<ID3D12CommandAllocator> allocator;
++    gfx::ComPtr<ID3D12GraphicsCommandList> list;
++    bool depthRecorded = SUCCEEDED(ctx.device()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
++                            IID_PPV_ARGS(&allocator))) &&
++        SUCCEEDED(ctx.device()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
++                                                nullptr, IID_PPV_ARGS(&list)));
++    if (depthRecorded) {
++        input.record(list.Get(), frame % 2);
++        depthRecorded = SUCCEEDED(list->Close());
++        if (depthRecorded) {
++            ID3D12CommandList* lists[] = {list.Get()};
++            ctx.directQueue()->ExecuteCommandLists(1, lists);
++            std::vector<uint8_t> pixels;
++            depthRecorded = readbackFirstPixels(ctx, input.depth(), DXGI_FORMAT_R32_FLOAT, width, 1,
++                                              pixels, D3D12_RESOURCE_STATE_COMMON);
++            if (depthRecorded) {
++                float z = 0;
++                std::memcpy(&z, pixels.data(), sizeof(z));
++                depthRecorded = std::abs(z - .5f) < .001f && std::abs(input.fovY() - 1.15f) < .001f;
++            }
++        }
++    }
++    check("aux:flagged depth GPU readback and FOV", depthRecorded);
++    check("aux:flagged burst holds exactly ten clean pairs", held());
++    check("aux:external motion recovers on pair eleven", clean(publish()));
++    check("aux:seven clamps stay below threshold", clean(publish(0, 7, 32767)));
++    auto s = publish(0, 8, 32767);
++    check("aux:eight clamped cells reject only motion", s.depthValid && !s.mvValid && s.mvSanityRejected);
++    check("aux:clamp rejection holds ten pairs", held());
++    check("aux:recover after clamp hold", clean(publish()));
++    check("aux:512-pixel vectors stay below huge threshold", clean(publish(0, 1000, 8192)));
++    check("aux:nine huge cells stay below one percent", clean(publish(0, 9, 8193)));
++    s = publish(0, 10, 8193);
++    check("aux:one percent huge cells reject only motion", s.depthValid && !s.mvValid && s.mvSanityRejected);
++    check("aux:huge-vector rejection holds ten pairs", held());
++    check("aux:recover after huge-vector hold", clean(publish()));
++    check("aux:cut rejects both inputs", rejected(publish(aux::FLAG_CUT)));
++    check("aux:cut overrides MV invalid", rejected(publish(aux::FLAG_CUT | aux::FLAG_MV_INVALID)));
++    check("aux:unknown flag rejects both inputs", rejected(publish(4)));
++    check("aux:nonzero reserved rejects both inputs", rejected(publish(0, 0, 0, false, 1)));
++    (void)publish(aux::FLAG_MV_INVALID);
++    check("aux:reset clears hold and seeds FG", rejected(publish(0, 0, 0, true)) && clean(publish()));
++    (void)publish(aux::FLAG_MV_INVALID);
++    ++stream;
++    check("aux:stream change clears hold", rejected(publish()) && clean(publish()));
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -177,6 +295,7 @@ int main() {
+         check("zero:confidence-gpu-all-zero", false);
+     }
+ 
++    testAuxSelection(ctx);
+     ctx.shutdown();
+     std::printf("guidance-provider: %d checks, %d failures\n", g_checks, g_failures);
+     return g_failures == 0 ? 0 : 1;
+diff --git a/tools/aux_guidance/README.zh-CN.md b/tools/aux_guidance/README.zh-CN.md
+index eaba2c9..a40c27c 100644
+--- a/tools/aux_guidance/README.zh-CN.md
++++ b/tools/aux_guidance/README.zh-CN.md
+@@ -89,7 +89,7 @@ cmake --build out/aux-app --target veyra_qml_ui --parallel 2
+ 1. 受控生产者在一帧内生成画面、运动和深度。测试渲染器将帧号同时写入颜色图块和回读记录，三个 staging 槽轮换。拷贝完成后用事件查询和非阻塞 Map 读回，槽忙时舍弃本次导出。按 GPU 提供的行距分别取运动、深度及亮度。实时模式把已完成的网格放入三项有界队列，独立线程向发送进程交接，发送进程随即发出 UDP。生产者可复用 `bridge.transmit(sock, address, frame, packed_grid)`。PS5 商业游戏上的连续生产者仍缺少能提供这三个同步输出的接口。
+ 2. 接收端只接受指定发送方 IPv4 的 UDP 包。按会话和帧号重组，校验语义、分片长度及整帧 CRC。数据发布到 Windows 同一登录会话的四槽共享内存。配对采用从当前和前一张**实际送入插帧图的采集画面**读出的帧码。源时钟和 PC 时钟相互独立。UDP 提前到达可以缓存。数据晚于本帧决策时直接走回退。
+ 3. 把 `VEYRA_AUX_GUIDANCE=1` 设在新启动的测试应用进程，选择采集预览、P010、自动内容去重、插帧运动源“光流”或适用的“自动”。有效标记进入 Veyra 原有的 `ContentDedup`。使用 FSR 3.1 时选 2×。使用 ANR 时，只有已装运行组件报告支持两个生成帧，3× 才能作为 40→120 的候选。DLSS-G 同样遵守设备能力查询。NVIDIA VFG 保留原有图像输入。[上游后端选择与倍率检查](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/EnhanceGraph.cpp) · [NVIDIA DLSS 硬件功能表](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
+-4. 仅对连续、同会话、尺寸吻合的图像对，把压紧网格上传 GPU。计算着色器展开成工作画面 RG16F 运动和 R32F 深度。图像本身仍沿 Veyra 的颜色管线进入 FG。首帧、复位、缺包、破损图块、过期、旧会话、镜头切换、GPU 槽仍在使用等情况保留原有的光流和深度输入。外部数据与原有输入切换时重新建立一帧历史。日志中的 `aux-guidance` 记录切换和对应帧。
++4. 对连续、同会话、尺寸吻合的图像对，计算着色器把压紧网格展开为工作画面的 RG16F 运动和 R32F 深度。深度通过校验时，MV 无效标志、至少 8 格达到 Q4 限幅，或至少 1% 的格子超过 512 像素都会让该对继续使用外部深度和视场，运动切换至已配置的光流。随后 10 个干净对保持光流，第 11 个恢复外部 MV。MV 单独切换保留 FG 历史，日志记录 `mv-fallback ... seed=0`。外部深度与图内深度切换时重新建立历史，日志记录 `source=... seed=1`。
+ 5. GPU 上传使用每个槽自己的提交 fence。渲染线程尝试共享内存锁与 GPU 槽时均不等候。原型保持原有光流计算处于可用状态，便于逐帧回退，因此外部数据生效也仍有光流计算成本。
+ 
+ 默认收发地址是本机回环。两机有线测试时，在 PC 上指定本机网卡地址和发送方地址，发送端指向同一个端口。例如开发机使用 192.168.1.40、受控生产者使用 192.168.1.30 时，在两台设备上分别运行下列命令。第二条的文件来自带有相同帧号画面的同一次录制。长序列按源帧顺序列出。原始主机 HDMI 画面中没有示例帧码时，PC 使用原有光流。
+@@ -108,9 +108,9 @@ py -3 -B .\bridge.py replay --to 192.168.1.40 --port 45941 1.vga 2.vga 3.vga
+ | 字段 | 约定 |
+ | --- | --- |
+ | 报头 | 60 字节，网络大端。`!4sBBHIIIQ6HffI` 后接 `!IHH`。依次为魔数 VGA1、版本 1、标志、报头长度、会话 ID、B 帧号、A 帧号、源单调时钟微秒、渲染/显示/网格三对宽高、源近平面米数、垂直视场弧度、载荷长、CRC32、分片号、分片数。 |
+-| 帧标识 | 会话使用新的非零 32 位 ID。帧号从 1 开始，连续有效对须 A=B−1。重启、计数回卷时换新会话。标志 bit 0 表示镜头切换，bit 1 表示运动或深度陈旧，带这些标志的帧跳过外部引导。 |
++| 帧标识 | 会话使用新的非零 32 位 ID。帧号从 1 开始，连续有效对须 A=B−1。重启、计数回卷时换新会话。bit 0（`CUT`）拒绝该对外部引导。bit 1（`MV_INVALID`）只使外部运动失效。其余标志位保留，接收端会拒绝含未知位的条目。 |
+ | 运动和深度 | 从上到下逐行，每格小端 `<hhH` 共 6 字节。前两项是有符号位移乘 16，原点在左上，右和下为正，从 B 指向 A，以渲染像素计量，约定已去除投影抖动、含摄像机运动。最后一项为无限远反向 Z 乘 65535，0 代表无穷远。采样为全视口，无裁切、旋转和信箱黑边。本原型支持最大 320×180 网格，低分辨率前景轮廓会损失细节。 |
+-| 坐标换算 | 网格单元取像素中心的最近样本。X、Y 位移分别乘工作宽/渲染宽、工作高/渲染高。设源近平面 n，反向深度 d，供后端的普通 Z 为 `clamp((1000/999.9) × (1 − 0.1 × d/n), 0, 1)`，对应 Veyra 的 0.1–1000 米投影。远景深度量化及截断会影响遮挡质量。传入垂直视场。视图基底沿用 Veyra 的虚拟相机。DLSS-G 的运动符号与归一化在其消费端沿用上游换算。 |
++| 坐标换算 | 网格单元取像素中心的最近样本。X、Y 位移分别乘工作宽/渲染宽、工作高/渲染高。设源近平面 n，反向深度 d，供后端的普通 Z 为 `clamp((1000/999.9) × (1 − 0.1 × d/n), 0, 1)`，对应 Veyra 的 0.1–1000 米投影。传入垂直视场，视图基底沿用 Veyra 的虚拟相机。DLSS-G 保持 `motionVectorsDilated=0`，符号与归一化沿用消费端换算。FSR 3.1 的 PrepareV2 以 `motionVectorScale={1,1}` 接收工作像素位移，该描述符没有 MV 膨胀标志。 |
+ | 分片与失效 | 每片最多 1140 字节载荷，单个 UDP 数据报不超过 1200 字节。CRC32 覆盖固定元数据和整个原始网格。重复及乱序分片可恢复。最多并行重组四帧，重组期限 50 ms。PC 自接收完成并发布起超过 100 ms 的条目失效，读侧不等网络。这是缓存淘汰期限。未传 HUD 遮罩、真实摄像机姿态、每像素可信度或透明层运动。 |
+ | 光学帧码 | 原显示分辨率左上 192×8 像素，48×2 个 4×4 格，12 字节，高位先。前 10 字节是 VG、会话号和帧号（大端），最后是 CRC16-CCITT，初始值 0xffff。P010 的低、高亮度码值为 100/900。相同源帧的每个 HDMI 重复画面保留同一码。采集缩放、裁切或识别失败时回退。这个可见小块属于受控测试画面。 |
+ 
+diff --git a/tools/aux_guidance/bridge.py b/tools/aux_guidance/bridge.py
+index 42babf8..0ffe588 100644
+--- a/tools/aux_guidance/bridge.py
++++ b/tools/aux_guidance/bridge.py
+@@ -25,6 +25,9 @@ MAX_W, MAX_H = 320, 180
+ SLOT_BYTES = ENTRY.size + MAX_W * MAX_H * CELL.size
+ ASSEMBLY_S = 0.050
+ CHANNEL = r"Local\VeyraAuxV1"
++FLAG_CUT = 0x01
++FLAG_MV_INVALID = 0x02  # Motion only. Forward the depth and original flags.
++KNOWN_FLAGS = FLAG_CUT | FLAG_MV_INVALID
+ assert HEADER == 60 and ENTRY.size == 64
+ 
+ 
+@@ -51,7 +54,7 @@ class Frame:
+     def valid(self):
+         return (0 < self.stream <= 0xffffffff and 0 < self.frame <= 0xffffffff
+                 and self.previous == self.frame-1 and 0 < self.source_us < 2**64
+-                and self.flags in (0, 1, 2, 3)
++                and self.flags in range(KNOWN_FLAGS + 1)
+                 and 0 < self.grid_w <= min(self.render_w, MAX_W)
+                 and 0 < self.grid_h <= min(self.render_h, MAX_H)
+                 and max(self.render_w, self.render_h, self.display_w, self.display_h) <= 8192
+@@ -345,7 +348,7 @@ def main():
+     for key in ("stream","frame","previous","source-us"):
+         r.add_argument("--"+key,type=int,required=True)
+     r.add_argument("--fov-y",type=float,required=True,help="known vertical field of view in radians")
+-    r.add_argument("--flags",type=int,choices=range(4),default=0)
++    r.add_argument("--flags",type=int,choices=range(KNOWN_FLAGS + 1),default=0)
+     r.add_argument("--grid-width",type=int,default=160); r.add_argument("--grid-height",type=int,default=90)
+     r.set_defaults(run=convert_dump)
+     args=p.parse_args()
+diff --git a/tools/aux_guidance/pc_check.cpp b/tools/aux_guidance/pc_check.cpp
+index 0e32585..5038eb5 100644
+--- a/tools/aux_guidance/pc_check.cpp
++++ b/tools/aux_guidance/pc_check.cpp
+@@ -169,7 +169,7 @@ int main(int argc,char** argv) try {
+             checked(probe.dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&pending)),"busy fixture fence");
+             input.submitted(id%2,pending.Get(),1);
+         }
+-        bool external=input.select(marker,384,216,action=="reset",id%2);
++        bool external=input.select(marker,384,216,action=="reset",id%2).mvValid;
+         if(pending)checked(pending->Signal(1),"release busy fixture");
+         if(external) probe.verify(input,id%2);
+ #ifdef AUX_FSR_CHECK
+-- 
+2.55.0.windows.5
+

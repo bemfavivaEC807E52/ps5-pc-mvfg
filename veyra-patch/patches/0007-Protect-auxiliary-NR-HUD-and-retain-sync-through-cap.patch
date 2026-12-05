@@ -1,0 +1,283 @@
+From 20fe7cd835739fafdd335c20e4978375cbf03ca7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 22:04:57 +0800
+Subject: [PATCH 7/8] Protect auxiliary NR HUD and retain sync through capture
+ hitches
+
+---
+ src/pipeline/AuxFuse.h                      | 45 ++++++++-------
+ src/pipeline/AuxGuidance.cpp                | 19 ++++---
+ src/pipeline/EnhanceGraph.cpp               |  2 +-
+ tests/integration/GuidanceProviderTests.cpp | 61 +++++++++++++++++----
+ 4 files changed, 88 insertions(+), 39 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 75d0797..90cb4f5 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -59,8 +59,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     float3 low = min(min(a, b), min(c, d));
+     float3 high = max(max(a, b), max(c, d));
+     float3 spread = high - low;
+-    bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 &&
+-                    spread.z <= max(3.0 / 65535.0, 0.08 * high.z);
++    bool depthInterior = spread.z <= max(3.0 / 65535.0, 0.08 * high.z);
++    bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 && depthInterior;
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+     if (!interior && hasColor != 0) {
+@@ -94,27 +94,34 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         if (vote(p, float2(0, 0), ys) < best) selected.xy = 0;
+     }
+ #if AUX_NR
+-    else if (!interior && useFlow != 0) {
+-        // NR can run before the paired display colors exist. Use NVOF to
+-        // choose among nearby vectors on this depth layer at silhouettes.
++    else if (hasColor == 0 && useFlow != 0) {
+         float2 of = flow.Load(int3(p, 0));
+-        float2 delta = geometric.xy - of;
+-        float best = dot(delta, delta);
+-        float depthBand = max(3.0 / 65535.0, 0.08 * geometric.z);
+-        [loop] for (int y = -1; y <= 1; ++y) {
+-            [loop] for (int x = -1; x <= 1; ++x) {
+-                float3 candidate = cell(center + int2(x, y));
+-                delta = candidate.xy - of;
+-                float cost = dot(delta,delta) + 0.25 * (abs(x) + abs(y));
+-                if (abs(candidate.z - geometric.z) <= depthBand && cost < best) {
+-                    best = cost;
+-                    selected.xy = candidate.xy;
++        if (dot(geometric.xy, geometric.xy) > 2.25 && dot(of, of) < 0.0625) {
++            // Displayed content is stationary where the geometry is moving.
++            selected = float3(of, 1.0);
++        } else if (!interior) {
++            // Use NVOF to choose among nearby vectors on this depth layer.
++            float2 delta = geometric.xy - of;
++            float best = dot(delta, delta);
++            float depthBand = max(3.0 / 65535.0, 0.08 * geometric.z);
++            [loop] for (int y = -1; y <= 1; ++y) {
++                [loop] for (int x = -1; x <= 1; ++x) {
++                    float3 candidate = cell(center + int2(x, y));
++                    delta = candidate.xy - of;
++                    float cost = dot(delta,delta) + 0.25 * (abs(x) + abs(y));
++                    if (abs(candidate.z - geometric.z) <= depthBand && cost < best) {
++                        best = cost;
++                        selected.xy = candidate.xy;
++                    }
+                 }
+             }
++            // Keep discontinuities sharp when the motion estimates disagree.
++            float flowDistance = length(selected.xy - of);
++            if (flowDistance < 1.0) selected.xy = lerp(selected.xy, of, 0.25 * (1.0 - flowDistance));
+         }
+-        // Keep a discontinuity sharp and blend only when both estimates agree.
+-        float flowDistance = length(selected.xy - of);
+-        if (flowDistance < 1.0) selected.xy = lerp(selected.xy, of, 0.25 * (1.0 - flowDistance));
++    } else if (hasColor == 0 && depthInterior) {
++        // Depth continuity is still usable when the caller falls back from native MV.
++        selected.z = lerp(lerp(a.z, b.z, f.x), lerp(c.z, d.z, f.x), f.y);
+     }
+ #endif
+ 
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index a116cda..9614b9a 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -257,9 +257,6 @@ struct CleanSync {
+     }
+ 
+     void reset() {
+-        stream = cutThrough = 0;
+-        stats.hasLearnedLead = false;
+-        stats.learnedLeadMs = 0;
+         search();
+         previous.valid = false;
+     }
+@@ -315,14 +312,15 @@ struct CleanSync {
+         return !stats.hasLearnedLead || std::abs(double(lead(c,current)) - stats.learnedLeadMs) <= tolerance;
+     }
+ 
+-    void accept(const Candidate& c, const LumaThumb& current, SyncState state, bool learn = false) {
++    void accept(const Candidate& c, const LumaThumb& current, SyncState state, bool learn = false, bool rebaseLead = false) {
+         stats.state = state;
+         stats.match = {stream, c.entry.frame};
+         expectedFrame = c.entry.frame + 1;
+         stats.leadMs = lead(c,current);
+         if (learn) {
+             const double measured = double(stats.leadMs);
+-            stats.learnedLeadMs = std::clamp(stats.hasLearnedLead ? std::lerp(stats.learnedLeadMs,measured,0.10) : measured,0.0,350.0);
++            const double estimate = stats.hasLearnedLead && !rebaseLead ? std::lerp(stats.learnedLeadMs,measured,0.10) : measured;
++            stats.learnedLeadMs = std::clamp(estimate,0.0,350.0);
+             stats.hasLearnedLead = true;
+         }
+         ++stats.matched;
+@@ -368,8 +366,15 @@ struct CleanSync {
+                 search();
+                 return nullptr;
+             }
++            const bool repeated = stats.r0 == 0.f && (!e || !e->staticMotion());
++            if (repeated && !std::any_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
++                return c.fresh && c.entry.stream == stream && c.entry.frame > expected;
++            })) {
++                holdDepth = true;
++                return nullptr;
++            }
+             if (still && e) {
+-                if (stats.r0 == 0.f && !e->staticMotion()) return nullptr;
++                if (repeated) return nullptr;
+                 accept(*e, current, SyncState::Coast);
+                 return e;
+             }
+@@ -452,7 +457,7 @@ struct CleanSync {
+         stats.match = {stream, searchFrame};
+         stats.leadMs = lead(*best,current);
+         if (streak < (warm ? 2u : 3u)) return nullptr;
+-        accept(*best, current, SyncState::Locked,true);
++        accept(*best, current, SyncState::Locked,true,warm && !gateLead);
+         return best;
+     }
+ };
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index b8a4623..b60ea81 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -5510,7 +5510,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         auto* flow = auxSel.mvValid && haveFlow && auxInput_->configuredMode() == aux::Mode::Hybrid ? nrFlow_.Get() : nullptr;
+         const auto flowState = flow ? tracker_.get(flow) : D3D12_RESOURCE_STATE_COMMON;
+         if (flow) tracker_.transition(list,flow,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+-        auxInput_->recordNr(list,parity,{nullptr,nullptr,flow},auxSel.mvValid);
++        auxInput_->recordNr(list,parity,{nullptr,nullptr,flow},true);
+         auxReadParity_ = parity;
+         if (flow) tracker_.transition(list,flow,flowState);
+     }
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 8bf399d..3037146 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -389,6 +389,16 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: GPU depth becomes holdable after submission",submitAuxDepth(ctx,input,frame%2) && input.fgDepthReady());
+     std::vector<uint8_t> depthBefore, depthAfter;
+     const bool readBefore = readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthBefore,D3D12_RESOURCE_STATE_COMMON);
++    const auto beforeHitch = input.syncStats().match.frame;
++    bool hitchHold = true;
++    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
++    publish(17,0,captureMs-40);
++    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
++    check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame or misses",hitchHold &&
++          input.syncStats().state == Locked && input.syncStats().slips == 0 && input.syncStats().depthHoldCount == 8 &&
++          sample(17).mvValid && input.syncStats().match.frame == frame);
++
++    const auto holdsBeforeLoss = input.syncStats().depthHoldCount;
+     const auto beforeLoss = input.syncStats().match.frame;
+     ++frame; // One capture pair whose sideband frame never arrived.
+     const bool singleLoss = held(sample(6)) && input.syncStats().state == Locked &&
+@@ -401,7 +411,7 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     const auto gap1 = sample(15);
+     check("aux-sync: two misses reuse identical GPU depth and immediately restore MV", held(gap0) && held(gap1) &&
+         readBefore && readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthAfter,D3D12_RESOURCE_STATE_COMMON) &&
+-        depthBefore == depthAfter && moving(16,16).mvValid && input.syncStats().depthHoldCount == 3);
++        depthBefore == depthAfter && moving(16,16).mvValid && input.syncStats().depthHoldCount == holdsBeforeLoss + 3);
+ 
+     const auto fallbackBeforeBurst = input.syncStats().mvFallback;
+     bool burst = true;
+@@ -428,7 +438,7 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     const auto fail2 = moving(-17,17);
+     check("aux-sync: third contradiction drops depth and preserves learned lead",firstMiss && held(fail1) &&
+           !fail2.depthValid && input.syncStats().state == Search && input.syncStats().slips == 1 &&
+-          input.syncStats().depthHoldCount == 5 && input.syncStats().hasLearnedLead &&
++          input.syncStats().depthHoldCount == holdsBeforeLoss + 5 && input.syncStats().hasLearnedLead &&
+           std::abs(input.syncStats().learnedLeadMs-40) < .001);
+ 
+     const auto distract = [&](int dx, uint32_t flags, uint32_t otherFrame, uint64_t received) {
+@@ -472,18 +482,18 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: low-motion fixture initializes",ready);
+     if (!ready) return;
+     const uint64_t now = GetTickCount64();
+-    unsigned shift = 0, frame = 0;
+-    const auto picture = [&](unsigned step) {
++    unsigned shift = 0, frame = 0, stream = 1, lead = 40;
++    const auto picture = [&](unsigned step, bool reset = false) {
+         shift += step;
+         aux::LumaThumb t{};
+         t.valid = true;
+         t.captureMs = now;
+         for (unsigned y = 0; y < aux::kThumbH; ++y)
+             for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift);
+-        return input.select({},320,180,false,frame%2,&t);
++        return input.select({},320,180,reset,frame%2,&t);
+     };
+     const auto pair = [&](unsigned step, int16_t q4) {
+-        box.publish(320,180,320,180,8,4,1,++frame,0,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),now-40);
++        box.publish(320,180,320,180,8,4,stream,++frame,0,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),now-lead);
+         return picture(step);
+     };
+     (void)picture(0);
+@@ -496,6 +506,21 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
+                 stats.r0,stats.rhoExpected,stats.learnedLeadMs);
+     check("aux-sync: R0 about 0.008 with rho about 0.88 remains locked",lock.mvValid && low.mvValid &&
+           std::abs(stats.r0-.008f) < .0003f && std::abs(stats.rhoExpected-.88f) < .01f && stats.slips == 0);
++
++    // Simulate a renewed mailbox with the same sender and a later capture lead.
++    std::memset(box.view,0,aux::slots*aux::slotBytes);
++    const auto reset = picture(0,true);
++    check("aux-sync: graph history reset retains the current stream's lead",!reset.depthValid &&
++          stats.state == aux::SyncState::Search && stats.hasLearnedLead && stats.learnedLeadMs == 40.0);
++    lead = 150;
++    const auto first = pair(7,224);
++    const auto second = pair(10,320);
++    check("aux-sync: full-mailbox warm lock immediately rebases the lead",!first.depthValid && second.mvValid &&
++          stats.state == aux::SyncState::Locked && stats.learnedLeadMs == 150.0);
++    ++stream;
++    lead = 40;
++    check("aux-sync: only a new stream clears learned timing",!pair(9,288).depthValid &&
++          stats.state == aux::SyncState::Search && !stats.hasLearnedLead && stats.learnedLeadMs == 0.0);
+ }
+ 
+ struct TestCommands {
+@@ -650,14 +675,15 @@ void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
+     for (unsigned y = 0; y < h; ++y)
+         for (unsigned x = 0; x < w; ++x) stripe[y*w+x] = (x/4)%2 ? 0xffffffffu : 0xc0000000u;
+     auto color = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,stripe);
+-    const std::vector<AuxCell> cells(32,AuxCell{64,0,16384});
+-    const auto select = [&](unsigned frame, bool reset=false) {
+-        box.publish(2*w,2*h,w,h,8,4,1,frame,0,cells);
++    std::vector<AuxCell> cells(32,AuxCell{64,0,16384});
++    const auto select = [&](unsigned frame, bool reset=false, uint32_t flags=0) {
++        box.publish(2*w,2*h,w,h,8,4,1,frame,flags,cells);
+         return input.select({1,frame},2*w,2*h,reset,frame%2);
+     };
+-    const auto dispatch = [&](unsigned frame, const aux::FusionInputs& inputs) {
++    const auto dispatch = [&](unsigned frame, const aux::FusionInputs& inputs, bool mvInvalid = false) {
+         TestCommands commands;
+-        if (!select(frame).mvValid || !commands.begin(ctx)) return false;
++        const auto s = select(frame,false,mvInvalid ? aux::FLAG_MV_INVALID : 0);
++        if (!s.depthValid || s.mvValid == mvInvalid || !commands.begin(ctx)) return false;
+         if (input.recordNr(commands.list.Get(),frame%2,inputs) != aux::Mode::Hybrid || !commands.submit(ctx)) return false;
+         input.submitted(frame%2,ctx.fence(),ctx.fenceCompletedValue());
+         return true;
+@@ -670,11 +696,22 @@ void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
+     (void)select(1,true);
+     check("aux-nr: colorless fusion preserves scaled native motion and continuous reversed depth",dispatch(2,{}) &&
+         read() && halfMotion(mv,20) == 4.f && std::abs(depthPixel(z,20)-16384.f/65535.f) < .0001f);
++    // Both NVOF components are zero. Native MV is 4px even inside a smooth cell region.
++    auto stationaryFlow = sampledTexture(ctx,w,h,DXGI_FORMAT_R16G16_FLOAT,std::vector<uint32_t>(w*h,0));
++    const std::array<uint8_t,4> zeroMotion{};
++    check("aux-nr: colorless NVOF contradiction writes static HUD motion and nearest reversed depth",
++          stationaryFlow && dispatch(3,{nullptr,nullptr,stationaryFlow.Get()}) && read() &&
++          std::memcmp(mv.data()+4*20,zeroMotion.data(),zeroMotion.size()) == 0 && depthPixel(z,20) == 1.f);
+     bool fused = bool(color);
+-    for (unsigned frame = 3; frame <= 7 && fused; ++frame)
++    for (unsigned frame = 4; frame <= 8 && fused; ++frame)
+         fused = dispatch(frame,{color.Get(),color.Get(),nullptr});
+     check("aux-nr: HUD contradiction latches zero MV and nearest reversed-Z depth",fused && read() &&
+         halfMotion(mv,20) == 0.f && depthPixel(z,20) == 1.f);
++
++    for (unsigned i = 0; i < cells.size(); ++i)
++        cells[i] = i%2 == 0 ? AuxCell{32767,0,16384} : AuxCell{-32767,0,16512};
++    check("aux-nr: unusable motion does not break smooth depth interpolation",dispatch(9,{},true) &&
++          read() && std::abs(depthPixel(z,7)-16440.f/65535.f) < .000001f);
+ }
+ 
+ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
+-- 
+2.55.0.windows.5
+

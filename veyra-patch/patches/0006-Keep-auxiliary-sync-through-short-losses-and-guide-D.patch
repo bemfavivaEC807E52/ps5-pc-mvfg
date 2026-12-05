@@ -1,0 +1,1202 @@
+From 90c373b54658a6f1aebe0813e3d7b77932a53615 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 21:38:34 +0800
+Subject: [PATCH 6/8] Keep auxiliary sync through short losses and guide DLSSNR
+
+---
+ build-aux.ps1                               |   5 +-
+ include/veyra/pipeline/AuxGuidance.h        |  13 +-
+ include/veyra/pipeline/EnhanceGraph.h       |   2 +
+ src/pipeline/AuxFuse.h                      |  57 ++++-
+ src/pipeline/AuxGuidance.cpp                | 259 ++++++++++++++------
+ src/pipeline/EnhanceGraph.cpp               |  87 +++++--
+ tests/integration/GuidanceProviderTests.cpp | 197 ++++++++++++++-
+ 7 files changed, 493 insertions(+), 127 deletions(-)
+
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index 832abda..8cbb71a 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -7,7 +7,8 @@ param(
+     [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime'),
+     [ValidateRange(1, 2)][int]$Jobs = 2,
+     [switch]$Stage,
+-    [switch]$StageOnly
++    [switch]$StageOnly,
++    [string]$TempDir = (Join-Path $DepsRoot '_scratch\aux-build')
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+@@ -148,7 +149,7 @@ foreach ($line in $vcEnv) {
+         [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+     }
+ }
+-$tempDir = Join-Path $DepsRoot '_scratch\aux-build'
++$tempDir = [IO.Path]::GetFullPath($TempDir)
+ New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+ $savedTemp = $env:TEMP
+ $savedTmp = $env:TMP
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index 70c2ee4..b8053f1 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -31,6 +31,7 @@ struct LumaThumb {
+     uint64_t captureMs = 0;
+ };
+ bool guidanceEnabled();
++bool nrGuidanceEnabled();
+ void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bool p010, LumaThumb& out);
+ 
+ #pragma pack(push, 1)
+@@ -54,6 +55,7 @@ struct Selection {
+     bool mvSanityRejected = false;
+     bool mvHoldActive = false;
+     bool cut = false;
++    bool reusePreviousDepth = false;
+ };
+ 
+ enum class Mode { Raw, Native, Hybrid };
+@@ -64,8 +66,10 @@ struct SyncStats {
+     SyncState state = SyncState::Search;
+     Marker match{};
+     int64_t leadMs = 0;
++    double learnedLeadMs = 0;
++    bool hasLearnedLead = false;
+     float r0 = 0, rhoExpected = -1, rhoBest = -1;
+-    uint64_t slips = 0, matched = 0, mvFallback = 0;
++    uint64_t slips = 0, matched = 0, mvFallback = 0, depthHoldCount = 0;
+ };
+ 
+ // The caller holds the supplied textures in NON_PIXEL_SHADER_RESOURCE through record().
+@@ -83,16 +87,21 @@ public:
+     ~Input();
+     Input(const Input&) = delete;
+     Input& operator=(const Input&) = delete;
+-    bool initialize(ID3D12Device* device, unsigned workW, unsigned workH);
++    bool initialize(ID3D12Device* device, unsigned workW, unsigned workH, unsigned nrW = 0, unsigned nrH = 0);
+     Selection select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity,
+                      const LumaThumb* thumbnail = nullptr);
+     Mode mode(const FusionInputs& inputs) const;
+     Mode configuredMode() const;
+     const SyncStats& syncStats() const;
+     Mode record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs = {});
++    Mode recordNr(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs = {}, bool useMotion = true);
+     void submitted(unsigned parity, ID3D12Fence* fence, uint64_t value);
+     ID3D12Resource* motion() const;
+     ID3D12Resource* depth() const;
++    ID3D12Resource* nrMotion() const;
++    ID3D12Resource* nrDepth() const;
++    bool fgDepthReady() const;
++    bool nrDepthReady() const;
+     float fovY() const;
+ private:
+     struct Impl;
+diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
+index 956ec13..c1ccf00 100644
+--- a/include/veyra/pipeline/EnhanceGraph.h
++++ b/include/veyra/pipeline/EnhanceGraph.h
+@@ -1494,8 +1494,10 @@ private:
+     bool nvofSwap_ = false;
+     bool fgHistorySkipped_ = false;
+     std::unique_ptr<aux::Input> auxInput_;
++    std::optional<unsigned> auxReadParity_;
+     bool previousAuxDepth_ = false;
+     bool previousAuxMv_ = false;
++    unsigned previousNrAuxSource_ = 0;
+     uint64_t nextAuxSyncLogMs_ = 0;
+     Metrics metrics_{};
+     std::string mvecSource_ = "nvof";
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index d43d7e3..75d0797 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -8,7 +8,7 @@ inline constexpr char fuseShader[] = R"hlsl(
+ cbuffer Params : register(b0) {
+     uint workW, workH, gridW, gridH, renderW, renderH;
+     float sourceNear;
+-    uint useFlow, resetHud;
++    uint useFlow, resetHud, hasColor;
+ };
+ ByteAddressBuffer cells : register(t0);
+ Texture2D<float4> currentColor : register(t1);
+@@ -63,7 +63,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                     spread.z <= max(3.0 / 65535.0, 0.08 * high.z);
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+-    if (!interior) {
++    if (!interior && hasColor != 0) {
+         float ys[5];
+         [unroll] for (int i = 0; i < 5; ++i) {
+             int2 q = clamp(p + taps[i], int2(0, 0), int2(workW, workH) - 1);
+@@ -93,20 +93,51 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         }
+         if (vote(p, float2(0, 0), ys) < best) selected.xy = 0;
+     }
++#if AUX_NR
++    else if (!interior && useFlow != 0) {
++        // NR can run before the paired display colors exist. Use NVOF to
++        // choose among nearby vectors on this depth layer at silhouettes.
++        float2 of = flow.Load(int3(p, 0));
++        float2 delta = geometric.xy - of;
++        float best = dot(delta, delta);
++        float depthBand = max(3.0 / 65535.0, 0.08 * geometric.z);
++        [loop] for (int y = -1; y <= 1; ++y) {
++            [loop] for (int x = -1; x <= 1; ++x) {
++                float3 candidate = cell(center + int2(x, y));
++                delta = candidate.xy - of;
++                float cost = dot(delta,delta) + 0.25 * (abs(x) + abs(y));
++                if (abs(candidate.z - geometric.z) <= depthBand && cost < best) {
++                    best = cost;
++                    selected.xy = candidate.xy;
++                }
++            }
++        }
++        // Keep a discontinuity sharp and blend only when both estimates agree.
++        float flowDistance = length(selected.xy - of);
++        if (flowDistance < 1.0) selected.xy = lerp(selected.xy, of, 0.25 * (1.0 - flowDistance));
++    }
++#endif
+ 
+     // Use the geometric prediction even when the static vote has won. The
+     // disagreement with geometry is what identifies a stationary overlay.
+-    float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+-    float still = abs(yCur - previousLuma(p));
+-    float warped = abs(yCur - previousLuma(float2(p) + geometric.xy));
+-    float motionSq = dot(geometric.xy, geometric.xy);
+-    bool contradiction = motionSq > 1.5 * 1.5 &&
+-                         still < 0.01 && warped > 4.0 * still + 0.01;
+-    float previous = resetHud != 0 ? 0.0 : hudHistory[p];
+-    float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
+-    hudHistory[p] = age;
+-    motion[p] = age > 0.5 ? float2(0, 0) : selected.xy;
+-    depth[p] = age > 0.5 ? 0.0 : saturate((1000.0 / 999.9) * (1.0 - 0.1 * selected.z / sourceNear));
++    bool hud = false;
++    if (hasColor != 0) {
++        float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
++        float still = abs(yCur - previousLuma(p));
++        float warped = abs(yCur - previousLuma(float2(p) + geometric.xy));
++        float motionSq = dot(geometric.xy, geometric.xy);
++        bool contradiction = motionSq > 1.5 * 1.5 && still < 0.01 && warped > 4.0 * still + 0.01;
++        float previous = resetHud != 0 ? 0.0 : hudHistory[p];
++        float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
++        hudHistory[p] = age;
++        hud = age > 0.5;
++    }
++    motion[p] = hud ? float2(0, 0) : selected.xy;
++#if AUX_NR
++    depth[p] = hud ? 1.0 : selected.z;
++#else
++    depth[p] = hud ? 0.0 : saturate((1000.0 / 999.9) * (1.0 - 0.1 * selected.z / sourceNear));
++#endif
+ }
+ )hlsl";
+ 
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 03e4796..a116cda 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -55,6 +55,14 @@ bool guidanceEnabled() {
+     return enabled;
+ }
+ 
++bool nrGuidanceEnabled() {
++    static const bool enabled = [] {
++        wchar_t value[2]{};
++        return GetEnvironmentVariableW(L"VEYRA_AUX_NR",value,2) != 1 || value[0] != L'0';
++    }();
++    return enabled;
++}
++
+ namespace {
+ template<bool p010>
+ void boxLuma16(const uint8_t* luma, ptrdiff_t stride, uint8_t* out) {
+@@ -121,7 +129,8 @@ const char* modeName(Mode mode) {
+ namespace {
+ constexpr unsigned mvHoldPairs = 10;
+ constexpr float staticResidual = 0.004f;
+-constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, lockThreshold = 0.78f, slipMargin = 0.15f;
++constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, slipMargin = 0.15f;
++constexpr float warmSearchThreshold = 0.80f, warmSearchMargin = 0.05f;
+ 
+ Mode readMode() {
+     wchar_t value[16]{};
+@@ -237,7 +246,7 @@ struct CleanSync {
+     SyncStats stats{};
+     uint32_t stream = 0, cutThrough = 0, searchFrame = 0, expectedFrame = 0;
+     unsigned streak = 0, misses = 0;
+-    bool cut = false, streamChanged = false;
++    bool cut = false, streamChanged = false, holdDepth = false, slipped = false;
+ 
+     void search() {
+         stats.state = SyncState::Search;
+@@ -249,6 +258,8 @@ struct CleanSync {
+ 
+     void reset() {
+         stream = cutThrough = 0;
++        stats.hasLearnedLead = false;
++        stats.learnedLeadMs = 0;
+         search();
+         previous.valid = false;
+     }
+@@ -296,17 +307,30 @@ struct CleanSync {
+         return true;
+     }
+ 
+-    void accept(const Candidate& c, const LumaThumb& current, SyncState state) {
++    static int64_t lead(const Candidate& c, const LumaThumb& current) {
++        return int64_t(current.captureMs) - int64_t(c.entry.receivedMs);
++    }
++
++    bool withinLead(const Candidate& c, const LumaThumb& current, double tolerance) const {
++        return !stats.hasLearnedLead || std::abs(double(lead(c,current)) - stats.learnedLeadMs) <= tolerance;
++    }
++
++    void accept(const Candidate& c, const LumaThumb& current, SyncState state, bool learn = false) {
+         stats.state = state;
+         stats.match = {stream, c.entry.frame};
+         expectedFrame = c.entry.frame + 1;
+-        stats.leadMs = int64_t(current.captureMs) - int64_t(c.entry.receivedMs);
++        stats.leadMs = lead(c,current);
++        if (learn) {
++            const double measured = double(stats.leadMs);
++            stats.learnedLeadMs = std::clamp(stats.hasLearnedLead ? std::lerp(stats.learnedLeadMs,measured,0.10) : measured,0.0,350.0);
++            stats.hasLearnedLead = true;
++        }
+         ++stats.matched;
+         misses = 0;
+     }
+ 
+     Candidate* match(const LumaThumb& current) {
+-        cut = streamChanged = false;
++        cut = streamChanged = holdDepth = slipped = false;
+         stats.r0 = previous.valid ? residual(current, previous) : 0;
+         stats.rhoExpected = stats.rhoBest = -1;
+         const Candidate* newest = nullptr;
+@@ -326,12 +350,15 @@ struct CleanSync {
+             streamChanged = stream != 0;
+             stream = newest->entry.stream;
+             cutThrough = 0;
++            stats.hasLearnedLead = false;
++            stats.learnedLeadMs = 0;
+             search();
+             if (streamChanged) return nullptr;
+         }
+         if (!previous.valid) return nullptr;
+ 
+         const bool still = stats.r0 < staticResidual;
++        const float lockThreshold = stats.r0 < 0.015f ? 0.96f : 0.85f;
+         if (stats.state != SyncState::Search) {
+             const uint32_t expected = expectedFrame;
+             auto* e = find(expected);
+@@ -341,8 +368,8 @@ struct CleanSync {
+                 search();
+                 return nullptr;
+             }
+-            if (still) {
+-                if (!e || (stats.r0 == 0.f && !e->staticMotion())) return nullptr;
++            if (still && e) {
++                if (stats.r0 == 0.f && !e->staticMotion()) return nullptr;
+                 accept(*e, current, SyncState::Coast);
+                 return e;
+             }
+@@ -354,7 +381,7 @@ struct CleanSync {
+             Candidate* best = nullptr;
+             float bestScore = INFINITY;
+             for (auto& c : candidates) {
+-                if (!c.fresh || c.entry.stream != stream || (c.entry.flags & FLAG_CUT)) continue;
++                if (still || !c.fresh || c.entry.stream != stream || (c.entry.flags & FLAG_CUT)) continue;
+                 const uint32_t frame = c.entry.frame;
+                 if ((uint64_t(frame) + 1 < expected || uint64_t(frame) > uint64_t(expected) + 2) &&
+                     !gapStatic(expected, frame)) continue;
+@@ -364,39 +391,49 @@ struct CleanSync {
+                 if (score < bestScore) { bestScore = score; best = &c; }
+             }
+             if (best) stats.rhoBest = bestScore;
+-            if (e && stats.rhoExpected >= 0 && stats.rhoExpected <= lockThreshold &&
++            if (e && withinLead(*e,current,85.0) && stats.rhoExpected >= 0 && stats.rhoExpected <= lockThreshold &&
+                 stats.rhoExpected - bestScore < slipMargin) {
+-                accept(*e, current, SyncState::Locked);
++                accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
+                 return e;
+             }
+-            if (best && bestScore <= lockThreshold && gapStatic(expected, best->entry.frame)) {
++            if (best && withinLead(*best,current,85.0) && bestScore <= lockThreshold && gapStatic(expected, best->entry.frame)) {
+                 accept(*best, current, SyncState::Locked);
+                 return best;
+             }
+-            if (++misses == 1) {
+-                // The next thumbnail pair uses the next source frame even when
+-                // this pair had no usable sideband. Keep the last actual match for logs.
+-                ++expectedFrame;
++            ++expectedFrame;
++            if (++misses <= 2) {
++                holdDepth = true;
+                 return nullptr;
+             }
+             ++stats.slips;
++            slipped = true;
+             search();
++            return nullptr;
+         }
+ 
++        const double cutLead = stats.hasLearnedLead ? stats.learnedLeadMs - 20.0 : 0.0;
+         for (const auto& c : candidates) {
+-            if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) && c.entry.frame > cutThrough) {
++            if (c.fresh && c.entry.stream == stream && (c.entry.flags & FLAG_CUT) && c.entry.frame > cutThrough &&
++                double(lead(c,current)) >= cutLead) {
+                 cutThrough = c.entry.frame;
+                 cut = true;
+             }
+         }
+         if (cut) { search(); return nullptr; }
+         if (still) return nullptr;
++        const bool warm = stats.hasLearnedLead;
++        const auto eligible = [&](Candidate& c) {
++            return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
++                   c.entry.frame > cutThrough && !c.badMotion();
++        };
++        const bool gateLead = warm && std::any_of(candidates.begin(),candidates.end(),[&](Candidate& c) {
++            return eligible(c) && withinLead(c,current,65.0);
++        });
+         Candidate* best = nullptr;
+         float bestScore = INFINITY;
+         float runnerUpScore = INFINITY;
+         for (auto& c : candidates) {
+-            const auto& e = c.entry;
+-            if (!c.fresh || e.stream != stream || e.frame <= cutThrough || c.badMotion()) continue;
++            if (!eligible(c) || (gateLead && !withinLead(c,current,65.0))) continue;
+             const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
+             if (score < bestScore) {
+                 runnerUpScore = bestScore;
+@@ -405,16 +442,17 @@ struct CleanSync {
+             } else runnerUpScore = std::min(runnerUpScore,score);
+         }
+         stats.rhoBest = best ? bestScore : -1;
+-        if (!best || bestScore > searchThreshold || runnerUpScore - bestScore < searchMargin) {
++        if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) ||
++            runnerUpScore - bestScore < (warm ? warmSearchMargin : searchMargin)) {
+             streak = searchFrame = 0;
+             return nullptr;
+         }
+         streak = (streak && best->entry.previous == searchFrame) ? streak + 1 : 1;
+         searchFrame = best->entry.frame;
+         stats.match = {stream, searchFrame};
+-        stats.leadMs = int64_t(current.captureMs) - int64_t(best->entry.receivedMs);
+-        if (streak < 3) return nullptr;
+-        accept(*best, current, SyncState::Locked);
++        stats.leadMs = lead(*best,current);
++        if (streak < (warm ? 2u : 3u)) return nullptr;
++        accept(*best, current, SyncState::Locked,true);
+         return best;
+     }
+ };
+@@ -438,7 +476,11 @@ void main(uint3 p : SV_DispatchThreadID) {
+     uint z = (index&1) ? (words.y>>16) : (words.y&65535u);
+     int2 pixels = int2(asint(xy<<16)>>16, asint(xy)>>16);
+     motion[p.xy] = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
++#if AUX_NR
++    depth[p.xy] = z/65535.0;
++#else
+     depth[p.xy] = saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
++#endif
+ })";
+ 
+ D3D12_RESOURCE_BARRIER change(ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+@@ -455,7 +497,13 @@ struct Input::Impl {
+     HANDLE mapping = nullptr, mutex = nullptr;
+     const uint8_t* view = nullptr;
+     ULONGLONG retryAt = 0;
+-    unsigned width = 0, height = 0;
++    struct Outputs {
++        unsigned width = 0, height = 0, descriptorBase = 0;
++        bool ready = false, hudReset = true;
++        ComPtr<ID3D12PipelineState> unpack, fuse;
++        ComPtr<ID3D12Resource> motion, depth, hud;
++    } fg, nr;
++    static constexpr unsigned descriptorsPerOutput = 9;
+     Marker last{};
+     Entry meta{};
+     unsigned mvHoldPairsRemaining = 0;
+@@ -463,16 +511,18 @@ struct Input::Impl {
+     std::array<unsigned,3> warnedMapping{};
+     std::array<unsigned,5> warnedExtent{};
+     Mode configured = readMode();
+-    bool hudReset = true;
++    float fgFovY = 0;
+     unsigned descriptorSize = 0;
+     ComPtr<ID3D12Device> device;
+     ComPtr<ID3D12RootSignature> root;
+-    ComPtr<ID3D12PipelineState> unpackPso, fusePso;
+     ComPtr<ID3D12DescriptorHeap> descriptors;
+-    ComPtr<ID3D12Resource> motion, depth, hudHistory, upload[2];
++    ComPtr<ID3D12Resource> upload[2];
+     ComPtr<ID3D12Fence> uploadFence[2];
+     uint64_t readThrough[2]{};
+     uint8_t* mapped[2]{};
++    // These bits belong to the next graph submission for this upload parity.
++    // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
++    bool fgRecorded[2]{}, nrRecorded[2]{};
+     ~Impl() {
+         for (unsigned i=0; i<2; ++i) if (mapped[i]) upload[i]->Unmap(0,nullptr);
+         if (view) UnmapViewOfFile(view);
+@@ -526,6 +576,13 @@ struct Input::Impl {
+         return completed != UINT64_MAX && completed >= readThrough[parity];
+     }
+ 
++    void invalidateOutputs() {
++        fg.ready = nr.ready = false;
++        fg.hudReset = nr.hudReset = true;
++    }
++
++    void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode, const FusionInputs& inputs);
++
+     Selection stage(const Entry& e, const uint8_t* payload, unsigned parity, bool badMotion) {
+         Selection result;
+         result.depthValid = true;
+@@ -546,17 +603,17 @@ struct Input::Impl {
+ Input::Input(const wchar_t* channel) : p_(std::make_unique<Impl>(channel)) {}
+ Input::~Input() = default;
+ 
+-bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
+-    if (!device || !width || !height || width>8192 || height>8192) return false;
++bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, unsigned nrW, unsigned nrH) {
++    if (!device || !width || !height || width>8192 || height>8192 ||
++        bool(nrW) != bool(nrH) || nrW>8192 || nrH>8192) return false;
+     auto& p = *p_;
+-    p.width=width; p.height=height;
+     p.device = device;
+     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
+     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
+     D3D12_ROOT_PARAMETER params[4]{};
+     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+-    params[0].Constants={0,0,9};
++    params[0].Constants={0,0,10};
+     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+     params[1].Descriptor={0,0};
+     params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+@@ -573,9 +630,11 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
+     ComPtr<ID3DBlob> blob;
+     if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+         FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root)))) return false;
+-    const auto compile = [&](const char* text, size_t bytes, const char* name, ComPtr<ID3D12PipelineState>& pso) {
++    const auto compile = [&](const char* text, size_t bytes, const char* name, bool reversed,
++                             ComPtr<ID3D12PipelineState>& pso) {
+         ComPtr<ID3DBlob> shader, errors;
+-        if (FAILED(D3DCompile(text, bytes, name, nullptr, nullptr, "main", "cs_5_1",
++        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {nullptr,nullptr}};
++        if (FAILED(D3DCompile(text, bytes, name, defines, nullptr, "main", "cs_5_1",
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors))) {
+             if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+             return false;
+@@ -585,16 +644,15 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
+         compute.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+         return SUCCEEDED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&pso)));
+     };
+-    if (!compile(unpack, sizeof(unpack)-1, "AuxUnpack", p.unpackPso) ||
+-        (p.configured != Mode::Raw && !compile(fuseShader, sizeof(fuseShader)-1, "AuxFuse", p.fusePso))) return false;
+-    // Three shared UAVs followed by a separate SRV table per fenced upload.
+-    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,9,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++    // Per output: three UAVs and two independent SRV sets, one per upload parity.
++    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++        Impl::descriptorsPerOutput*(nrW ? 2u : 1u),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+     if (FAILED(device->CreateDescriptorHeap(&heapDesc,IID_PPV_ARGS(&p.descriptors)))) return false;
+     auto handle=p.descriptors->GetCPUDescriptorHandleForHeapStart();
+     D3D12_HEAP_PROPERTIES heap{};
+     heap.Type=D3D12_HEAP_TYPE_DEFAULT; heap.CreationNodeMask=heap.VisibleNodeMask=1;
+     D3D12_RESOURCE_DESC desc{};
+-    desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; desc.Width=width; desc.Height=height;
++    desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+     desc.DepthOrArraySize=desc.MipLevels=1;
+     desc.SampleDesc.Count=1;
+     desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+@@ -607,9 +665,20 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
+         handle.ptr += p.descriptorSize;
+         return true;
+     };
+-    if (!texture(DXGI_FORMAT_R16G16_FLOAT,p.motion,D3D12_RESOURCE_STATE_COMMON) ||
+-        !texture(DXGI_FORMAT_R32_FLOAT,p.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
+-    if (p.fusePso && !texture(DXGI_FORMAT_R32_FLOAT,p.hudHistory,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
++    const auto initializeOutput = [&](Impl::Outputs& out, unsigned w, unsigned h, bool reversed) {
++        out.width = w; out.height = h;
++        out.descriptorBase = reversed ? Impl::descriptorsPerOutput : 0;
++        desc.Width = w; desc.Height = h;
++        handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
++        handle.ptr += out.descriptorBase*p.descriptorSize;
++        if (!compile(unpack,sizeof(unpack)-1,reversed ? "AuxUnpackNr" : "AuxUnpack",reversed,out.unpack) ||
++            !texture(DXGI_FORMAT_R16G16_FLOAT,out.motion,D3D12_RESOURCE_STATE_COMMON) ||
++            !texture(DXGI_FORMAT_R32_FLOAT,out.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
++        if (p.configured == Mode::Raw) return true;
++        return compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) &&
++               texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    };
++    if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
+     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
+     desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width=maxPayload+4; desc.Height=1;
+     desc.DepthOrArraySize=desc.MipLevels=1; desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+@@ -628,16 +697,18 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+     p.last = current;
+     if (reset || (current && current.stream != p.meta.stream)) {
+         p.mvHoldPairsRemaining = 0;
+-        p.hudReset = true;
++        p.invalidateOutputs();
+     }
+     if (reset) p.sync.reset();
+-    if (!p.unpackPso || parity > 1) return {};
++    if (!p.fg.unpack || parity > 1) return {};
++    // If a discarded list never reached submitted(), its outputs are not ready.
++    p.fgRecorded[parity] = p.nrRecorded[parity] = false;
+     const auto now = GetTickCount64();
+     if (current || !thumbnail || !thumbnail->valid) {
+         if (current && p.sync.previous.valid) {
+             p.sync.reset();
+             p.mvHoldPairsRemaining = 0;
+-            p.hudReset = true;
++            p.invalidateOutputs();
+         }
+         if (reset || !current || !previous || current.stream != previous.stream ||
+             current.frame <= previous.frame || !p.canUpload(parity) || !p.lockMailbox(now,width,height,current.stream)) return {};
+@@ -646,7 +717,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+         std::memcpy(&e, base, sizeof(e));
+         Selection result;
+         const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
+-        if (matchingMarker && matchesCapture(e,width,height,p.width,p.height) &&
++        if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
+             e.previous == previous.frame && !(e.flags & FLAG_CUT) &&
+             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
+             const auto* payload = base + sizeof(e);
+@@ -660,7 +731,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+ 
+     p.sync.prepare();
+     if (p.lockMailbox(now,width,height,p.sync.stream)) {
+-        const auto mismatch = p.sync.snapshot(p.view,width,height,p.width,p.height,now);
++        const auto mismatch = p.sync.snapshot(p.view,width,height,p.fg.width,p.fg.height,now);
+         ReleaseMutex(p.mutex);
+         p.warnExtent(mismatch,width,height);
+     } else {
+@@ -670,11 +741,17 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+     p.sync.previous = *thumbnail;
+     if (p.sync.streamChanged || p.sync.cut) {
+         p.mvHoldPairsRemaining = 0;
+-        p.hudReset = true;
++        p.invalidateOutputs();
+     }
+     if (!candidate || !p.canUpload(parity)) {
+         Selection result;
+         result.cut = p.sync.cut;
++        if (p.sync.slipped) p.invalidateOutputs();
++        if (p.sync.holdDepth && (p.fg.ready || p.nr.ready)) {
++            result.depthValid = result.reusePreviousDepth = true;
++            ++p.sync.stats.depthHoldCount;
++            ++p.sync.stats.mvFallback;
++        }
+         return result;
+     }
+ 
+@@ -687,54 +764,86 @@ Mode Input::configuredMode() const { return p_->configured; }
+ const SyncStats& Input::syncStats() const { return p_->sync.stats; }
+ 
+ Mode Input::mode(const FusionInputs& inputs) const {
+-    return p_->fusePso && inputs.current && inputs.previous && inputs.flow ? p_->configured : Mode::Raw;
++    return p_->fg.fuse && inputs.current && inputs.previous && inputs.flow ? p_->configured : Mode::Raw;
+ }
+ 
+-Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs) {
+-    auto& p = *p_;
+-    const Mode active = mode(inputs);
+-    auto* mv = p.motion.Get();
+-    auto* z = p.depth.Get();
++void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& out,
++                           Mode active, const FusionInputs& inputs) {
++    auto* mv = out.motion.Get();
++    auto* z = out.depth.Get();
+     const D3D12_RESOURCE_BARRIER before[] = {change(mv,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+         change(z,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+     list->ResourceBarrier(2,before);
+-    ID3D12DescriptorHeap* heaps[] = {p.descriptors.Get()};
++    ID3D12DescriptorHeap* heaps[] = {descriptors.Get()};
+     list->SetDescriptorHeaps(1,heaps);
+-    list->SetComputeRootSignature(p.root.Get());
+-    list->SetPipelineState(active == Mode::Raw ? p.unpackPso.Get() : p.fusePso.Get());
+-    struct Params { uint32_t w,h,gw,gh,rw,rh; float nearM; uint32_t flow,resetHud; };
+-    const Params c{p.width,p.height,p.meta.gridW,p.meta.gridH,p.meta.renderW,p.meta.renderH,p.meta.nearM,
+-                   active == Mode::Hybrid, p.hudReset};
+-    list->SetComputeRoot32BitConstants(0,9,&c,0);
+-    list->SetComputeRootShaderResourceView(1,p.upload[parity]->GetGPUVirtualAddress());
+-    const auto gpu = p.descriptors->GetGPUDescriptorHandleForHeapStart();
++    list->SetComputeRootSignature(root.Get());
++    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
++    struct Params { uint32_t w,h,gw,gh,rw,rh; float nearM; uint32_t flow,resetHud,hasColor; };
++    const bool hasColor = inputs.current && inputs.previous;
++    const Params c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
++                   active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
++    list->SetComputeRoot32BitConstants(0,10,&c,0);
++    list->SetComputeRootShaderResourceView(1,upload[parity]->GetGPUVirtualAddress());
++    auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
++    gpu.ptr += out.descriptorBase*descriptorSize;
+     list->SetComputeRootDescriptorTable(2,gpu);
+     if (active != Mode::Raw) {
+-        const auto base = (3 + 3*parity) * p.descriptorSize;
+-        auto cpu = p.descriptors->GetCPUDescriptorHandleForHeapStart();
+-        cpu.ptr += base;
+-        for (auto* texture : {inputs.current, inputs.previous, inputs.flow}) {
+-            p.device->CreateShaderResourceView(texture, nullptr, cpu);
+-            cpu.ptr += p.descriptorSize;
++        const auto base = (3 + 3*parity) * descriptorSize;
++        auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
++        cpu.ptr += out.descriptorBase*descriptorSize + base;
++        ID3D12Resource* resources[] = {inputs.current,inputs.previous,inputs.flow};
++        for (unsigned i = 0; i < 3; ++i) {
++            D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
++            nullView.Format = i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++            nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++            nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++            nullView.Texture2D.MipLevels = 1;
++            device->CreateShaderResourceView(resources[i],resources[i] ? nullptr : &nullView,cpu);
++            cpu.ptr += descriptorSize;
+         }
+         list->SetComputeRootDescriptorTable(3,{gpu.ptr + base});
+-        p.hudReset = false;
++        out.hudReset = !hasColor;
+     }
+-    list->Dispatch((p.width+7)/8,(p.height+7)/8,1);
++    list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
+     D3D12_RESOURCE_BARRIER after[] = {change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
+         change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON), {}};
+     after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-    after[2].UAV.pResource = p.hudHistory.Get();
++    after[2].UAV.pResource = out.hud.Get();
+     // This UAV is private to AuxFuse and stays in UAV state between passes.
+-    list->ResourceBarrier(active == Mode::Raw ? 2 : 3, after);
++    list->ResourceBarrier(active == Mode::Raw || !hasColor ? 2 : 3, after);
++}
++
++Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs) {
++    auto& p = *p_;
++    const auto active = mode(inputs);
++    p.dispatch(list,parity,p.fg,active,inputs);
++    p.fgRecorded[parity] = true;
++    p.fgFovY = p.meta.fovY;
+     return active;
+ }
+ 
++Mode Input::recordNr(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs, bool useMotion) {
++    auto& p = *p_;
++    if (!p.nr.unpack) return Mode::Raw;
++    const auto active = useMotion && p.nr.fuse ? p.configured : Mode::Raw;
++    p.dispatch(list,parity,p.nr,active,inputs);
++    p.nrRecorded[parity] = true;
++    return active;
++}
+ 
+ void Input::submitted(unsigned parity,ID3D12Fence* fence,uint64_t value) {
+-    p_->uploadFence[parity]=fence; p_->readThrough[parity]=value;
++    auto& p = *p_;
++    p.uploadFence[parity] = fence;
++    p.readThrough[parity] = value;
++    p.fg.ready |= p.fgRecorded[parity];
++    p.nr.ready |= p.nrRecorded[parity];
++    p.fgRecorded[parity] = p.nrRecorded[parity] = false;
+ }
+-ID3D12Resource* Input::motion() const { return p_->motion.Get(); }
+-ID3D12Resource* Input::depth() const { return p_->depth.Get(); }
+-float Input::fovY() const { return p_->meta.fovY; }
++ID3D12Resource* Input::motion() const { return p_->fg.motion.Get(); }
++ID3D12Resource* Input::depth() const { return p_->fg.depth.Get(); }
++ID3D12Resource* Input::nrMotion() const { return p_->nr.motion.Get(); }
++ID3D12Resource* Input::nrDepth() const { return p_->nr.depth.Get(); }
++bool Input::fgDepthReady() const { return p_->fg.ready; }
++bool Input::nrDepthReady() const { return p_->nr.ready; }
++float Input::fovY() const { return p_->fgFovY; }
+ } // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index cf8fbf9..b8a4623 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -1191,15 +1191,13 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+     }
+     if (!createComputePasses()) return false;
+ 
+-    if (fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow() &&
+-        (desc_.frameGenerationBackend==engine::FrameGenerationBackend::Fsr ||
+-         desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss ||
+-         desc_.frameGenerationBackend==engine::FrameGenerationBackend::Anr) &&
+-        aux::guidanceEnabled()) {
++    const bool fgAuxEnabled = fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow();
++    const bool nrAuxEnabled = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && aux::nrGuidanceEnabled();
++    if (aux::guidanceEnabled() && (fgAuxEnabled || nrAuxEnabled)) {
+         auto candidate=std::make_unique<aux::Input>();
+-        if (candidate->initialize(context_.device(),workW_,workH_)) {
++        if (candidate->initialize(context_.device(),workW_,workH_,nrAuxEnabled ? nrW_ : 0,nrAuxEnabled ? nrH_ : 0)) {
+             auxInput_=std::move(candidate);
+-            log::info("aux-guidance","ready for P010/NV12 capture pairs");
++            log::info("aux-guidance",std::format("ready for P010/NV12 capture pairs fg={} nr={}",fgAuxEnabled,nrAuxEnabled));
+         } else log::warn("aux-guidance","auxiliary textures unavailable; using configured optical flow");
+     }
+     initialized_ = true;
+@@ -3224,6 +3222,10 @@ bool EnhanceGraph::createComputePasses()
+ 
+ bool EnhanceGraph::submitGraph(uint32_t slot) {
+     if(!ring_->submitAndSignal(slot))return false;
++    if (auxReadParity_) {
++        auxInput_->submitted(*auxReadParity_,ring_->fence(),ring_->lastSignaledValue());
++        auxReadParity_.reset();
++    }
+     if(activeGpuDirectFrame_){
+         activeGpuDirectFrame_->gpuRead(context_.fence(),ring_->lastSignaledValue());
+         activeGpuDirectFrame_=nullptr;
+@@ -4039,6 +4041,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
+ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId, const ColorDescription* color, const HardwareSurfaceInput* hardwareSurface, bool retainReferences, const FgAdmission& admitFg, unsigned previewMultiplier, bool pausedResidualRefresh, const std::function<void()>& previewCheckpoint, const AVFrame* doviEl, const DoviP7Constants* doviP7,
+                            bool deferVfgBorderFlow, aux::Marker captureMarker, const aux::LumaThumb* captureThumb)
+ {
++    struct ClearAuxRead { std::optional<unsigned>& parity; ~ClearAuxRead(){ parity.reset(); } } clearAuxRead{auxReadParity_};
+     doviElFrame_ = doviEl;   // Custom (P5): borrowed for this frame only
+     p7Ready_ = doviP7 != nullptr && doviP7->ready;
+     if (p7Ready_) {
+@@ -5490,6 +5493,28 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         ++metrics_.pausedNrResidualReuses;
+         log::info("paused-nr-cache",std::format("event=reuse source={} revision={} count={}",sourceFrameId,desc_.settingsRevision,metrics_.pausedNrResidualReuses));
+     }
++    aux::Selection auxSel;
++    if (auxInput_)
++        auxSel = auxInput_->select(captureMarker,srcW_,srcH_,reset || !prevValid_,parity,captureThumb);
++    const bool nrAuxActive = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && auxInput_ && auxInput_->nrDepth() &&
++        !reusePausedNr && !nrReuseActive() && !nrReuseFrame && !nrAfterReuse;
++    const bool nrAuxDepth = nrAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->nrDepthReady());
++    const auto nrAuxLayer = [&](const NrInstance& layer) {
++        return layer.enabled && layer.handle() && layer.width() == nrW_ && layer.height() == nrH_;
++    };
++    if (nrAuxDepth && !auxSel.reusePreviousDepth &&
++        std::any_of(nrInstances_.begin(),nrInstances_.end(),[&](const auto& layer){ return nrAuxLayer(*layer); })) {
++        // The current FG display color is built after NR. At this point the
++        // NR input has no paired previous color at its extent, so use the
++        // depth-consistent, colorless fusion route with the adapted NR flow.
++        auto* flow = auxSel.mvValid && haveFlow && auxInput_->configuredMode() == aux::Mode::Hybrid ? nrFlow_.Get() : nullptr;
++        const auto flowState = flow ? tracker_.get(flow) : D3D12_RESOURCE_STATE_COMMON;
++        if (flow) tracker_.transition(list,flow,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++        auxInput_->recordNr(list,parity,{nullptr,nullptr,flow},auxSel.mvValid);
++        auxReadParity_ = parity;
++        if (flow) tracker_.transition(list,flow,flowState);
++    }
++    bool nrAuxBound = false;
+     if (nrEnabled_ && nrCreated()&&!reusePausedNr&&!nrReuseFrame) {
+         bool nrPrepTimed=false;
+         for (size_t layerIndex = 0; layerIndex < nrInstances_.size(); ++layerIndex) {
+@@ -5592,10 +5617,15 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                 const auto& model = layer->model;
+                 namespace p = ngx::dlssnr;
+                 ngx::ParameterBlock pb(layer->parameters());
++                const bool useAuxDepth = nrAuxDepth && nrAuxLayer(*layer);
++                const bool useAuxMotion = useAuxDepth && auxSel.mvValid;
++                auto* nrMotion = useAuxMotion ? auxInput_->nrMotion() :
++                    haveFlow && desc_.nrUsesFlow() ? layer->motion() : layer->zeroMotion();
++                auto* nrDepth = useAuxDepth ? auxInput_->nrDepth() : layer->zeroDepth();
+                 pb.setD3D12Resource(p::kColor, layer->proxy());
+                 pb.setD3D12Resource(p::kOutput, layer->neural());
+-                pb.setD3D12Resource(p::kMVec, haveFlow&&desc_.nrUsesFlow() ? layer->motion() : layer->zeroMotion());
+-                pb.setD3D12Resource(p::kDepth, layer->zeroDepth());
++                pb.setD3D12Resource(p::kMVec, nrMotion);
++                pb.setD3D12Resource(p::kDepth, nrDepth);
+                 pb.setU32(p::kColorSubrectWidth, nrW); pb.setU32(p::kColorSubrectHeight, nrH);
+                 pb.setU32(p::kOutputSubrectWidth, nrW); pb.setU32(p::kOutputSubrectHeight, nrH);
+                 pb.setU32(p::kMVecSubrectWidth, nrW); pb.setU32(p::kMVecSubrectHeight, nrH);
+@@ -5653,8 +5683,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                 uint64_t er = 0; uint32_t es = 0;
+                 cpuTrace.mark("nrParameters");
+                 if(previewCheckpoint&&!reset)previewCheckpoint();
+-                if (!nrAdapter_->snippetEvaluateFeature(nlist, layer->handle(), layer->parameters(), er, es) ||
+-                    er != static_cast<uint64_t>(NVSDK_NGX_Result_Success)) {
++                if (useAuxDepth) tracker_.queueTransition(nlist,nrDepth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++                if (useAuxMotion) tracker_.queueTransition(nlist,nrMotion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++                tracker_.flushBarriers(nlist);
++                const bool evaluated = nrAdapter_->snippetEvaluateFeature(nlist,layer->handle(),layer->parameters(),er,es);
++                if (useAuxDepth) tracker_.queueTransition(nlist,nrDepth,D3D12_RESOURCE_STATE_COMMON);
++                if (useAuxMotion) tracker_.queueTransition(nlist,nrMotion,D3D12_RESOURCE_STATE_COMMON);
++                tracker_.flushBarriers(nlist);
++                if (!evaluated || er != static_cast<uint64_t>(NVSDK_NGX_Result_Success)) {
+                     diagnostic.stage = "NR Evaluate"; diagnostic.ngx = er; diagnostic.seh = es;
+                     Logger::diagnosticContext(diagnostic);
+                     veyra::log::error("graph", std::format("NR layer {} evaluate failed 0x{:X} seh={}", layerIndex + 1, er, es));
+@@ -5662,6 +5698,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                     nrModelLabFailed_ = nrModelLabInstalled_ != 0;
+                     return false;
+                 }
++                nrAuxBound |= useAuxDepth;
+                 if (nrModelLabModels_ != nrModelLabInstalled_) {
+                     const auto labModel = engine::nrLabModel(desc_.nrRuntime, layer->model);
+                     const uint8_t modelBit = labModel ? engine::NrModelLabSettings::modelBit(*labModel) : 0;
+@@ -5706,6 +5743,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         }
+         if(std::any_of(interNrPasses_.begin(),interNrPasses_.end(),[](const auto& passes){return !passes.empty();}))interNrColorExecutionLogged_=true;
+     }
++    const unsigned nrAuxSource = !nrAuxBound ? 0 : auxSel.mvValid ? 2 : 1;
++    if (previousNrAuxSource_ != nrAuxSource) {
++        const char* source = nrAuxSource == 2 ? "external-depth-and-mv" :
++                             nrAuxSource == 1 ? "external-depth-nvof-mv" : "fallback";
++        log::info("aux-guidance",std::format("nr={} frame={}",source,sourceFrameId));
++        previousNrAuxSource_ = nrAuxSource;
++    }
+     if (desc_.stageMark) desc_.stageMark("nr");
+     cpuTrace.mark("nr");
+     if(previewCheckpoint&&!reset)previewCheckpoint();
+@@ -5898,10 +5942,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     const bool fgBackendAvailable=fgEnabled_&&fgCreated();
+     const unsigned fgMultiplier=previewMultiplier&&fgBackendAvailable?std::clamp(previewMultiplier,2u,desc_.fgMultiplier):desc_.fgMultiplier;
+     out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
+-    aux::Selection auxSel;
+-    if (auxInput_)
+-        auxSel = auxInput_->select(captureMarker, srcW_, srcH_, reset || !prevValid_, parity, captureThumb);
+-    const bool useExternalDepth = auxSel.depthValid;
++    const bool fgAuxActive = fgBackendAvailable && !desc_.fgMotionProbe && desc_.fgUsesFlow() && (fgBackend_ || fsrFgBackend_);
++    const bool useExternalDepth = fgAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->fgDepthReady());
+     const bool useExternalMv = useExternalDepth && auxSel.mvValid;
+     const aux::FusionInputs auxFusion = useExternalMv ? aux::FusionInputs{fgFrame, fgInput(1-parity), fgMotion} : aux::FusionInputs{};
+     const auto auxMode = useExternalMv ? auxInput_->mode(auxFusion) : aux::Mode::Raw;
+@@ -5911,9 +5953,10 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         const auto& sync = auxInput_->syncStats();
+         const char* state = sync.state == aux::SyncState::Search ? "SEARCH" :
+                             sync.state == aux::SyncState::Coast ? "COAST" : "LOCKED";
+-        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} mode={}",
+-            state, sync.match.stream, sync.match.frame, sync.leadMs, sync.r0, sync.rhoExpected, sync.rhoBest,
+-            sync.slips, sync.matched, sync.mvFallback, aux::modeName(auxInput_->configuredMode())));
++        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={} learnedLeadMs={:.1f} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} depthHoldCount={} mode={}",
++            state, sync.match.stream, sync.match.frame, sync.leadMs, sync.hasLearnedLead ? sync.learnedLeadMs : -1.0,
++            sync.r0, sync.rhoExpected, sync.rhoBest, sync.slips, sync.matched, sync.mvFallback, sync.depthHoldCount,
++            aux::modeName(auxInput_->configuredMode())));
+     }
+     if (auxSel.cut) log::info("aux-sync", std::format("cut frame={} seed=1", sourceFrameId));
+     const bool guidanceChanged = previousAuxDepth_ != useExternalDepth;
+@@ -5923,7 +5966,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         log::info("aux-guidance", std::format("source={} frame={} seed=1", source, sourceFrameId));
+     } else if (useExternalDepth && previousAuxMv_ != useExternalMv) {
+         const char* reason = useExternalMv ? "recovered" : auxSel.mvFlaggedInvalid ? "flag" :
+-            auxSel.mvSanityRejected ? "sanity" : "hold";
++            auxSel.mvSanityRejected ? "sanity" : auxSel.reusePreviousDepth ? "depth-hold" : "hold";
+         log::info("aux-guidance", std::format("mv-fallback {} reason={} frame={} seed=0",
+             useExternalMv ? "exit" : "enter", reason, sourceFrameId));
+     }
+@@ -6238,7 +6281,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         auto* flist=ring_->acquireNext(slot,st); if(!flist)return false;
+         if(sub==1)gpuTimer_.mark(flist,GpuStage::FgBatch);
+         // 边缘神盾: the refined vectors, same current->previous work-pixel units as baseFlow_.
+-        if (useExternalDepth && sub == 1) {
++        if (useExternalDepth && !auxSel.reusePreviousDepth && sub == 1) {
+             if (auxMode == aux::Mode::Raw) auxInput_->record(flist, parity);
+             else {
+                 ID3D12Resource* resources[] = {auxFusion.current, auxFusion.previous, auxFusion.flow};
+@@ -6252,6 +6295,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                 for (unsigned i = 0; i < 3; ++i) tracker_.queueTransition(flist, resources[i], states[i]);
+                 tracker_.flushBarriers(flist);
+             }
++            auxReadParity_ = parity;
+         }
+         auto* motion = useExternalMv ? auxInput_->motion() : fgMotion;
+         auto* depth = useExternalDepth ? auxInput_->depth() : depthTex_.Get();
+@@ -6336,7 +6380,6 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         tracker_.flushBarriers(flist);
+         if(sub==fgCalls)gpuTimer_.resolve(flist);
+         if(!submitGraph(slot))return false;
+-        if(useExternalDepth && sub==1)auxInput_->submitted(parity,ring_->fence(),ring_->lastSignaledValue());
+         if(borderGuard_)borderGuard_->submitted(ring_->lastSignaledValue());
+         if(sub==fgCalls)gpuTimer_.submitted(ring_->lastSignaledValue());
+         out.hasGenerated=!resetFg;
+@@ -6879,7 +6922,7 @@ void EnhanceGraph::shutdown()
+     fsrSrZeroMotion_.Reset();upFsrSrZeroMotion_.Reset();
+     upFsrSrDepth_.Reset();
+     fsrFgBackend_.reset();
+-    auxInput_.reset(); previousAuxDepth_=false; previousAuxMv_=false; nextAuxSyncLogMs_=0;
++    auxInput_.reset(); previousAuxDepth_=false; previousAuxMv_=false; previousNrAuxSource_=0; nextAuxSyncLogMs_=0;
+     vfgBackend_.reset();
+     amdVfgBackend_.reset();
+     amfFrc_.reset();
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index e067411..8bf399d 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -312,6 +312,8 @@ void testLumaThumb() {
+     check("aux-luma: non-integral box extents match the scalar reference",testExtent(323,181,false));
+ }
+ 
++bool submitAuxDepth(gfx::D3D12DeviceContext& ctx, aux::Input& input, unsigned parity);
++
+ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     constexpr uint16_t w = 2560, h = 1440, rw = 1984, rh = 1116, gw = 320, gh = 180;
+     AuxMailbox box(L"sync");
+@@ -330,25 +332,26 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     };
+     unsigned position = 0;
+     uint32_t stream = 31, frame = 0;
++    const uint64_t captureMs = GetTickCount64();
+     std::vector<AuxCell> cells(gw*gh);
+-    const auto publish = [&](int delta, uint32_t flags, uint64_t received = GetTickCount64()) {
++    const auto publish = [&](int delta, uint32_t flags, uint64_t received = 0) {
+         ++frame;
+         const auto q4 = int16_t(std::lround(double(delta)*16*rw/aux::kThumbW));
+         std::fill(cells.begin(), cells.end(), AuxCell{q4, 0, 16384});
+-        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received);
++        box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureMs-40);
+     };
+     const auto sample = [&](unsigned dx, aux::Marker marker = {}, bool reset = false) {
+         position += dx;
+         aux::LumaThumb t{};
+         t.valid = true;
+-        t.captureMs = GetTickCount64();
++        t.captureMs = captureMs;
+         for (unsigned y = 0; y < aux::kThumbH; ++y)
+             for (unsigned x = 0; x < aux::kThumbW; ++x)
+                 t.y[y*aux::kThumbW+x] = texture(x+position,y);
+         return input.select(marker,w,h,reset,frame%2,&t);
+     };
+     const auto moving = [&](int mv, unsigned dx, uint32_t flags = 0) {
+-        publish(mv,flags);
++        publish(mv,flags,captureMs-40);
+         return sample(dx);
+     };
+     using enum aux::SyncState;
+@@ -380,20 +383,34 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     publish(0,0); // Dedup kept no capture for this static sideband frame.
+     check("aux-sync: advances across a fresh static gap", moving(5,5).mvValid &&
+           input.syncStats().state == Locked && input.syncStats().match.frame == frame);
++    const auto held = [](const aux::Selection& s) {
++        return s.depthValid && !s.mvValid && s.reusePreviousDepth && !s.mvHoldActive;
++    };
++    check("aux-sync: GPU depth becomes holdable after submission",submitAuxDepth(ctx,input,frame%2) && input.fgDepthReady());
++    std::vector<uint8_t> depthBefore, depthAfter;
++    const bool readBefore = readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthBefore,D3D12_RESOURCE_STATE_COMMON);
+     const auto beforeLoss = input.syncStats().match.frame;
+     ++frame; // One capture pair whose sideband frame never arrived.
+-    const bool singleLoss = !sample(6).depthValid && input.syncStats().state == Locked &&
++    const bool singleLoss = held(sample(6)) && input.syncStats().state == Locked &&
+                             input.syncStats().match.frame == beforeLoss;
+     check("aux-sync: single sideband loss recovers on the next frame",singleLoss && moving(7,7).mvValid &&
+           input.syncStats().state == Locked && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
+-
++    ++frame;
++    const auto gap0 = sample(14);
++    ++frame;
++    const auto gap1 = sample(15);
++    check("aux-sync: two misses reuse identical GPU depth and immediately restore MV", held(gap0) && held(gap1) &&
++        readBefore && readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthAfter,D3D12_RESOURCE_STATE_COMMON) &&
++        depthBefore == depthAfter && moving(16,16).mvValid && input.syncStats().depthHoldCount == 3);
++
++    const auto fallbackBeforeBurst = input.syncStats().mvFallback;
+     bool burst = true;
+     for (unsigned i = 0; i < 124; ++i) {
+         const auto s = moving(-15,1,aux::FLAG_MV_INVALID);
+         burst &= s.depthValid && !s.mvValid && s.mvFlaggedInvalid && !s.cut && input.syncStats().state == Locked;
+     }
+     check("aux-sync: 124 invalid-MV pairs preserve lock and geometric depth", burst &&
+-          input.syncStats().slips == 0 && input.syncStats().mvFallback == 124);
++          input.syncStats().slips == 0 && input.syncStats().mvFallback == fallbackBeforeBurst + 124);
+     std::fill(cells.begin(), cells.end(), AuxCell{32767, -32767, 16384});
+     box.publish(w,h,rw,rh,gw,gh,stream,++frame,0,cells);
+     const auto implausible = sample(2);
+@@ -406,17 +423,35 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     }
+     check("aux-sync: ten-pair MV hold then recovery keeps depth", hold && moving(3,3).mvValid && input.syncStats().slips == 0);
+     const auto fail0 = moving(-9,9);
+-    const bool firstMiss = !fail0.depthValid && input.syncStats().state == Locked;
++    const bool firstMiss = held(fail0) && input.syncStats().state == Locked;
+     const auto fail1 = moving(-10,10);
++    const auto fail2 = moving(-17,17);
++    check("aux-sync: third contradiction drops depth and preserves learned lead",firstMiss && held(fail1) &&
++          !fail2.depthValid && input.syncStats().state == Search && input.syncStats().slips == 1 &&
++          input.syncStats().depthHoldCount == 5 && input.syncStats().hasLearnedLead &&
++          std::abs(input.syncStats().learnedLeadMs-40) < .001);
++
++    const auto distract = [&](int dx, uint32_t flags, uint32_t otherFrame, uint64_t received) {
++        const auto q4 = int16_t(std::lround(double(dx)*16*rw/aux::kThumbW));
++        std::fill(cells.begin(),cells.end(),AuxCell{q4,0,16384});
++        box.publish(w,h,rw,rh,gw,gh,stream,otherFrame,flags,cells,received);
++    };
++    // Identical vectors outside the warm window would tie both residuals.
++    distract(11,0,frame+9,captureMs-175);
++    const uint32_t futureCut = frame+7;
++    distract(0,aux::FLAG_CUT,futureCut,captureMs);
+     const auto relock0 = moving(11,11);
++    distract(12,0,frame+9,captureMs-175);
+     const auto relock1 = moving(12,12);
+-    const auto relock2 = moving(13,13);
+-    check("aux-sync: two contradictions slip and three matches relock", firstMiss && !fail1.depthValid &&
+-          !relock0.depthValid && !relock1.depthValid && relock2.mvValid && input.syncStats().slips == 1);
++    check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
++          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 1);
++    check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
++    // Remove the future-cut fixture before testing exact expected CUT below.
++    distract(0,0,futureCut,captureMs-175);
+     const auto cut = moving(0,0,aux::FLAG_CUT);
+     check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
+-    const bool cutSeed = !moving(2,2).depthValid && !moving(3,3).depthValid;
+-    check("aux-sync: reacquires beyond the cut", cutSeed && moving(4,4).mvValid);
++    const bool cutSeed = !moving(2,2).depthValid;
++    check("aux-sync: reacquires beyond the cut",cutSeed && moving(3,3).mvValid);
+ 
+     const auto after400 = GetTickCount64();
+     publish(2,0,after400-401);
+@@ -430,6 +465,39 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: optical identity rejects after 400 ms", !sample(1,{stream,frame}).depthValid);
+ }
+ 
++void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
++    AuxMailbox box(L"low-motion");
++    aux::Input input(box.channel.c_str());
++    const bool ready = box.view && input.initialize(ctx.device(),320,180);
++    check("aux-sync: low-motion fixture initializes",ready);
++    if (!ready) return;
++    const uint64_t now = GetTickCount64();
++    unsigned shift = 0, frame = 0;
++    const auto picture = [&](unsigned step) {
++        shift += step;
++        aux::LumaThumb t{};
++        t.valid = true;
++        t.captureMs = now;
++        for (unsigned y = 0; y < aux::kThumbH; ++y)
++            for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift);
++        return input.select({},320,180,false,frame%2,&t);
++    };
++    const auto pair = [&](unsigned step, int16_t q4) {
++        box.publish(320,180,320,180,8,4,1,++frame,0,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),now-40);
++        return picture(step);
++    };
++    (void)picture(0);
++    (void)pair(6,192);
++    (void)pair(9,288);
++    const auto lock = pair(12,384);
++    const auto low = pair(2,8); // Two 8-bit codes R0, one quarter thumbnail pixel of warp.
++    const auto& stats = input.syncStats();
++    std::printf("aux-sync: adaptive low motion R0=%.5f rhoE=%.3f learnedLead=%.1f ms\n",
++                stats.r0,stats.rhoExpected,stats.learnedLeadMs);
++    check("aux-sync: R0 about 0.008 with rho about 0.88 remains locked",lock.mvValid && low.mvValid &&
++          std::abs(stats.r0-.008f) < .0003f && std::abs(stats.rhoExpected-.88f) < .01f && stats.slips == 0);
++}
++
+ struct TestCommands {
+     gfx::ComPtr<ID3D12CommandAllocator> allocator;
+     gfx::ComPtr<ID3D12GraphicsCommandList> list;
+@@ -448,6 +516,15 @@ struct TestCommands {
+     }
+ };
+ 
++bool submitAuxDepth(gfx::D3D12DeviceContext& ctx, aux::Input& input, unsigned parity) {
++    TestCommands commands;
++    if (!commands.begin(ctx)) return false;
++    input.record(commands.list.Get(),parity);
++    if (!commands.submit(ctx)) return false;
++    input.submitted(parity,ctx.fence(),ctx.fenceCompletedValue());
++    return true;
++}
++
+ gfx::ComPtr<ID3D12Resource> sampledTexture(gfx::D3D12DeviceContext& ctx, unsigned w, unsigned h,
+                                          DXGI_FORMAT format, const std::vector<uint32_t>& pixels) {
+     D3D12_HEAP_PROPERTIES heap{};
+@@ -509,6 +586,97 @@ float depthPixel(const std::vector<uint8_t>& pixels, unsigned x) {
+     return result;
+ }
+ 
++void testAuxNrExtentsAndFence(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned workW=3840, workH=2160, nrW=2560, nrH=1440, renderW=1280, renderH=720;
++    AuxMailbox box(L"nr-extents");
++    aux::Input input(box.channel.c_str());
++    const bool ready = box.view && input.initialize(ctx.device(),workW,workH,nrW,nrH);
++    check("aux-nr: separate NR and FG textures initialize",ready && input.nrDepth() && input.nrDepth() != input.depth());
++    if (!ready) return;
++    const std::vector<AuxCell> cells{{32,0,65535},{32,0,0}};
++    const auto select = [&](unsigned frame, bool reset=false) {
++        box.publish(workW,workH,renderW,renderH,2,1,1,frame,0,cells);
++        return input.select({1,frame},workW,workH,reset,0);
++    };
++    (void)select(1,true);
++    TestCommands nr;
++    if (!select(2).mvValid || !nr.begin(ctx)) { check("aux-nr: records first NR pass",false); return; }
++    input.recordNr(nr.list.Get(),0,{},false);
++    if (!nr.submit(ctx)) { check("aux-nr: records first NR pass",false); return; }
++    input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++    check("aux-nr: NR-only submission establishes NR depth independently",input.nrDepthReady() && !input.fgDepthReady());
++
++    TestCommands fg;
++    gfx::ComPtr<ID3D12Fence> gpuGate;
++    if (!fg.begin(ctx) || FAILED(ctx.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gpuGate)))) {
++        check("aux-nr: second submission keeps the upload busy",false);
++        return;
++    }
++    input.record(fg.list.Get(),0);
++    if (FAILED(fg.list->Close()) || FAILED(ctx.directQueue()->Wait(gpuGate.Get(),1))) {
++        check("aux-nr: second submission keeps the upload busy",false);
++        return;
++    }
++    ID3D12CommandList* lists[] = {fg.list.Get()};
++    ctx.directQueue()->ExecuteCommandLists(1,lists);
++    const auto fgValue = ctx.fenceCompletedValue()+1;
++    const bool signaled = SUCCEEDED(ctx.directQueue()->Signal(ctx.fence(),fgValue));
++    if (signaled) input.submitted(0,ctx.fence(),fgValue);
++    const bool blocked = signaled && !select(3).depthValid;
++    const bool released = SUCCEEDED(gpuGate->Signal(1)) && signaled && ctx.waitForFenceValue(fgValue);
++    check("aux-nr: latest FG fence protects upload after NR has retired",blocked && released && select(4).mvValid);
++    if (!released) return;
++
++    std::vector<uint8_t> nrMotion,nrDepth,fgMotion,fgDepth;
++    const bool read = readbackFirstPixels(ctx,input.nrMotion(),DXGI_FORMAT_R16G16_FLOAT,nrW,1,nrMotion,D3D12_RESOURCE_STATE_COMMON) &&
++        readbackFirstPixels(ctx,input.nrDepth(),DXGI_FORMAT_R32_FLOAT,nrW,1,nrDepth,D3D12_RESOURCE_STATE_COMMON) &&
++        readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,workW,1,fgMotion,D3D12_RESOURCE_STATE_COMMON) &&
++        readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,workW,1,fgDepth,D3D12_RESOURCE_STATE_COMMON);
++    check("aux-nr: reversed-Z near=1 and far=0 alongside FG normal-Z near=0 and far=1",read &&
++        depthPixel(nrDepth,0) == 1.f && depthPixel(nrDepth,nrW-1) == 0.f &&
++        depthPixel(fgDepth,0) == 0.f && depthPixel(fgDepth,workW-1) == 1.f);
++    check("aux-nr: same Q4 cells scale to 2560x1440 NR and 3840x2160 FG pixels",read &&
++        halfMotion(nrMotion,nrW/2) == 4.f && halfMotion(fgMotion,workW/2) == 6.f);
++}
++
++void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned w=64,h=32;
++    AuxMailbox box(L"nr-hud");
++    aux::Input input(box.channel.c_str());
++    const bool ready = box.view && input.initialize(ctx.device(),2*w,2*h,w,h);
++    check("aux-nr: fused NR pipeline initializes",ready);
++    if (!ready) return;
++    std::vector<uint32_t> stripe(w*h);
++    for (unsigned y = 0; y < h; ++y)
++        for (unsigned x = 0; x < w; ++x) stripe[y*w+x] = (x/4)%2 ? 0xffffffffu : 0xc0000000u;
++    auto color = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,stripe);
++    const std::vector<AuxCell> cells(32,AuxCell{64,0,16384});
++    const auto select = [&](unsigned frame, bool reset=false) {
++        box.publish(2*w,2*h,w,h,8,4,1,frame,0,cells);
++        return input.select({1,frame},2*w,2*h,reset,frame%2);
++    };
++    const auto dispatch = [&](unsigned frame, const aux::FusionInputs& inputs) {
++        TestCommands commands;
++        if (!select(frame).mvValid || !commands.begin(ctx)) return false;
++        if (input.recordNr(commands.list.Get(),frame%2,inputs) != aux::Mode::Hybrid || !commands.submit(ctx)) return false;
++        input.submitted(frame%2,ctx.fence(),ctx.fenceCompletedValue());
++        return true;
++    };
++    std::vector<uint8_t> mv,z;
++    const auto read = [&] {
++        return readbackFirstPixels(ctx,input.nrMotion(),DXGI_FORMAT_R16G16_FLOAT,w,1,mv,D3D12_RESOURCE_STATE_COMMON) &&
++            readbackFirstPixels(ctx,input.nrDepth(),DXGI_FORMAT_R32_FLOAT,w,1,z,D3D12_RESOURCE_STATE_COMMON);
++    };
++    (void)select(1,true);
++    check("aux-nr: colorless fusion preserves scaled native motion and continuous reversed depth",dispatch(2,{}) &&
++        read() && halfMotion(mv,20) == 4.f && std::abs(depthPixel(z,20)-16384.f/65535.f) < .0001f);
++    bool fused = bool(color);
++    for (unsigned frame = 3; frame <= 7 && fused; ++frame)
++        fused = dispatch(frame,{color.Get(),color.Get(),nullptr});
++    check("aux-nr: HUD contradiction latches zero MV and nearest reversed-Z depth",fused && read() &&
++        halfMotion(mv,20) == 0.f && depthPixel(z,20) == 1.f);
++}
++
+ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
+     constexpr uint16_t w = 64, h = 32, gw = 8, gh = 4;
+     SetEnvironmentVariableW(L"VEYRA_AUX_MODE",name);
+@@ -686,6 +854,9 @@ int main() {
+     if (SUCCEEDED(ctx.device()->QueryInterface(IID_PPV_ARGS(&info)))) info->ClearStoredMessages();
+     testLumaThumb();
+     testCleanSync(ctx);
++    testNoiseAwareSync(ctx);
++    testAuxNrExtentsAndFence(ctx);
++    testAuxNrHud(ctx);
+     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
+     testAuxFuse(ctx,L"native",aux::Mode::Native);
+     testAuxFuse(ctx,L"raw",aux::Mode::Raw);
+-- 
+2.55.0.windows.5
+

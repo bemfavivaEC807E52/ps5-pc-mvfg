@@ -1,0 +1,2337 @@
+From 82f47f0eb1835b66bfa9b7d742ebe085a1a59481 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 00:31:22 +0800
+Subject: [PATCH 1/8] Build Veyra 2.2.3 with external frame guidance
+
+---
+ CMakeLists.txt                        |   1 +
+ build-aux.ps1                         | 195 ++++++++++++++
+ include/veyra/gfx/FsrFgPresenter.h    |   2 +-
+ include/veyra/ngx/DlssFgBackend.h     |   1 +
+ include/veyra/pipeline/AuxGuidance.h  |  57 +++++
+ include/veyra/pipeline/EnhanceGraph.h |   6 +-
+ src/engine/EngineController.cpp       |  17 +-
+ src/gfx/FsrFgPresenter.cpp            |   8 +-
+ src/ngx/DlssFgBackend.cpp             |   8 +-
+ src/pipeline/AuxGuidance.cpp          | 227 ++++++++++++++++
+ src/pipeline/EnhanceGraph.cpp         |  47 +++-
+ tools/aux_guidance/Build-Probes.ps1   |  43 ++++
+ tools/aux_guidance/Fetch-Fsr.ps1      |  52 ++++
+ tools/aux_guidance/README.zh-CN.md    | 144 +++++++++++
+ tools/aux_guidance/bench.py           |  71 +++++
+ tools/aux_guidance/bridge.py          | 356 ++++++++++++++++++++++++++
+ tools/aux_guidance/demo.py            | 149 +++++++++++
+ tools/aux_guidance/fsr_check.h        |  92 +++++++
+ tools/aux_guidance/owned_capture.cpp  | 234 +++++++++++++++++
+ tools/aux_guidance/pc_check.cpp       | 181 +++++++++++++
+ tools/aux_guidance/test_bridge.py     |  99 +++++++
+ 21 files changed, 1966 insertions(+), 24 deletions(-)
+ create mode 100644 build-aux.ps1
+ create mode 100644 include/veyra/pipeline/AuxGuidance.h
+ create mode 100644 src/pipeline/AuxGuidance.cpp
+ create mode 100644 tools/aux_guidance/Build-Probes.ps1
+ create mode 100644 tools/aux_guidance/Fetch-Fsr.ps1
+ create mode 100644 tools/aux_guidance/README.zh-CN.md
+ create mode 100644 tools/aux_guidance/bench.py
+ create mode 100644 tools/aux_guidance/bridge.py
+ create mode 100644 tools/aux_guidance/demo.py
+ create mode 100644 tools/aux_guidance/fsr_check.h
+ create mode 100644 tools/aux_guidance/owned_capture.cpp
+ create mode 100644 tools/aux_guidance/pc_check.cpp
+ create mode 100644 tools/aux_guidance/test_bridge.py
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 495e00a..cbdb84d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -555,6 +555,7 @@ target_link_libraries(veyra_guidance_tests PRIVATE veyra_guidance)
+ # Pipeline product library (Playbook R2/R3): data contracts + reset coordinator.
+ # Grows in R3 as the real GPU graph migrates out of the probes.
+ add_library(veyra_pipeline STATIC
++  src/pipeline/AuxGuidance.cpp
+   src/pipeline/ResetCoordinator.cpp
+   src/pipeline/ColorGradeTables.cpp
+   src/pipeline/ColorGradeInstance.cpp
+diff --git a/build-aux.ps1 b/build-aux.ps1
+new file mode 100644
+index 0000000..832abda
+--- /dev/null
++++ b/build-aux.ps1
+@@ -0,0 +1,195 @@
++[CmdletBinding()]
++param(
++    [string]$DepsRoot = (Join-Path $PSScriptRoot '..\veyra-deps'),
++    [string]$BuildDir = (Join-Path $PSScriptRoot 'out\aux-app'),
++    [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
++    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.3'),
++    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime'),
++    [ValidateRange(1, 2)][int]$Jobs = 2,
++    [switch]$Stage,
++    [switch]$StageOnly
++)
++
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version Latest
++$DepsRoot = [IO.Path]::GetFullPath($DepsRoot)
++$BuildDir = [IO.Path]::GetFullPath($BuildDir)
++$RuntimeDir = [IO.Path]::GetFullPath($RuntimeDir)
++$OfficialRoot = [IO.Path]::GetFullPath($OfficialRoot)
++$qt = Join-Path $DepsRoot 'Qt\6.8.3\msvc2022_64'
++$ffmpeg = Join-Path $DepsRoot 'ffmpeg'
++$openssl = Join-Path $DepsRoot 'openssl'
++$dlss = Join-Path $DepsRoot 'DLSS'
++$nvof = Join-Path $DepsRoot 'Optical_Flow_SDK_5.0.7'
++$fidelityfx = Join-Path $DepsRoot 'FidelityFX-SDK-2.4.0\Kits\FidelityFX'
++$nvenc = Join-Path $DepsRoot 'nv-codec-headers-13.0'
++$cuda = Join-Path $DepsRoot 'cuda-hdr\nvidia\cuda_runtime\include'
++$xess = Join-Path $DepsRoot 'xess-3.0.2'
++$amf = Join-Path $DepsRoot 'AMF-SDK-1.5.3\amf\public'
++$ass = Join-Path $DepsRoot 'vcpkg\installed\x64-windows-static'
++$ort = Join-Path $DepsRoot 'ort-dml'
++$cmake = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
++$ninja = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
++$vcvars = Join-Path $VsRoot 'VC\Auxiliary\Build\vcvars64.bat'
++
++function Invoke-Checked {
++    param([string]$Exe, [string[]]$Arguments)
++    & $Exe @Arguments
++    if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE" }
++}
++
++function Copy-Tree([string]$Source, [string]$Destination) {
++    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
++    Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
++}
++
++function Stage-App {
++    $portable = Join-Path $OfficialRoot 'Veyra-2.2.3-NVIDIA-win64-portable\versions\2.2.3'
++    $ffmpegRecord = Get-Content -LiteralPath (Join-Path $portable 'licenses\FFMPEG-VEYRA-BUILD.json') -Raw |
++        ConvertFrom-Json
++    New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
++    foreach ($file in 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe') {
++        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination $RuntimeDir -Force
++    }
++    Copy-Tree (Join-Path $BuildDir 'qml\Veyra') (Join-Path $RuntimeDir 'qml\Veyra')
++    Copy-Tree (Join-Path $BuildDir 'shaders') (Join-Path $RuntimeDir 'shaders')
++    $virtualcam = Join-Path $RuntimeDir 'virtualcam'
++    New-Item -ItemType Directory -Force -Path $virtualcam | Out-Null
++    foreach ($file in 'virtualcam\veyra-virtualcam64.dll', 'virtualcam\veyra-camera-setup.exe',
++                      'virtualcam-x86\virtualcam\veyra-virtualcam32.dll') {
++        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination $virtualcam -Force
++    }
++    foreach ($record in $ffmpegRecord.files) {
++        $source = Join-Path $portable $record.name
++        if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $record.sha256) {
++            throw "Official FFmpeg runtime hash mismatch for $($record.name)"
++        }
++        Copy-Item -LiteralPath $source -Destination $RuntimeDir -Force
++    }
++    # The official portable program links Crypto statically. This build uses the
++    # vcpkg OpenSSL import library, so stage its matching DLLs and license.
++    Get-ChildItem -LiteralPath (Join-Path $openssl 'bin') -Filter '*.dll' -File |
++        Copy-Item -Destination $RuntimeDir -Force
++    foreach ($folder in 'runtime', 'runtime_local', 'assets', 'media', 'licenses') {
++        Copy-Tree (Join-Path $portable $folder) (Join-Path $RuntimeDir $folder)
++    }
++    Copy-Tree (Join-Path $openssl 'share\openssl') (Join-Path $RuntimeDir 'licenses\aux-openssl')
++    foreach ($file in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'qt.conf',
++                      'release-runtime-manifest.json', 'vfg-runtime-manifest.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
++        Copy-Item -LiteralPath (Join-Path $portable $file) -Destination $RuntimeDir -Force
++    }
++
++    $savedPath = $env:PATH
++    try {
++        $env:PATH = "$(Join-Path $qt 'bin');$env:SystemRoot\System32;$env:SystemRoot"
++        Invoke-Checked (Join-Path $qt 'bin\windeployqt.exe') @(
++            '--release', '--qmldir', (Join-Path $PSScriptRoot 'qml'),
++            '--no-compiler-runtime', '--no-translations', '--no-patchqt', '--no-opengl-sw',
++            '--no-system-d3d-compiler', '--no-system-dxc-compiler',
++            '--skip-plugin-types', 'qmltooling,generic', (Join-Path $RuntimeDir 'veyra_qml_ui.exe')
++        )
++    } finally {
++        $env:PATH = $savedPath
++    }
++    foreach ($file in 'platforms\qwindows.dll', 'qml\QtCore\qtqmlcoreplugin.dll',
++                      'qml\QtQuick\Dialogs\qtquickdialogsplugin.dll') {
++        if (!(Test-Path -LiteralPath (Join-Path $RuntimeDir $file) -PathType Leaf)) {
++            throw "Qt deployment is missing $file"
++        }
++    }
++    $from = Join-Path $BuildDir 'shaders'
++    $shaders = @(Get-ChildItem -LiteralPath $from -Recurse -Filter '*.dxil' -File)
++    foreach ($shader in $shaders) {
++        $target = Join-Path (Join-Path $RuntimeDir 'shaders') $shader.FullName.Substring($from.Length + 1)
++        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $shader.FullName).Hash) {
++            throw "Staged shader differs from build: $target"
++        }
++    }
++    Write-Host "Staged $($shaders.Count) verified shaders in $RuntimeDir"
++}
++
++if ($StageOnly) {
++    Stage-App
++    return
++}
++
++$required = @(
++    $vcvars, $cmake, $ninja,
++    (Join-Path $qt 'lib\cmake\Qt6\Qt6Config.cmake'),
++    (Join-Path $ffmpeg 'include\libavfilter\avfilter.h'),
++    (Join-Path $ffmpeg 'share\ffmpeg\FindFFMPEG.cmake'),
++    (Join-Path $openssl 'lib\libcrypto.lib'),
++    (Join-Path $dlss 'lib\Windows_x86_64\x64\nvsdk_ngx_s.lib'),
++    (Join-Path $nvof 'NvOFInterface\nvOpticalFlowD3D12.h'),
++    (Join-Path $fidelityfx 'api\include\ffx_api_loader.h'),
++    (Join-Path $nvenc 'include\ffnvcodec\nvEncodeAPI.h'),
++    (Join-Path $cuda 'cuda.h'),
++    (Join-Path $xess 'inc\xess\xess_d3d12.h'),
++    (Join-Path $amf 'include\components\FRC.h'),
++    (Join-Path $ort 'ort\build\native\include\dml_provider_factory.h'),
++    (Join-Path $ort 'dml\include\DirectML.h'),
++    (Join-Path $ass 'lib\ass.lib')
++)
++foreach ($file in $required) {
++    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing build input $file" }
++}
++
++$installer = Join-Path (Split-Path -Parent (Split-Path -Parent $VsRoot)) 'Installer'
++$pathBeforeVcvars = $env:PATH
++try {
++    $env:PATH = "$installer;$env:PATH"
++    $vcEnv = & $env:ComSpec /d /c ('call "{0}" 10.0.26100.0 -vcvars_ver=14.44 > nul && set' -f $vcvars)
++    if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed with exit code $LASTEXITCODE" }
++} finally {
++    $env:PATH = $pathBeforeVcvars
++}
++foreach ($line in $vcEnv) {
++    if ($line -match '^([^=]+)=(.*)$') {
++        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
++    }
++}
++$tempDir = Join-Path $DepsRoot '_scratch\aux-build'
++New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
++$savedTemp = $env:TEMP
++$savedTmp = $env:TMP
++$env:TMP = $env:TEMP = $tempDir
++Write-Host "MSVC $env:VCToolsVersion Windows SDK $env:WindowsSDKVersion"
++
++$options = @(
++    '--preset', 'x64-release', '-B', $BuildDir,
++    "-DCMAKE_MAKE_PROGRAM=$ninja",
++    "-DCMAKE_PREFIX_PATH=$qt;$ffmpeg;$openssl",
++    '-DVEYRA_BUILD_QML_UI=ON',
++    '-DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON',
++    '-DVEYRA_ENABLE_DLSS_SR=ON', '-DVEYRA_ENABLE_DLSS_FG=ON', '-DVEYRA_ENABLE_NVOF=ON',
++    '-DVEYRA_ENABLE_DEINTERLACE=ON',
++    '-DVEYRA_ENABLE_LIBDOVI=OFF', '-DVEYRA_ENABLE_REMOTEPLAY=OFF',
++    '-DVEYRA_ENABLE_MOONLIGHT=OFF', '-DVEYRA_ENABLE_XBOX=OFF',
++    '-DOPENSSL_USE_STATIC_LIBS=FALSE', "-DOPENSSL_ROOT_DIR=$openssl",
++    "-DVEYRA_FFMPEG_ROOT=$ffmpeg", "-DVEYRA_DLSS_SDK_ROOT=$dlss",
++    "-DVEYRA_NVOF_SDK_ROOT=$nvof", "-DVEYRA_FIDELITYFX2_ROOT=$fidelityfx",
++    "-DVEYRA_NVENC_HEADERS_ROOT=$nvenc", "-DVEYRA_CUDA_DRIVER_INCLUDE_DIR=$cuda",
++    "-DVEYRA_XESS_ROOT=$xess", "-DVEYRA_AMF_SDK_ROOT=$amf", "-DVEYRA_LIBASS_ROOT=$ass",
++    "-DVEYRA_ORT_DML_ROOT=$ort"
++)
++Push-Location $PSScriptRoot
++try {
++    Invoke-Checked $cmake $options
++    Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
++        'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
++        'veyra_fg_harness', 'veyra_fsr_upscale_probe')
++    if ($Stage) {
++        $targetList = & $ninja -C $BuildDir -t targets all
++        if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }
++        $shaders = @($targetList | ForEach-Object { ($_ -split ':', 2)[0] } |
++            Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique)
++        if ($shaders.Count -gt 0) {
++            Invoke-Checked $cmake (@('--build', $BuildDir, '--parallel', "$Jobs", '--target') + $shaders)
++        }
++        Stage-App
++    }
++} finally {
++    Pop-Location
++    $env:TEMP = $savedTemp
++    $env:TMP = $savedTmp
++}
+diff --git a/include/veyra/gfx/FsrFgPresenter.h b/include/veyra/gfx/FsrFgPresenter.h
+index 7c5d79e..4eedb08 100644
+--- a/include/veyra/gfx/FsrFgPresenter.h
++++ b/include/veyra/gfx/FsrFgPresenter.h
+@@ -20,7 +20,7 @@ public:
+     // pixels, depth R32F. The owner drains GPU/consumer work before shutdown.
+     bool generate(ID3D12GraphicsCommandList*, ID3D12Resource* color,
+                   ID3D12Resource* motion, ID3D12Resource* depth, ID3D12Resource* output,
+-                  bool reset, float elapsedMs);
++                  bool reset, float elapsedMs, float verticalFov = 1.0f);
+     uint32_t maxGeneratedFrames() const;
+     bool available() const;
+     bool failed() const;
+diff --git a/include/veyra/ngx/DlssFgBackend.h b/include/veyra/ngx/DlssFgBackend.h
+index aba674c..11b343a 100644
+--- a/include/veyra/ngx/DlssFgBackend.h
++++ b/include/veyra/ngx/DlssFgBackend.h
+@@ -80,6 +80,7 @@ public:
+         float mvecScaleX;                        // convention under test (Playbook 14.2)
+         float mvecScaleY;
+         uint32_t multiFrameCount=1,multiFrameIndex=1;
++        float externalFovY=0.0f;
+     };
+ 
+     // Queries FrameGeneration capability through NVSDK_NGX_GetCapabilityParameters.
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+new file mode 100644
+index 0000000..53615e8
+--- /dev/null
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -0,0 +1,57 @@
++#pragma once
++// External motion/depth for a renderer that publishes a matching optical frame ID.
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++
++struct ID3D12Device;
++struct ID3D12Fence;
++struct ID3D12GraphicsCommandList;
++struct ID3D12Resource;
++
++namespace veyra::pipeline::aux {
++constexpr unsigned maxGridW = 320, maxGridH = 180, slots = 4;
++constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
++
++struct Marker {
++    uint32_t stream = 0, frame = 0;
++    explicit operator bool() const { return stream != 0 && frame != 0; }
++};
++
++// Reads the top-left 192 x 8 patch from a full-resolution luma plane.
++Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p010);
++
++#pragma pack(push, 1)
++struct Entry {
++    char magic[4];
++    uint32_t stream, frame, previous;
++    uint64_t sourceUs;
++    uint16_t renderW, renderH, displayW, displayH, gridW, gridH;
++    float nearM, fovY;
++    uint64_t receivedMs;
++    uint32_t flags, bytes, reserved;
++};
++#pragma pack(pop)
++static_assert(sizeof(Entry) == 64);
++constexpr size_t slotBytes = sizeof(Entry) + maxPayload;
++
++// The render thread only tries the local shared-memory mutex; it never waits
++// for the network. A busy upload slot falls back until its own fence completes.
++class Input {
++public:
++    explicit Input(const wchar_t* channel = L"Local\\VeyraAuxV1");
++    ~Input();
++    Input(const Input&) = delete;
++    Input& operator=(const Input&) = delete;
++    bool initialize(ID3D12Device* device, unsigned workW, unsigned workH);
++    bool select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity);
++    void record(ID3D12GraphicsCommandList* list, unsigned parity);
++    void submitted(unsigned parity, ID3D12Fence* fence, uint64_t value);
++    ID3D12Resource* motion() const;
++    ID3D12Resource* depth() const;
++    float fovY() const;
++private:
++    struct Impl;
++    std::unique_ptr<Impl> p_;
++};
++} // namespace veyra::pipeline::aux
+diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
+index 184831d..aaad73b 100644
+--- a/include/veyra/pipeline/EnhanceGraph.h
++++ b/include/veyra/pipeline/EnhanceGraph.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "veyra/pipeline/AuxGuidance.h"
+ #include "veyra/engine/EffectChain.h"
+ #include <atomic>
+ #include <optional>
+@@ -750,7 +751,8 @@ public:
+     // timing collection, or structural/settings mutation. Resolving an old
+     // lease's status and recording its consumer fence are allowed. Never retained.
+     bool process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId = 0, const ColorDescription* color = nullptr, const HardwareSurfaceInput* hardwareSurface = nullptr, bool retainReferences = true, const FgAdmission& admitFg = {}, unsigned previewMultiplier = 0, bool pausedResidualRefresh = false, const std::function<void()>& previewCheckpoint = {}, const AVFrame* doviEl = nullptr, const DoviP7Constants* doviP7 = nullptr,
+-                 bool deferVfgBorderFlow = true);
++                 bool deferVfgBorderFlow = true, aux::Marker captureMarker = {});
++    bool acceptsAuxGuidance() const { return auxInput_ != nullptr; }
+     bool nextFrameSlotAvailable()const {
+         const unsigned slot=unsigned(realFrameIndex_%2);
+         if(presentationFences_[slot]&&presentationFences_[slot]->GetCompletedValue()<presentationValues_[slot])return false;
+@@ -1490,6 +1492,8 @@ private:
+     bool prevValid_ = false;
+     bool nvofSwap_ = false;
+     bool fgHistorySkipped_ = false;
++    std::unique_ptr<aux::Input> auxInput_;
++    bool previousAux_ = false;
+     Metrics metrics_{};
+     std::string mvecSource_ = "nvof";
+ };
+diff --git a/src/engine/EngineController.cpp b/src/engine/EngineController.cpp
+index e2bd5ec..32ddaea 100644
+--- a/src/engine/EngineController.cpp
++++ b/src/engine/EngineController.cpp
+@@ -1755,6 +1755,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+             // VEYRA_TEST_CONTENT_DEDUP_LEGACY=1 restores the report-only content modes
+             // for A/B runs.
+             ContentDedup contentDedup;uint64_t dedupRevision=0;
++            uint32_t dedupAuxStream=0;
+             // A1 (2.2.3 plan): stills refresh on the content beat; =1 restores the
+             // 2.2.0-2.2.3 refresh on every sample from the third (A/B only).
+             contentDedup.setLegacyHold(GetEnvironmentVariableW(L"VEYRA_TEST_DEDUP_HOLD_PER_SAMPLE",nullptr,0)>0);
+@@ -3963,6 +3964,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     veyra::log::info("capture-rate",std::format("revision={} mode={} samplerReset=1",
+                         options.settings.revision,halfRateMode));
+                 const bool dedupActive=isCapture&&!isImage&&!legacyCadence&&dedupContent(options.settings.content);
++                pipeline::aux::Marker auxMarker{};
++                if (isCapture && graph && graph->acceptsAuxGuidance() && frame &&
++                    (frame->format==AV_PIX_FMT_NV12 || frame->format==AV_PIX_FMT_P010LE))
++                    auxMarker=pipeline::aux::readMarker(frame->data[0],frame->linesize[0],frame->width,frame->height,frame->format==AV_PIX_FMT_P010LE);
+                 const bool captureCadenceRepair=cardTiming&&dedupActive&&contentRate==ContentRate::Auto&&
+                     CaptureHalfRate::supported(activeSource->info().averageFps)&&options.fg&&
+                     !presentSinkFrameGeneration(options.settings.frameGenerationBackend)&&!legacyAutoCaptureTiming&&
+@@ -4004,15 +4009,17 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     const bool pictured=pipeline::captureFramePicture(frame,enginePictures,gd.packedInput==6||gd.packedInput==7,picture);
+                     if(pictured&&picture.repeat){dedupRepeatMax8=std::max(dedupRepeatMax8,picture.max8);dedupRepeatMaxOver=std::max(dedupRepeatMaxOver,picture.over);}
+                     else if(pictured&&picture.over)dedupNewMinOver=std::min(dedupNewMinOver,picture.over);
+-                    const bool boundary=cadenceBoundary||dedupRevision!=options.settings.revision;
++                    const bool boundary=cadenceBoundary||dedupRevision!=options.settings.revision||dedupAuxStream!=auxMarker.stream;
++                    dedupAuxStream=auxMarker.stream;
+                     dedupRevision=options.settings.revision;
+                     const auto content=options.settings.content;
+                     const int64_t hint=content==ContentRate::Fps30?333333:content==ContentRate::Fps50?200000:content==ContentRate::Fps60?166667:0;
+                     const auto* capturedPicture=pipeline::captureUploadFrame(frame);
+-                    const auto pictureSequence=capturedPicture&&capturedPicture->pictureValid?pkt.sequence:0;
+-                    const bool smallChange=!dedupKeepOverlays&&pictured&&!picture.repeat&&picture.over>0&&picture.over<pipeline::PictureReference::kDecidedOver&&
++                    const auto pictureSequence=!auxMarker&&capturedPicture&&capturedPicture->pictureValid?pkt.sequence:0;
++                    const bool smallChange=!auxMarker&&!dedupKeepOverlays&&pictured&&!picture.repeat&&picture.over>0&&picture.over<pipeline::PictureReference::kDecidedOver&&
+                         options.fg&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
+-                    const auto decision=contentDedup.observe(pictured?&picture.id:nullptr,pkt.pts.to100ns(),interval,boundary,
++                    const uint64_t markerId=(uint64_t(auxMarker.stream)<<32)|auxMarker.frame;
++                    const auto decision=contentDedup.observe(auxMarker?&markerId:pictured?&picture.id:nullptr,pkt.pts.to100ns(),interval,boundary,
+                         hint,pictureSequence,captureCadenceRepair,smallChange);
+                     const double dedupUs=elapsedMs(compareStart)*1000;
+                     if(veyra::log::verboseFrameLogs())veyra::log::info("content-dedup-frame",std::format("source={} pts100ns={} keep={} reason={} picture={:x} withinBand={} over={} maxDiff={} contentPts100ns={} intervalMs={:.3f} cpuUs={:.1f}",
+@@ -4845,7 +4852,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     {OnExit processingDone{[&]{processingGraph=false;}};
+                     // The first checkpoint: a frame due before the graph's first one.
+                     if(!historyReset)presentDuringProcess();
+-                    processed=!injectedReject&&graph->process(frame,pts,historyReset,out,pkt.sequence,&pkt.colorInfo,&pkt.hardwareSurface,comparisonMode_!=0,admitFg,previewFgMultiplier,(paused_||isImage)&&transaction,presentDuringProcess,pkt.doviEl,&pkt.doviP7,isCapture||fileGpuHeadroom);}
++                    processed=!injectedReject&&graph->process(frame,pts,historyReset,out,pkt.sequence,&pkt.colorInfo,&pkt.hardwareSurface,comparisonMode_!=0,admitFg,previewFgMultiplier,(paused_||isImage)&&transaction,presentDuringProcess,pkt.doviEl,&pkt.doviP7,isCapture||fileGpuHeadroom,auxMarker);}
+                     presenter->endReflex(currentReflexFrame);
+                     processSlotWaitMs=ring.cpuWaitMilliseconds()-processWaitMsBase;
+                 }
+diff --git a/src/gfx/FsrFgPresenter.cpp b/src/gfx/FsrFgPresenter.cpp
+index 95dcc0a..d0e1be8 100644
+--- a/src/gfx/FsrFgPresenter.cpp
++++ b/src/gfx/FsrFgPresenter.cpp
+@@ -180,7 +180,7 @@ bool FsrFgPresenter::initializeIndependent(ID3D12Device* device, uint32_t width,
+     }
+     p.width = width; p.height = height; p.backBufferFormat = desc.backBufferFormat;
+     p.available = true;
+-    log::info("fsr-fg", std::format("independent context provider={} id=0x{:X} extent={}x{} format={} swapchainContexts=0 generatedPerPair=1 guidance=estimated-video virtualCamera=1",
++    log::info("fsr-fg", std::format("independent context provider={} id=0x{:X} extent={}x{} format={} swapchainContexts=0 generatedPerPair=1 guidance=per-frame virtualCamera=1",
+         p.providerVersion, actual.versionId, width, height, int(format)));
+     return true;
+ #else
+@@ -191,7 +191,7 @@ bool FsrFgPresenter::initializeIndependent(ID3D12Device* device, uint32_t width,
+ 
+ bool FsrFgPresenter::generate(ID3D12GraphicsCommandList* list, ID3D12Resource* color,
+                             ID3D12Resource* motion, ID3D12Resource* depth, ID3D12Resource* output,
+-                            bool reset, float elapsedMs) {
++                            bool reset, float elapsedMs, float verticalFov) {
+ #ifdef VEYRA_HAS_FSR
+     auto& p = *p_;
+     if (!p.available || p.failed || !list || !color || !motion || !depth || !output ||
+@@ -219,7 +219,7 @@ bool FsrFgPresenter::generate(ID3D12GraphicsCommandList* list, ID3D12Resource* c
+     prepare.renderSize = {p.width, p.height}; prepare.motionVectorScale = {1, 1};
+     prepare.frameTimeDelta = std::isfinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 16.6667f;
+     prepare.reset = reset; prepare.cameraNear = 0.1f; prepare.cameraFar = 1000.0f;
+-    prepare.cameraFovAngleVertical = 1.0f; prepare.viewSpaceToMetersFactor = 1.0f;
++    prepare.cameraFovAngleVertical = verticalFov; prepare.viewSpaceToMetersFactor = 1.0f;
+     // Video has estimated depth/motion, no engine camera. Use a stable virtual
+     // right-handed basis, not zero-length vectors, and label this limitation.
+     prepare.cameraUp[1] = prepare.cameraRight[0] = prepare.cameraForward[2] = 1.0f;
+@@ -243,7 +243,7 @@ bool FsrFgPresenter::generate(ID3D12GraphicsCommandList* list, ID3D12Resource* c
+     ++p.frameId;
+     return true;
+ #else
+-    (void)list; (void)color; (void)motion; (void)depth; (void)output; (void)reset; (void)elapsedMs;
++    (void)list; (void)color; (void)motion; (void)depth; (void)output; (void)reset; (void)elapsedMs; (void)verticalFov;
+     return false;
+ #endif
+ }
+diff --git a/src/ngx/DlssFgBackend.cpp b/src/ngx/DlssFgBackend.cpp
+index c74cdf2..a547efe 100644
+--- a/src/ngx/DlssFgBackend.cpp
++++ b/src/ngx/DlssFgBackend.cpp
+@@ -28,6 +28,7 @@ NVSDK_NGX_Result DispatchFgEvaluate(ID3D12GraphicsCommandList* l,const NVSDK_NGX
+ #pragma warning(pop)
+ 
+ #include <format>
++#include <cmath>
+ #include <filesystem>
+ 
+ #include "veyra/Log.h"
+@@ -385,12 +386,15 @@ bool DlssFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
+     optParams.mvecScale[1] = desc.mvecScaleY;
+     optParams.cameraNear = 0.1f;
+     optParams.cameraFar = 1000.0f;
+-    optParams.cameraFOV = 1.5707963f; // pi/2
++    optParams.cameraFOV = desc.externalFovY>0 ? desc.externalFovY : 1.5707963f;
+     optParams.cameraAspectRatio = static_cast<float>(width_) / static_cast<float>(height_);
+     optParams.cameraUp[1] = 1.0f;
+     optParams.cameraRight[0] = 1.0f;
+     optParams.cameraFwd[2] = 1.0f;
+-    const float projectionX = 1.0f / optParams.cameraAspectRatio; // tan(FOV / 2) = 1
++    const float projectionY = desc.externalFovY>0 ? 1.0f/std::tan(desc.externalFovY*0.5f) : 1.0f;
++    const float projectionX = projectionY / optParams.cameraAspectRatio;
++    optParams.cameraViewToClip[1][1] = projectionY;
++    optParams.clipToCameraView[1][1] = 1.0f/projectionY;
+     const float projectionZ = optParams.cameraFar / (optParams.cameraFar - optParams.cameraNear);
+     const float projectionW = -optParams.cameraNear * projectionZ;
+     optParams.cameraViewToClip[0][0] = projectionX;
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+new file mode 100644
+index 0000000..19d867a
+--- /dev/null
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -0,0 +1,227 @@
++#include "veyra/pipeline/AuxGuidance.h"
++#include <windows.h>
++#include <d3d12.h>
++#include <d3dcompiler.h>
++#include <wrl/client.h>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <string>
++
++namespace veyra::pipeline::aux {
++using Microsoft::WRL::ComPtr;
++
++Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p010) {
++    if (!luma || width < 192 || height < 8 || stride < (p010 ? 384 : 192)) return {};
++    std::array<uint8_t, 12> bytes{};
++    for (unsigned bit = 0; bit < 96; ++bit) {
++        const unsigned x = 4 * (bit % 48) + 2, y = 4 * (bit / 48) + 2;
++        const auto* row = luma + size_t(y) * stride;
++        unsigned value;
++        if (p010) {
++            uint16_t sample;
++            std::memcpy(&sample, row + 2*x, 2);
++            value = sample >> 8; // high 8 bits of left-aligned P010 luma
++        } else value = row[x];
++        if (value > 80 && value < 170) return {};
++        bytes[bit/8] |= uint8_t((value >= 170) << (7 - bit%8));
++    }
++    if (bytes[0] != 'V' || bytes[1] != 'G') return {};
++    uint16_t crc = 0xffff;
++    for (unsigned i = 0; i < 10; ++i) {
++        crc ^= uint16_t(bytes[i]) << 8;
++        for (int j = 0; j < 8; ++j) crc = uint16_t((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
++    }
++    if (crc != uint16_t((bytes[10] << 8) | bytes[11])) return {};
++    auto word = [&](unsigned i) {
++        return (uint32_t(bytes[i]) << 24) | (uint32_t(bytes[i+1]) << 16) |
++               (uint32_t(bytes[i+2]) << 8) | bytes[i+3];
++    };
++    Marker marker{word(2),word(6)};
++    return marker ? marker : Marker{};
++}
++
++namespace {
++// Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
++// Convert geometry to FSR's existing normal-Z 0.1..1000 metre projection.
++constexpr char unpack[] = R"(
++cbuffer Params : register(b0) {
++    uint workW, workH, gridW, gridH, renderW, renderH; float sourceNear;
++};
++ByteAddressBuffer cells : register(t0);
++RWTexture2D<float2> motion : register(u0);
++RWTexture2D<float>  depth  : register(u1);
++[numthreads(8,8,1)]
++void main(uint3 p : SV_DispatchThreadID) {
++    if (p.x >= workW || p.y >= workH) return;
++    uint2 grid = (2*p.xy+1)*uint2(gridW,gridH)/(2*uint2(workW,workH));
++    uint index = grid.y*gridW + grid.x;
++    uint2 words = cells.Load2((index*6)&~3u);
++    uint xy = (index&1) ? ((words.x>>16) | (words.y<<16)) : words.x;
++    uint z = (index&1) ? (words.y>>16) : (words.y&65535u);
++    int2 pixels = int2(asint(xy<<16)>>16, asint(xy)>>16);
++    motion[p.xy] = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
++    depth[p.xy] = saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
++})";
++
++D3D12_RESOURCE_BARRIER change(ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
++    D3D12_RESOURCE_BARRIER b{};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
++    return b;
++}
++} // namespace
++
++struct Input::Impl {
++    explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
++    std::wstring mapName, lockName;
++    HANDLE mapping = nullptr, mutex = nullptr;
++    const uint8_t* view = nullptr;
++    ULONGLONG retryAt = 0;
++    unsigned width = 0, height = 0;
++    Marker last{};
++    Entry meta{};
++    ComPtr<ID3D12RootSignature> root;
++    ComPtr<ID3D12PipelineState> pso;
++    ComPtr<ID3D12DescriptorHeap> descriptors;
++    ComPtr<ID3D12Resource> motion, depth, upload[2];
++    ComPtr<ID3D12Fence> uploadFence[2];
++    uint64_t readThrough[2]{};
++    uint8_t* mapped[2]{};
++    ~Impl() {
++        for (unsigned i=0; i<2; ++i) if (mapped[i]) upload[i]->Unmap(0,nullptr);
++        if (view) UnmapViewOfFile(view);
++        if (mapping) CloseHandle(mapping);
++        if (mutex) CloseHandle(mutex);
++    }
++    bool connect(ULONGLONG now) {
++        if (view) return true;
++        if (now < retryAt) return false;
++        retryAt = now + 250;
++        if (!mutex) mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE,FALSE,lockName.c_str());
++        if (!mapping) mapping = OpenFileMappingW(FILE_MAP_READ,FALSE,mapName.c_str());
++        if (mutex && mapping)
++            view = static_cast<const uint8_t*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,slotBytes*slots));
++        return view != nullptr;
++    }
++};
++
++Input::Input(const wchar_t* channel) : p_(std::make_unique<Impl>(channel)) {}
++Input::~Input() = default;
++
++bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height) {
++    if (!device || !width || !height || width>8192 || height>8192) return false;
++    auto& p = *p_;
++    p.width=width; p.height=height;
++    D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,2,0,0,0};
++    D3D12_ROOT_PARAMETER params[3]{};
++    params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[0].Constants={0,0,7};
++    params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    params[1].Descriptor={0,0};
++    params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[2].DescriptorTable={1,&uav};
++    D3D12_ROOT_SIGNATURE_DESC sig{3,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
++    ComPtr<ID3DBlob> blob,shader;
++    if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
++        FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root))) ||
++        FAILED(D3DCompile(unpack,sizeof(unpack)-1,"AuxUnpack",nullptr,nullptr,"main","cs_5_1",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&shader,nullptr))) return false;
++    D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
++    compute.pRootSignature=p.root.Get();
++    compute.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
++    if (FAILED(device->CreateComputePipelineState(&compute,IID_PPV_ARGS(&p.pso)))) return false;
++    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++    if (FAILED(device->CreateDescriptorHeap(&heapDesc,IID_PPV_ARGS(&p.descriptors)))) return false;
++    auto handle=p.descriptors->GetCPUDescriptorHandleForHeapStart();
++    D3D12_HEAP_PROPERTIES heap{};
++    heap.Type=D3D12_HEAP_TYPE_DEFAULT; heap.CreationNodeMask=heap.VisibleNodeMask=1;
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; desc.Width=width; desc.Height=height;
++    desc.DepthOrArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
++    desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    auto texture=[&](DXGI_FORMAT format, ComPtr<ID3D12Resource>& result){
++        desc.Format=format;
++        if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&result)))) return false;
++        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
++        v.Format=format; v.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
++        device->CreateUnorderedAccessView(result.Get(),nullptr,&v,handle);
++        handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        return true;
++    };
++    if (!texture(DXGI_FORMAT_R16G16_FLOAT,p.motion) || !texture(DXGI_FORMAT_R32_FLOAT,p.depth)) return false;
++    heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
++    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width=maxPayload+4; desc.Height=1;
++    desc.DepthOrArraySize=desc.MipLevels=desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    const D3D12_RANGE noRead{0,0};
++    for (unsigned i=0;i<2;++i) {
++        if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&p.upload[i]))) ||
++            FAILED(p.upload[i]->Map(0,&noRead,reinterpret_cast<void**>(&p.mapped[i])))) return false;
++    }
++    return true;
++}
++
++bool Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity) {
++    auto& p=*p_;
++    const Marker previous=p.last;
++    p.last=current;
++    if (!p.pso || parity>1 || reset || !current || !previous || current.stream!=previous.stream ||
++        current.frame<=previous.frame) return false;
++    if (p.uploadFence[parity]) {
++        const auto completed=p.uploadFence[parity]->GetCompletedValue();
++        if (completed==UINT64_MAX || completed<p.readThrough[parity]) return false;
++    }
++    const ULONGLONG now=GetTickCount64();
++    if (!p.connect(now)) return false;
++    const auto lock=WaitForSingleObject(p.mutex,0);
++    if (lock!=WAIT_OBJECT_0) {
++        if (lock==WAIT_ABANDONED) ReleaseMutex(p.mutex);
++        return false;
++    }
++    const auto* base=p.view+(current.frame%slots)*slotBytes;
++    Entry e;
++    std::memcpy(&e,base,sizeof(e));
++    const bool valid=std::memcmp(e.magic,"VGM1",4)==0 && e.stream==current.stream && e.frame==current.frame &&
++        e.previous==previous.frame && e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
++        (p.meta.stream!=e.stream || p.meta.frame!=e.previous || e.sourceUs>p.meta.sourceUs) &&
++        !e.flags && !e.reserved && e.displayW==width && e.displayH==height && e.renderW && e.renderH &&
++        e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
++        uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
++        uint64_t(p.width)*e.displayH==uint64_t(p.height)*e.displayW &&
++        e.bytes==unsigned(e.gridW)*e.gridH*6 && std::isfinite(e.nearM) && e.nearM>=.001f && e.nearM<=10 &&
++        std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedMs<=now && now-e.receivedMs<=100;
++    if (valid) {
++        std::memcpy(p.mapped[parity],base+sizeof(Entry),e.bytes);
++        std::memset(p.mapped[parity]+e.bytes,0,4); // pad the final aligned GPU load
++        p.meta=e;
++    }
++    ReleaseMutex(p.mutex);
++    return valid;
++}
++
++void Input::record(ID3D12GraphicsCommandList* list,unsigned parity) {
++    auto& p=*p_;
++    auto* mv=p.motion.Get(); auto* z=p.depth.Get();
++    const D3D12_RESOURCE_BARRIER before[]={change(mv,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++        change(z,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
++    list->ResourceBarrier(2,before);
++    ID3D12DescriptorHeap* heaps[]={p.descriptors.Get()};
++    list->SetDescriptorHeaps(1,heaps);
++    list->SetComputeRootSignature(p.root.Get()); list->SetPipelineState(p.pso.Get());
++    struct Params { uint32_t w,h,gw,gh,rw,rh; float nearM; };
++    const Params c{p.width,p.height,p.meta.gridW,p.meta.gridH,p.meta.renderW,p.meta.renderH,p.meta.nearM};
++    list->SetComputeRoot32BitConstants(0,7,&c,0);
++    list->SetComputeRootShaderResourceView(1,p.upload[parity]->GetGPUVirtualAddress());
++    list->SetComputeRootDescriptorTable(2,p.descriptors->GetGPUDescriptorHandleForHeapStart());
++    list->Dispatch((p.width+7)/8,(p.height+7)/8,1);
++    const D3D12_RESOURCE_BARRIER after[]={change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
++        change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)};
++    list->ResourceBarrier(2,after);
++}
++
++void Input::submitted(unsigned parity,ID3D12Fence* fence,uint64_t value) {
++    p_->uploadFence[parity]=fence; p_->readThrough[parity]=value;
++}
++ID3D12Resource* Input::motion() const { return p_->motion.Get(); }
++ID3D12Resource* Input::depth() const { return p_->depth.Get(); }
++float Input::fovY() const { return p_->meta.fovY; }
++} // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index b68855b..606f795 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -1191,6 +1191,18 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+     }
+     if (!createComputePasses()) return false;
+ 
++    wchar_t auxOption[2]{};
++    if (fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow() &&
++        (desc_.frameGenerationBackend==engine::FrameGenerationBackend::Fsr ||
++         desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss ||
++         desc_.frameGenerationBackend==engine::FrameGenerationBackend::Anr) &&
++        GetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",auxOption,2)==1 && auxOption[0]==L'1') {
++        auto candidate=std::make_unique<aux::Input>();
++        if (candidate->initialize(context_.device(),workW_,workH_)) {
++            auxInput_=std::move(candidate);
++            log::info("aux-guidance","ready for marked P010/NV12 capture pairs");
++        } else log::warn("aux-guidance","auxiliary textures unavailable; using configured optical flow");
++    }
+     initialized_ = true;
+     failedBackend_=engine::FailedBackend::None;
+     if(coreCache_)coreCache_->publish(coreHost_);
+@@ -4026,7 +4038,7 @@ void EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
+ }
+ 
+ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId, const ColorDescription* color, const HardwareSurfaceInput* hardwareSurface, bool retainReferences, const FgAdmission& admitFg, unsigned previewMultiplier, bool pausedResidualRefresh, const std::function<void()>& previewCheckpoint, const AVFrame* doviEl, const DoviP7Constants* doviP7,
+-                           bool deferVfgBorderFlow)
++                           bool deferVfgBorderFlow, aux::Marker captureMarker)
+ {
+     doviElFrame_ = doviEl;   // Custom (P5): borrowed for this frame only
+     p7Ready_ = doviP7 != nullptr && doviP7->ready;
+@@ -5887,7 +5899,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     const bool fgBackendAvailable=fgEnabled_&&fgCreated();
+     const unsigned fgMultiplier=previewMultiplier&&fgBackendAvailable?std::clamp(previewMultiplier,2u,desc_.fgMultiplier):desc_.fgMultiplier;
+     out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
+-    bool resetFg=reset||!prevValid_||fgHistorySkipped_;
++    bool external=false;
++    if (auxInput_)
++        external=auxInput_->select(captureMarker,srcW_,srcH_,reset||!prevValid_||fgHistorySkipped_,parity);
++    const bool guidanceChanged=previousAux_!=external;
++    if (guidanceChanged)
++        log::info("aux-guidance",std::format("source={} frame={} seed=1",external?"external":"configured-flow",sourceFrameId));
++    previousAux_=external;
++    bool resetFg=reset||!prevValid_||fgHistorySkipped_||guidanceChanged;
+     const bool historyValid=!resetFg;
+     // VEYRA_TEST_VFG_SKIP_RESETS_HISTORY=1 restores the pre-2026-10-10 rule
+     // (a VFG pair skipped for budget resets history) for same-EXE A/B runs.
+@@ -6195,11 +6214,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         }
+         auto* flist=ring_->acquireNext(slot,st); if(!flist)return false;
+         // 边缘神盾: the refined vectors, same current->previous work-pixel units as baseFlow_.
+-        auto* motion=fgMotion;
++        if (external && sub==1) auxInput_->record(flist,parity);
++        auto* motion=external?auxInput_->motion():fgMotion;
++        auto* depth=external?auxInput_->depth():depthTex_.Get();
+         if(!fsrFgBackend_){
+             tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+             if(!desc_.fgMotionProbe)tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+-            tracker_.queueTransition(flist,depthTex_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            tracker_.queueTransition(flist,depth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+             tracker_.queueTransition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+             // One status resource for the whole input-frame pair, just like the
+             // unchanged input parameters. Later MFG calls may retain its value.
+@@ -6212,7 +6233,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             tracker_.flushBarriers(flist);
+         }
+         ngx::DlssFgBackend::EvalDesc fe{};
+-        fe.hdr=hdr10Output();fe.backbuffer=fgFrame; fe.depth=depthTex_.Get(); fe.mvecs=motion;
++        fe.hdr=hdr10Output();fe.backbuffer=fgFrame; fe.depth=depth; fe.mvecs=motion;
++        if (external) fe.externalFovY=auxInput_->fovY();
+         fe.outputInterpolated=genFrame_[generatedSlot].Get(); fe.reset=resetFg;
+         fe.outputDisableInterpolation=fgDisable_[parity].Get();
+         fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
+@@ -6220,8 +6242,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         // ANR consumes current->previous pixel motion directly. NVIDIA DLSSG
+         // consumes normalized reverse motion. Verified against exact translated
+         // image truth; keep this conversion at the consumer, not in shared flow.
+-        fe.mvecScaleX=(haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
+-        fe.mvecScaleY=(haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
++        fe.mvecScaleX=(external||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
++        fe.mvecScaleY=(external||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
+         if(sub==1)gpuTimer_.mark(flist,GpuStage::FgBatch);
+         const auto timingStage=static_cast<GpuStage>(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage);
+         cpuTrace.mark("fgPrepare");
+@@ -6230,12 +6252,12 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             // The SDK restores all externally registered textures to COMMON.
+             tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_COMMON);
+             tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_COMMON);
+-            tracker_.queueTransition(flist,depthTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
++            tracker_.queueTransition(flist,depth,D3D12_RESOURCE_STATE_COMMON);
+             tracker_.queueTransition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
+             tracker_.flushBarriers(flist);
+             const float interval=prevValid_&&ptsMs>prevPtsMs_?float(ptsMs-prevPtsMs_):16.6667f;
+-            if(!fsrFgBackend_->generate(flist,fgFrame,motion,depthTex_.Get(),
+-                    genFrame_[generatedSlot].Get(),resetFg,interval)){
++            if(!fsrFgBackend_->generate(flist,fgFrame,motion,depth,
++                    genFrame_[generatedSlot].Get(),resetFg,interval,external?auxInput_->fovY():1.f)){
+                 failedBackend_=engine::FailedBackend::Fg;return false;
+             }
+         }else if(!fgBackend_->evaluate(flist,ngxParams_,fe,st)){failedBackend_=engine::FailedBackend::Fg;return false;}
+@@ -6269,11 +6291,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         tracker_.queueTransition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
+         if(sub==fgCalls){
+             tracker_.queueTransition(flist,fgFrame,D3D12_RESOURCE_STATE_COMMON);
+-            tracker_.queueTransition(flist,depthTex_.Get(),D3D12_RESOURCE_STATE_COMMON);
++            tracker_.queueTransition(flist,depth,D3D12_RESOURCE_STATE_COMMON);
++            if(external)tracker_.queueTransition(flist,motion,D3D12_RESOURCE_STATE_COMMON);
+         }
+         tracker_.flushBarriers(flist);
+         if(sub==fgCalls)gpuTimer_.resolve(flist);
+         if(!submitGraph(slot))return false;
++        if(external && sub==1)auxInput_->submitted(parity,ring_->fence(),ring_->lastSignaledValue());
+         if(borderGuard_)borderGuard_->submitted(ring_->lastSignaledValue());
+         if(sub==fgCalls)gpuTimer_.submitted(ring_->lastSignaledValue());
+         out.hasGenerated=!resetFg;
+@@ -6816,6 +6840,7 @@ void EnhanceGraph::shutdown()
+     fsrSrZeroMotion_.Reset();upFsrSrZeroMotion_.Reset();
+     upFsrSrDepth_.Reset();
+     fsrFgBackend_.reset();
++    auxInput_.reset(); previousAux_=false;
+     vfgBackend_.reset();
+     amdVfgBackend_.reset();
+     amfFrc_.reset();
+diff --git a/tools/aux_guidance/Build-Probes.ps1 b/tools/aux_guidance/Build-Probes.ps1
+new file mode 100644
+index 0000000..466d946
+--- /dev/null
++++ b/tools/aux_guidance/Build-Probes.ps1
+@@ -0,0 +1,43 @@
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][string]$OutputDirectory,
++    [string]$Compiler = "cl.exe",
++    [string]$FsrSdkRoot
++)
++$ErrorActionPreference = "Stop"
++$repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
++$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
++[void][IO.Directory]::CreateDirectory($out)
++$cc = (Get-Command $Compiler -ErrorAction Stop).Source
++$msvc = [IO.Path]::GetFileName($cc) -ieq "cl.exe"
++$include = Join-Path $repo "include"
++$aux = Join-Path $repo "src/pipeline/AuxGuidance.cpp"
++$reader = Join-Path $PSScriptRoot "pc_check.cpp"
++function Build-Probe([string]$name, [string[]]$sources, [string[]]$libs, [string[]]$defines, [string[]]$headers) {
++    $exe = Join-Path $out ($name + ".exe")
++    $defs = @("NOMINMAX","WIN32_LEAN_AND_MEAN","_WINDOWS","UNICODE","_UNICODE") + $defines
++    if ($msvc) {
++        $options = @("/nologo","/std:c++20","/EHsc","/utf-8","/O2","/MT",("/Fe:" + $exe))
++        $options += $defs | ForEach-Object { "/D$_" }
++        $options += $headers | ForEach-Object { "/I$_" }
++        $links = $libs | ForEach-Object { "$_.lib" }
++    } else {
++        $options = @("-std=c++20","-O2","-static","-o",$exe)
++        $options += $defs | ForEach-Object { "-D$_" }
++        $options += $headers | ForEach-Object { "-I$_" }
++        $links = $libs | ForEach-Object { "-l$_" }
++    }
++    & $cc @options @sources @links
++    if ($LASTEXITCODE -ne 0) { throw "Failed to build $name" }
++}
++if ($FsrSdkRoot) { $FsrSdkRoot = (Resolve-Path $FsrSdkRoot).Path }
++Push-Location $out
++try {
++    Build-Probe "owned_capture" @((Join-Path $PSScriptRoot "owned_capture.cpp")) @("d3d11","d3dcompiler","dxgi","dxguid") @() @($include)
++    Build-Probe "pc_check" @($reader,$aux) @("d3d12","d3dcompiler","dxgi","dxguid") @() @($include)
++    if ($FsrSdkRoot) {
++        $sources = @($reader,$aux,(Join-Path $repo "src/gfx/FsrFgPresenter.cpp"),(Join-Path $repo "src/base/RuntimePaths.cpp"))
++        $headers = @($include,(Join-Path $FsrSdkRoot "api/include"),(Join-Path $FsrSdkRoot "framegeneration/include"))
++        Build-Probe "fsr_check" $sources @("d3d12","d3dcompiler","dxgi","dxguid") @("VEYRA_HAS_FSR=1","AUX_FSR_CHECK=1") $headers
++    }
++} finally { Pop-Location }
+diff --git a/tools/aux_guidance/Fetch-Fsr.ps1 b/tools/aux_guidance/Fetch-Fsr.ps1
+new file mode 100644
+index 0000000..818a25c
+--- /dev/null
++++ b/tools/aux_guidance/Fetch-Fsr.ps1
+@@ -0,0 +1,52 @@
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][string]$OutputDirectory,
++    [switch]$IncludeHeaders
++)
++$ErrorActionPreference = "Stop"
++$base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
++$official = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK"
++$runtimeRev = "60f4ea81909200d8542eca14dccb2628b763a9a3"
++$headerRev = "7539ae8b6568ad29ed78a753404351daf3b5cca7"
++function Get-OfficialFile([string[]]$urls,[string]$target) {
++    foreach ($url in $urls) {
++        & curl.exe --fail --silent --show-error --location --retry 1 --connect-timeout 10 --max-time 110 --output $target $url
++        if ($LASTEXITCODE -eq 0) { return }
++    }
++    throw "Could not fetch the official file: $target"
++}
++$destination = Join-Path $base "runtime_local/amd/fidelityfx"
++[void][IO.Directory]::CreateDirectory($destination)
++$runtime = @{
++    "amd_fidelityfx_loader_dx12.dll" = "E2D85AA05A9BD9ED8B38935FDF5199372CCA6F74C12015143BB6F945EE1608AA"
++    "amd_fidelityfx_framegeneration_dx12.dll" = "02297BEEDD285E822D3A64F314CF00FAF378DCEC0EDC47FF0C4DD71B3A8C2F18"
++}
++foreach ($name in $runtime.Keys) {
++    $target = Join-Path $destination $name
++    if (Test-Path -LiteralPath $target) {
++        if ((Get-FileHash -LiteralPath $target).Hash -ne $runtime[$name]) { throw "Existing file differs: $target" }
++        continue
++    }
++    $staged = $target + ".download"
++    $path = "Kits/FidelityFX/signedbin/$name"
++    Get-OfficialFile @("$official/v2.3.0/$path","$official/$runtimeRev/$path") $staged
++    if ((Get-FileHash -LiteralPath $staged).Hash -ne $runtime[$name]) { throw "Hash mismatch: $name" }
++    Move-Item -LiteralPath $staged -Destination $target
++}
++if ($IncludeHeaders) {
++    $prefix="Kits/FidelityFX/"
++    $tree=Invoke-RestMethod "https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/git/trees/$($headerRev)?recursive=1"
++    foreach ($item in $tree.tree) {
++        if ($item.type -ne "blob" -or $item.path -notmatch "^Kits/FidelityFX/(api|framegeneration)/include/") { continue }
++        $target = Join-Path (Join-Path $base "fsr-sdk") $item.path.Substring($prefix.Length)
++        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
++        if (Test-Path -LiteralPath $target) {
++            if ((git hash-object --no-filters $target) -ne $item.sha) { throw "Existing SDK header differs: $target" }
++            continue
++        }
++        Get-OfficialFile @("$official/$headerRev/$($item.path)","$official/v2.4.0/$($item.path)") ($target+".download")
++        if ((git hash-object --no-filters ($target+".download")) -ne $item.sha) { throw "SDK header mismatch: $target" }
++        Move-Item -LiteralPath ($target+".download") -Destination $target
++    }
++}
++Write-Output "AMD SDK files staged under $base"
+diff --git a/tools/aux_guidance/README.zh-CN.md b/tools/aux_guidance/README.zh-CN.md
+new file mode 100644
+index 0000000..eaba2c9
+--- /dev/null
++++ b/tools/aux_guidance/README.zh-CN.md
+@@ -0,0 +1,144 @@
++# PS5 画面与外部运动矢量接入 Veyra
++核实与复现记录 · 2026-12-03
++
++## 结论
++
++PC 端已经在真实插帧后端上跑通。在 RTX 3060 Laptop 上，Veyra 的 FSR 3.1.6 接收了通过 UDP 传来的运动矢量和深度，对受控画面完成 11 次 2× 调用，其中 9 个可测中间帧的前景中心全部命中相邻原帧的中点。
++
++PS5 Slim 上 GTA VI 的连续导出仍是缺口。ps5-mvfg 有主机内插帧和短时诊断抓取，v0.8 没有供 PC 订阅的逐帧服务或 HDMI 共用帧号。现有材料也不足以确认该版本在用户这台 Slim 上能保持 40 个原生帧。安装这两个上游发行版，无法直接组成原生数据跨机插帧链路。[ps5-mvfg v0.8 实测范围](https://github.com/Swordpdf/ps5-mvfg/releases/tag/v0.8) · [上游诊断抓取工具](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/native/tools/mv_capture.py)
++
++## 两个仓库与许可
++
++| 项目 | 固定发行版本与源码提交 | 已核实的内容 |
++| --- | --- | --- |
++| Likely7/Veyra-NRVideo | v2.2.3，`a5934c853bcd4235401e70f4af0a9e1bac09de5d` | 有完整的 C++ 应用源码、着色器及构建规则。发行方另发对应源码，并确认应用归档与标签指向同一提交。项目标明原始代码 GPL-3.0。组合 Chiaki 串流的版本还受 AGPLv3 和相应 OpenSSL 例外约束，厂商 DLL 与模型各有条款。[应用及许可](https://github.com/Likely7/Veyra-NRVideo/tree/v2.2.3) · [对应源码](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.3-sources) · [第三方组件](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/THIRD_PARTY_NOTICES.md) |
++| Swordpdf/ps5-mvfg | v0.8，`d7a103e348c9b7124b8f1c3ecb1e1c4355f369a8` | 有本机渲染和试验工具源码。作者声明 GPL-3.0-or-later，所链接驱动、LSFG 后端和 MIT 来源的着色器等各保留原许可。构建文档列出的部分驱动编译依赖及商业 Lossless.dll 另行提供。PC 原型使用自编桥接代码。[源码与许可](https://github.com/Swordpdf/ps5-mvfg/tree/v0.8) · [构建与第三方清单](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/BUILD.md) |
++
++**Veyra 的接入点。** 内部契约规定当前帧向上一帧的位移，用超分后工作画面的像素计量。运动纹理为 RG16F，深度为 R32F，通用引导接口另有 R8 置信度。实际 FG 图在 `EnhanceGraph::process` 中选择运动和深度，然后交给具体后端。本补丁直接接在这个调用处。现有 `fgMotionProbe` 用于同一 D3D12 设备上的测试纹理，缺少网络接收、逐帧深度与采集画面配对。NVIDIA VFG 的普通输入是连续颜色帧。它的 CUDA 模型与此处的 DLSS-G、FSR 和 ANR 输入不同。[引导接口](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/include/veyra/guidance/IGuidanceProvider.h) · [实际选择和调用](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/EnhanceGraph.cpp#L6196-L6241) · [NVIDIA VFG 输入](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/include/veyra/pipeline/VfgBackend.h)
++
++**ps5-mvfg 的数据。** 上游说明的游戏为 PPSA38500。v0.8 的着色器记录了 2560×1440 渲染网格、RG16F 运动和 R32F 反向 Z。位移指向上一帧，深度按 `z_m = 0.05 / d` 解释。上游的 1.5 倍缩放对应其 1440p 渲染到 4K 的实验。快照还区分游戏帧、稍后到达的提交、镜头切换和沿用旧运动的菜单。这些关系决定了导出时要保留哪个渲染帧号。[运动与深度约定](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/native/m3b3/mvfg.comp#L1-L55) · [原始数据视图](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/native/m3b3/mvview.comp)
++
++**Slim、HDR 和 40 FPS。** v0.8 发布了基础版 PS5 构建，作者对这一版列出的实测为 PS5 Pro、系统 13.00、SDR、120 Hz。早先有基础版 11.40、游戏 01.002.001 的单机 HDR 记录，其中一组得到 28.9 个游戏帧/秒、28.6 个生成帧/秒。这些数值对应原作者的主机内插帧实验。本项目没有用户那台 Slim 的板型、固件、游戏构建与实测数据。[v0.8 发布说明](https://github.com/Swordpdf/ps5-mvfg/releases/tag/v0.8) · [基础版 11.40 实测](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/docs/base-ps5-11.40/README.md)
++
++**采集卡。** Elgato 对 4K Pro 列出的 P010 捕获规格含 2560×1440、120 FPS、10-bit 4:2:0。该链路向应用交付颜色画面。实际驱动协商的输入、捕获格式、PQ/色域与帧率仍需分别读取。若真实游戏稳定为 40 FPS，固定 120 Hz 输出一般呈现同一原帧连续三个采集时隙。掉帧、可变刷新和菜单可能打乱这个节奏。[Elgato 4K Pro 捕获格式表](https://help.elgato.com/hc/en-us/articles/23479165158029-Elgato-Game-Capture-4K-Pro-Supported-Resolutions-and-Frame-Rates)
++
++## 运行交付包
++
++解压 ZIP，在解压目录打开 PowerShell。独立示例适用于 Windows x64、Python 3.10 或更高版本。Python 只用标准库。下面的例子把所有产物放到解压目录的 `work` 下。
++
++```powershell
++$env:AUX_TEST_WORK = Join-Path $PWD 'work'
++py -3 -B .\test_bridge.py -v
++py -3 -B .\demo.py --work .\work
++py -3 -B .\demo.py --work .\work --live-source
++py -3 -B .\bench.py --grid 160x90 --frames 120
++```
++
++第一条测试组覆盖协议与离线格式。第二个程序使用自有 D3D11 场景、真实回环 UDP、进程间共享内存和 D3D12 WARP。会同时打印 `EXTERNAL GPU-values=pass` 和 `FALLBACK`。WARP 是 Windows 的软件图形设备。一次运行会保留独立的 `aux-run-*` 目录，里面有原始 P010 图像、运动网格和录制清单。
++
++有 NVIDIA 硬件时，还可以运行原版 Veyra FSR 调用的像素验证。下一段从 AMD 官方仓库取回两个锁定版本的 DLL，核对 SHA-256 后放到示例自己的 `runtime_local` 子目录。工具在当前用户目录内运行。
++
++```powershell
++.\Fetch-Fsr.ps1 -OutputDirectory .
++py -3 -B .\demo.py --work .\work --fsr-exe .\fsr_check.exe
++```
++
++预期输出包含提供程序版本、`FSR_MIDPOINT` 及 9 个中点比较的结果。测试从受控 P010 亮度生成中性色 RGB10/PQ 纹理，直接调用 Veyra 的 `FsrFgPresenter`。它验证后端对纹理和时间的处理。显示器的 HDR 元数据、物理亮度、采集卡色阶和操控延迟需另测。[固定的 AMD 运行库](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin)
++
++## 在独立源码副本中构建
++
++从解压目录执行。补丁包含 Veyra 改动、发送与接收组件、示例及其测试源码。分支名为 `poc/external-guidance-v223`。
++
++```powershell
++$kit = $PWD.Path
++git clone --depth 1 --branch v2.2.3 https://github.com/Likely7/Veyra-NRVideo.git Veyra-aux
++Set-Location .\Veyra-aux
++git switch -c poc/external-guidance-v223
++git apply --check (Join-Path $kit 'veyra-v2.2.3-aux.patch')
++git apply (Join-Path $kit 'veyra-v2.2.3-aux.patch')
++```
++
++**单独构建三个验证程序。** 在 x64 Native Tools PowerShell 中使用 MSVC，或者通过 `-Compiler` 指定 LLVM-MinGW 的 `clang++.exe`。本次实际构建使用 LLVM-MinGW 20261202、C++20、Windows D3D11/D3D12 和 HLSL 编译器。FSR 构建使用 AMD SDK 2.4.0 头文件及 2.3.0 发行的运行库。下面的 `Fetch-Fsr.ps1` 同时准备这两项。
++
++```powershell
++$bin = Join-Path $PWD 'out\aux'
++.\tools\aux_guidance\Fetch-Fsr.ps1 -OutputDirectory $bin -IncludeHeaders
++.\tools\aux_guidance\Build-Probes.ps1 -OutputDirectory $bin -FsrSdkRoot (Join-Path $bin 'fsr-sdk')
++py -3 -B .\tools\aux_guidance\demo.py --bin-dir $bin --work (Join-Path $bin 'work') --fsr-exe (Join-Path $bin 'fsr_check.exe')
++```
++
++**构建 Veyra 图形应用。** 在一份具备上游构建依赖的 Windows x64 开发环境中运行。需要 MSVC 2022、Windows SDK/DXC、CMake ≥3.24、Ninja、Qt 6.8.x 的 MSVC 版、OpenSSL Crypto、Veyra 对应的 FFmpeg 开发前缀（含 avfilter）、NGX 和 NVIDIA Optical Flow SDK。启用 FSR 时使用完整的 FidelityFX `Kits/FidelityFX` 源码树。上面的独立测试只下载两个子模块的头文件。下例关闭与 HDMI 测试无关的 Dolby Vision 解析和三个串流来源。变量指向该开发环境中的实际依赖位置，依赖与发行运行组件的来源见上游记录。[应用的 CMake 配置](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/CMakeLists.txt) · [发行版对应源码](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.3-sources)
++
++```powershell
++$cfg = @(
++  '-DVEYRA_BUILD_QML_UI=ON', '-DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON',
++  '-DVEYRA_ENABLE_LIBDOVI=OFF', '-DVEYRA_ENABLE_REMOTEPLAY=OFF',
++  '-DVEYRA_ENABLE_MOONLIGHT=OFF', '-DVEYRA_ENABLE_XBOX=OFF',
++  "-DCMAKE_PREFIX_PATH=$env:QT_MSVC_ROOT", "-DOPENSSL_ROOT_DIR=$env:OPENSSL_ROOT_DIR",
++  "-DVEYRA_FFMPEG_ROOT=$env:FFMPEG_VEYRA_ROOT", "-DVEYRA_DLSS_SDK_ROOT=$env:DLSS_SDK_ROOT",
++  "-DVEYRA_NVOF_SDK_ROOT=$env:NVOF_SDK_ROOT", "-DVEYRA_FIDELITYFX2_ROOT=$env:FIDELITYFX_ROOT"
++)
++cmake --preset x64-release -B out/aux-app @cfg
++cmake --build out/aux-app --target veyra_qml_ui --parallel 2
++```
++
++运行图形应用需齐备 Qt 插件、构建生成的着色器、FFmpeg DLL 和所选后端的运行组件，可在独立的开发运行目录中按发行包的布局放置。此次执行上游完整构建入口时，工具报告缺少 Visual Studio 2022 VC 工具，因此交付包中的 EXE 是验证程序。完整应用的编译、启动和采集预览仍待具备依赖的环境复验。
++
++## 逐帧接入和回退
++
++1. 受控生产者在一帧内生成画面、运动和深度。测试渲染器将帧号同时写入颜色图块和回读记录，三个 staging 槽轮换。拷贝完成后用事件查询和非阻塞 Map 读回，槽忙时舍弃本次导出。按 GPU 提供的行距分别取运动、深度及亮度。实时模式把已完成的网格放入三项有界队列，独立线程向发送进程交接，发送进程随即发出 UDP。生产者可复用 `bridge.transmit(sock, address, frame, packed_grid)`。PS5 商业游戏上的连续生产者仍缺少能提供这三个同步输出的接口。
++2. 接收端只接受指定发送方 IPv4 的 UDP 包。按会话和帧号重组，校验语义、分片长度及整帧 CRC。数据发布到 Windows 同一登录会话的四槽共享内存。配对采用从当前和前一张**实际送入插帧图的采集画面**读出的帧码。源时钟和 PC 时钟相互独立。UDP 提前到达可以缓存。数据晚于本帧决策时直接走回退。
++3. 把 `VEYRA_AUX_GUIDANCE=1` 设在新启动的测试应用进程，选择采集预览、P010、自动内容去重、插帧运动源“光流”或适用的“自动”。有效标记进入 Veyra 原有的 `ContentDedup`。使用 FSR 3.1 时选 2×。使用 ANR 时，只有已装运行组件报告支持两个生成帧，3× 才能作为 40→120 的候选。DLSS-G 同样遵守设备能力查询。NVIDIA VFG 保留原有图像输入。[上游后端选择与倍率检查](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/EnhanceGraph.cpp) · [NVIDIA DLSS 硬件功能表](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
++4. 仅对连续、同会话、尺寸吻合的图像对，把压紧网格上传 GPU。计算着色器展开成工作画面 RG16F 运动和 R32F 深度。图像本身仍沿 Veyra 的颜色管线进入 FG。首帧、复位、缺包、破损图块、过期、旧会话、镜头切换、GPU 槽仍在使用等情况保留原有的光流和深度输入。外部数据与原有输入切换时重新建立一帧历史。日志中的 `aux-guidance` 记录切换和对应帧。
++5. GPU 上传使用每个槽自己的提交 fence。渲染线程尝试共享内存锁与 GPU 槽时均不等候。原型保持原有光流计算处于可用状态，便于逐帧回退，因此外部数据生效也仍有光流计算成本。
++
++默认收发地址是本机回环。两机有线测试时，在 PC 上指定本机网卡地址和发送方地址，发送端指向同一个端口。例如开发机使用 192.168.1.40、受控生产者使用 192.168.1.30 时，在两台设备上分别运行下列命令。第二条的文件来自带有相同帧号画面的同一次录制。长序列按源帧顺序列出。原始主机 HDMI 画面中没有示例帧码时，PC 使用原有光流。
++
++```powershell
++py -3 -B .\bridge.py receive --bind 192.168.1.40 --peer 192.168.1.30 --port 45941
++py -3 -B .\bridge.py replay --to 192.168.1.40 --port 45941 1.vga 2.vga 3.vga
++```
++
++要在第二台 Windows 机器从自有 GPU 测试场景实时发包，运行 `py -3 -B .\bridge.py send-owned --work .\work --to 192.168.1.40`。命令在 GPU 回读完成时发送 12 帧，并将同次渲染的 P010 原图和帧号保存在工作目录。该示例离屏渲染，可用来单独排查网络段。实际采集配对还要求视频源输出同一次渲染的画面与标记。
++
++普通的 PS5 HDMI 画面也有可直接使用的替代路径。用上游 Veyra 打开 4K Pro，核对实际协商的 2560×1440、120 Hz、P010 和 PQ，开启自动内容去重，再选择 RTX 上可用的 NVIDIA VFG 和界面提供的 3× 倍率。用视频统计分别观察独立源帧率、生成数和实际呈现率。这条路径用图像估算运动，能够与原生数据原型分开做画质、HUD 和输入延迟对比。[Veyra NVIDIA 构建](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.3) · [VFG 格式与倍率门控](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/VfgBackend.cpp)
++
++## 数据协议 v1
++
++| 字段 | 约定 |
++| --- | --- |
++| 报头 | 60 字节，网络大端。`!4sBBHIIIQ6HffI` 后接 `!IHH`。依次为魔数 VGA1、版本 1、标志、报头长度、会话 ID、B 帧号、A 帧号、源单调时钟微秒、渲染/显示/网格三对宽高、源近平面米数、垂直视场弧度、载荷长、CRC32、分片号、分片数。 |
++| 帧标识 | 会话使用新的非零 32 位 ID。帧号从 1 开始，连续有效对须 A=B−1。重启、计数回卷时换新会话。标志 bit 0 表示镜头切换，bit 1 表示运动或深度陈旧，带这些标志的帧跳过外部引导。 |
++| 运动和深度 | 从上到下逐行，每格小端 `<hhH` 共 6 字节。前两项是有符号位移乘 16，原点在左上，右和下为正，从 B 指向 A，以渲染像素计量，约定已去除投影抖动、含摄像机运动。最后一项为无限远反向 Z 乘 65535，0 代表无穷远。采样为全视口，无裁切、旋转和信箱黑边。本原型支持最大 320×180 网格，低分辨率前景轮廓会损失细节。 |
++| 坐标换算 | 网格单元取像素中心的最近样本。X、Y 位移分别乘工作宽/渲染宽、工作高/渲染高。设源近平面 n，反向深度 d，供后端的普通 Z 为 `clamp((1000/999.9) × (1 − 0.1 × d/n), 0, 1)`，对应 Veyra 的 0.1–1000 米投影。远景深度量化及截断会影响遮挡质量。传入垂直视场。视图基底沿用 Veyra 的虚拟相机。DLSS-G 的运动符号与归一化在其消费端沿用上游换算。 |
++| 分片与失效 | 每片最多 1140 字节载荷，单个 UDP 数据报不超过 1200 字节。CRC32 覆盖固定元数据和整个原始网格。重复及乱序分片可恢复。最多并行重组四帧，重组期限 50 ms。PC 自接收完成并发布起超过 100 ms 的条目失效，读侧不等网络。这是缓存淘汰期限。未传 HUD 遮罩、真实摄像机姿态、每像素可信度或透明层运动。 |
++| 光学帧码 | 原显示分辨率左上 192×8 像素，48×2 个 4×4 格，12 字节，高位先。前 10 字节是 VG、会话号和帧号（大端），最后是 CRC16-CCITT，初始值 0xffff。P010 的低、高亮度码值为 100/900。相同源帧的每个 HDMI 重复画面保留同一码。采集缩放、裁切或识别失败时回退。这个可见小块属于受控测试画面。 |
++
++## 复用已经持有的上游诊断文件
++
++v0.8 的 `mvview.comp` 把渲染网格每两个 texel 取一个，得到 **1280×720 个小端 float4**，各分量是 dx、dy、反向深度和亮度。裸文件长 **14,745,600 字节**。转换器读取本地文件，按网格中心抽样，保存原渲染像素单位。上游的短录制序号、诊断亮度和 HDMI 帧号之间缺少直接对应关系。只有已知 A/B 帧身份、源时间和真实垂直 FOV 的录制，才能用作物理链路配对。合成实验可以使用明确指定的测试元数据。[上游写入布局](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/native/m3b3/mvview.comp) · [上游文件读取实现](https://github.com/Swordpdf/ps5-mvfg/blob/v0.8/native/tools/fetch_mvview.py)
++
++```powershell
++py -3 -B .\bridge.py convert-mvview scene.bin frame.vga --stream 17 --frame 42 --previous 41 --source-us 1050000 --fov-y 1.05
++```
++
++命令里的身份、时间和视场为格式示例。离线单元测试使用按上游序列化布局制作的已知样本，尚无用户游戏实拍的 .bin 文件。
++
++## 测试结果与带宽
++
++| 检查 | 本次结果 |
++| --- | --- |
++| 原型工具构建 | 三个 Windows x64 EXE 均从补丁所含源码构建。独立工具使用本地 LLVM-MinGW。协议和测试使用 Python 3.14.8。 |
++| GPU 回读与视频节奏 | D3D11 WARP 生成 12 帧，三槽异步回读取得 12 帧。另在渲染过程中实时发出 12 个网格，UDP 接收端发布 12 个，逐一核对会话、源时间和网格内容。36 个模拟 HDMI 时隙经过 Veyra 原有 ContentDedup 后保留 12 张不同原帧。 |
++| 网络与配对 | 8 组协议/离线格式测试通过。15 次采集决策覆盖首帧、乱序、重复、丢包、坏 CRC、源标记损坏、过期、会话、尺寸、GPU 槽占用、镜头切换与恢复。3 次匹配分别在 4 个像素位置核对了运动和几何深度。拒用外部数据的判定已实测。完整图形应用切回 NVOF 的实际画面仍需联调。 |
++| 真实 FSR 后端 | RTX 3060 Laptop，768×432 工作纹理，RGB10/PQ，25 ms 源帧间隔参数。11 次 AMD FSR 3.1.6 调用，暖机后 9 次前景中心均命中中点。例如 A=366.5、B=360.5，生成中心=363.5 像素。单物体几何一致性不代表复杂游戏画质。 |
++| UDP 回环 | 发送、接收分属两个 Python 进程，按 40 FPS 各发 120 帧。160×90 和 320×180 均完整发布 120 帧。发送前到 PC 共享内存发布完成的中位数分别为 1.308 和 3.976 ms，第 95 百分位分别为 1.572 和 4.493 ms。这个区间只覆盖本机发送、重组和发布。 |
++| 带宽 | 40 FPS 下，160×90 每帧 86,400 字节、27.648 Mbit/s。320×180 每帧 345,600 字节、110.592 Mbit/s，另计协议开销。原生全分辨率 RG16F 与 R32F 合计约 **9.44 Gbit/s**，超过千兆有线链路，减采样应在生产端完成。 |
++
++40 个原帧/秒之间相隔 25 ms。利用 A/B 插出的两个正确时相应位于约 8.33 ms 和 16.67 ms。本原型保留后端自身的倍率能力。FSR 3.1 在该版 Veyra 每对只生成一帧，即 40→80。ANR 的 3× 入口已接线。本次未运行其模型，也未测 RTX 4090，也没有 120 个物理呈现帧的记录。使用 A/B 双帧插值须等 B 到达。不能把 120 Hz 的 8.33 ms 刷新间隔作为操控延迟。[FSR 每对输出数](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/gfx/FsrFgPresenter.cpp#L219-L239) · [ANR 能力查询](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.3/src/pipeline/EnhanceGraph.cpp#L2289-L2297)
++
++## 实机验收尚缺什么
++
++- **生产者。** 需要能在同一渲染提交上取得自有或获授权的运动/深度纹理、源视口、坐标与抖动约定、相机定义和最终画面帧码的接口。公开短录制可以检验格式。用户这套 Slim/GTA VI 的持续非阻塞导出、GPU 开销和原生 40 FPS 稳定性均待实测。
++- **采集与配对。** 用 4K Pro 的实际媒体类型确认 P010、2560×1440@120、PQ/BT.2020，分别统计 HDMI 时隙、不同画面、命中帧对及过期/丢包。检验静止画面、掉帧、动态分辨率、菜单和切镜。独立观察标记经过采集卡仍可读。
++- **插帧与显示。** 在隔离构建的 Veyra 和 RTX 4090 上，分别测 2×、运行组件允许的 3×、拔掉辅助通道后的原有光流。用 HUD、遮挡边缘与明暗交界比较结果。报告实际呈现帧率、源到呈现延迟和输入到光子的测量值。当前 UDP 回环及后端像素数据均不包含物理链路延迟。
+diff --git a/tools/aux_guidance/bench.py b/tools/aux_guidance/bench.py
+new file mode 100644
+index 0000000..7e14be3
+--- /dev/null
++++ b/tools/aux_guidance/bench.py
+@@ -0,0 +1,71 @@
++"""Measure one-way host-loopback UDP reassembly/publication at 40 source fps."""
++import argparse
++import multiprocessing as mp
++import os
++import secrets
++import socket
++import statistics
++import time
++
++from bridge import Assembler, CELL, Frame, Mailbox, packets
++
++
++def listener(pipe, channel, count):
++    assembler=Assembler()
++    box=Mailbox(channel)
++    stamps={}
++    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as rx:
++        rx.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,2*1024*1024)
++        rx.bind(("127.0.0.1",0));rx.settimeout(.1)
++        pipe.send(rx.getsockname())
++        finish=time.monotonic()+count/40+1
++        while len(stamps)<count and time.monotonic()<finish:
++            try: packet=rx.recvfrom(65535)[0]
++            except socket.timeout: continue
++            item=assembler.ingest(packet)
++            if item and box.publish(*item):
++                # perf_counter_ns uses a common monotonic clock on Windows.
++                stamps[item[0].frame]=time.perf_counter_ns()
++    pipe.send((stamps,assembler.rejected,assembler.expired,box.busy))
++    box.close();pipe.close()
++
++
++def run(width,height,count):
++    session=secrets.randbits(32) or 1
++    raw=CELL.pack(-16,8,3277)*(width*height)
++    # The absolute source clock is informational. Timing below uses one PC only.
++    parent,child=mp.Pipe()
++    worker=mp.Process(target=listener,args=(child,rf"Local\VeyraAuxV1.Bench.{os.getpid()}",count))
++    worker.start();child.close()
++    try:
++        if not parent.poll(8): raise RuntimeError("receiver did not initialize")
++        address=parent.recv();sent={}
++        start=time.perf_counter()
++        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as tx:
++            for n in range(1,count+1):
++                delay=start+(n-1)/40-time.perf_counter()
++                if delay>0: time.sleep(delay)
++                sent[n]=time.perf_counter_ns()
++                frame=Frame(session,n,n-1,sent[n]//1000,2560,1440,2560,1440,width,height,.05,1.05)
++                for packet in packets(frame,raw): tx.sendto(packet,address)
++        if not parent.poll(3):raise RuntimeError("receiver did not finish")
++        received,rejected,expired,busy=parent.recv()
++        worker.join(3)
++        if not received or worker.exitcode!=0:raise RuntimeError("no usable result")
++        latencies=sorted((value-sent[n])/1e6 for n,value in received.items())
++        p95=latencies[(95*len(latencies)+99)//100-1]
++        print(f"{width}x{height} @ 40 fps: sent={count} published={len(received)} "
++              f"p50_ms={statistics.median(latencies):.3f} p95_ms={p95:.3f} "
++              f"rejected={rejected} expired={expired} mailbox_busy={busy}")
++        return len(received)==count
++    finally:
++        if worker.is_alive():worker.terminate();worker.join()
++        parent.close()
++
++
++if __name__=="__main__":
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--grid",choices=["160x90","320x180"],default="160x90")
++    p.add_argument("--frames",type=int,choices=range(2,2401),metavar="2..2400",default=120)
++    a=p.parse_args();w,h=map(int,a.grid.split("x"))
++    raise SystemExit(0 if run(w,h,a.frames) else 1)
+diff --git a/tools/aux_guidance/bridge.py b/tools/aux_guidance/bridge.py
+new file mode 100644
+index 0000000..42babf8
+--- /dev/null
++++ b/tools/aux_guidance/bridge.py
+@@ -0,0 +1,356 @@
++"""Veyra auxiliary frame protocol v1. Python 3.10+, standard library only."""
++import argparse
++import binascii
++import ctypes
++import math
++import mmap
++import os
++from pathlib import Path
++import socket
++import struct
++import subprocess
++import tempfile
++import time
++import zlib
++from dataclasses import dataclass
++
++META = struct.Struct("!4sBBHIIIQ6HffI")
++PART = struct.Struct("!IHH")
++HEADER = META.size + PART.size
++CHUNK = 1140                 # a multiple of six; UDP payload is 1200 bytes
++CELL = struct.Struct("<hhH")  # +X right, +Y down; B -> A in render pixels x16
++ENTRY = struct.Struct("<4sIIIQ6HffQIII")
++SLOTS = 4
++MAX_W, MAX_H = 320, 180
++SLOT_BYTES = ENTRY.size + MAX_W * MAX_H * CELL.size
++ASSEMBLY_S = 0.050
++CHANNEL = r"Local\VeyraAuxV1"
++assert HEADER == 60 and ENTRY.size == 64
++
++
++@dataclass(frozen=True)
++class Frame:
++    stream: int
++    frame: int
++    previous: int
++    source_us: int
++    render_w: int
++    render_h: int
++    display_w: int
++    display_h: int
++    grid_w: int
++    grid_h: int
++    near_m: float
++    fov_y: float
++    flags: int = 0
++
++    @property
++    def size(self):
++        return self.grid_w*self.grid_h*CELL.size
++
++    def valid(self):
++        return (0 < self.stream <= 0xffffffff and 0 < self.frame <= 0xffffffff
++                and self.previous == self.frame-1 and 0 < self.source_us < 2**64
++                and self.flags in (0, 1, 2, 3)
++                and 0 < self.grid_w <= min(self.render_w, MAX_W)
++                and 0 < self.grid_h <= min(self.render_h, MAX_H)
++                and max(self.render_w, self.render_h, self.display_w, self.display_h) <= 8192
++                and self.display_w >= 192 and self.display_h >= 8
++                and self.render_w * self.display_h == self.render_h * self.display_w
++                and .001 <= self.near_m <= 10 and .1 <= self.fov_y <= 3.1)
++
++    def metadata(self):
++        if not self.valid():
++            raise ValueError("Unsupported frame geometry, identity, projection or flags")
++        return META.pack(b"VGA1", 1, self.flags, HEADER, self.stream, self.frame,
++                         self.previous, self.source_us, self.render_w, self.render_h,
++                         self.display_w, self.display_h, self.grid_w, self.grid_h,
++                         self.near_m, self.fov_y, self.size)
++
++    @classmethod
++    def parse(cls, data):
++        magic, version, flags, header, *values, size = META.unpack_from(data)
++        if (magic, version, header) != (b"VGA1", 1, HEADER):
++            raise ValueError("Unknown wire layout")
++        frame = cls(*values, flags)
++        if not frame.valid() or size != frame.size:
++            raise ValueError("Inconsistent metadata")
++        return frame
++
++
++def packets(frame, payload):
++    meta = frame.metadata()
++    if len(payload) != frame.size:
++        raise ValueError("Grid length mismatch")
++    crc = zlib.crc32(payload, zlib.crc32(meta))
++    count = (len(payload) + CHUNK-1)//CHUNK
++    for i in range(count):
++        yield meta + PART.pack(crc, i, count) + payload[i*CHUNK:(i+1)*CHUNK]
++
++
++class Assembler:
++    def __init__(self):
++        self.pending = {}
++        self.finished = {}
++        self.rejected = 0
++        self.expired = 0
++
++    def retire(self, key, now):
++        self.finished[key] = now
++        if len(self.finished) > 64:
++            del self.finished[next(iter(self.finished))]
++
++    def ingest(self, packet, now=None):
++        now = time.monotonic() if now is None else now
++        for key, item in list(self.pending.items()):
++            if now-item[0] > ASSEMBLY_S:
++                del self.pending[key]
++                self.retire(key, now)
++                self.expired += 1
++        for key, when in list(self.finished.items()):
++            if now-when > .25:
++                del self.finished[key]
++        if len(packet) <= HEADER or len(packet) > HEADER+CHUNK:
++            self.rejected += 1
++            return None
++        try:
++            frame = Frame.parse(packet)
++        except (ValueError, struct.error):
++            self.rejected += 1
++            return None
++        crc, index, count = PART.unpack_from(packet, META.size)
++        key = (frame.stream, frame.frame)
++        if key in self.finished:
++            return None
++        expected = (frame.size + CHUNK-1)//CHUNK
++        body = memoryview(packet)[HEADER:]
++        if count != expected or index >= count or len(body) != min(CHUNK,frame.size-index*CHUNK):
++            self.rejected += 1
++            return None
++        meta = packet[:META.size]
++        if key not in self.pending:
++            if len(self.pending) == SLOTS:
++                oldest = next(iter(self.pending))
++                del self.pending[oldest]
++                self.retire(oldest, now)
++                self.expired += 1
++            self.pending[key] = (now, meta, crc, bytearray(frame.size), set())
++        _, stored_meta, check, buf, seen = self.pending[key]
++        offset = index*CHUNK
++        if check != crc or stored_meta != meta or (index in seen and body != buf[offset:offset+len(body)]):
++            del self.pending[key]
++            self.retire(key, now)
++            self.rejected += 1
++            return None
++        buf[offset:offset+len(body)] = body
++        seen.add(index)
++        if len(seen) != count:
++            return None
++        del self.pending[key]
++        self.retire(key, now)
++        if zlib.crc32(buf,zlib.crc32(meta)) != crc:
++            self.rejected += 1
++            return None
++        return frame, buf
++
++
++class Mailbox:
++    def __init__(self, channel=CHANNEL):
++        if os.name != "nt":
++            raise OSError("Veyra shared memory requires Windows")
++        from ctypes import wintypes as w
++        self.win = ctypes.WinDLL("kernel32", use_last_error=True)
++        for name, args, ret in [
++            ("CreateMutexW",[w.LPVOID,w.BOOL,w.LPCWSTR],w.HANDLE),
++            ("ReleaseMutex",[w.HANDLE],w.BOOL),("WaitForSingleObject",[w.HANDLE,w.DWORD],w.DWORD),
++            ("CloseHandle",[w.HANDLE],w.BOOL),("GetTickCount64",[],ctypes.c_uint64)]:
++            api = getattr(self.win,name)
++            api.argtypes, api.restype = args, ret
++        self.lock = self.win.CreateMutexW(None,False,channel+".Lock")
++        if not self.lock:
++            raise ctypes.WinError(ctypes.get_last_error())
++        self.mem = mmap.mmap(-1, SLOTS*SLOT_BYTES, tagname=channel+".Frames")
++        self.published = self.busy = 0
++        self.latest = [None]*SLOTS
++
++    def publish(self, f, data):
++        slot = f.frame % SLOTS
++        last = self.latest[slot]
++        if last and last[0]==f.stream and f.frame<=last[1]:
++            return False
++        if len(data) != f.size or not f.valid():
++            return False
++        now = self.win.GetTickCount64()
++        entry = ENTRY.pack(b"VGM1", f.stream, f.frame, f.previous, f.source_us,
++                           f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
++                           f.near_m,f.fov_y,now,f.flags,len(data),0)
++        lockstate = self.win.WaitForSingleObject(self.lock,0)
++        if lockstate not in (0,0x80):
++            self.busy += 1
++            return False
++        try:
++            start = slot*SLOT_BYTES
++            self.mem[start+ENTRY.size:start+ENTRY.size+len(data)] = data
++            self.mem[start:start+ENTRY.size] = entry
++            self.latest[slot] = f.stream, f.frame
++            self.published += 1
++        finally:
++            self.win.ReleaseMutex(self.lock)
++        return True
++
++    def close(self):
++        self.mem.close()
++        self.win.CloseHandle(self.lock)
++
++
++def marker_bytes(stream, frame):
++    data = struct.pack("!2sII", b"VG", stream, frame)
++    return data + struct.pack("!H",binascii.crc_hqx(data,0xffff))
++
++
++def paint_marker(luma, stride, stream, frame, p010):
++    bits = marker_bytes(stream,frame)
++    for bit in range(96):
++        high = bits[bit//8] & (1 << (7-bit%8))
++        pixel = struct.pack("<H",(900 if high else 100)<<6) if p010 else bytes([225 if high else 25])
++        x = (bit%48)*4*len(pixel)
++        for y in range((bit//48)*4,(bit//48+1)*4):
++            luma[y*stride+x:y*stride+x+4*len(pixel)] = pixel*4
++
++
++def read_record(path):
++    with Path(path).open("rb") as source:
++        frame = Frame.parse(source.read(META.size))
++        data = source.read(frame.size+1)
++        if len(data)!=frame.size:
++            raise ValueError("Offline record length mismatch")
++        return frame,data
++
++
++def transmit(sock, address, frame, data):
++    for datagram in packets(frame,data):
++        sock.sendto(datagram,address)
++
++
++def replay(args):
++    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
++        start = time.monotonic()
++        origin = None
++        for path in args.records:
++            frame,data=read_record(path)
++            if origin is None:
++                origin=frame.source_us
++            delay = start+(frame.source_us-origin)/1e6-time.monotonic()
++            if delay>0:
++                time.sleep(delay)
++            transmit(sock,(args.to,args.port),frame,data)
++    print(f"Sent {len(args.records)} sideband frames")
++
++
++def stream_owned(producer, parent, address):
++    parent.mkdir(parents=True,exist_ok=True)
++    folder=Path(tempfile.mkdtemp(prefix="owned-live-",dir=parent)).resolve()
++    preamble=struct.Struct("<4sIIQ")
++    sent=0
++    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as tx, subprocess.Popen(
++            [producer.resolve(),folder,"--pipe"],stdout=subprocess.PIPE) as child:
++        try:
++            while True:
++                stamp=child.stdout.read(preamble.size)
++                if not stamp: break
++                magic,stream,frame,source_us=preamble.unpack(stamp)
++                if magic!=b"OGF1": raise ValueError("Unknown owned-renderer record")
++                meta=Frame(stream,frame,frame-1,source_us,192,108,384,216,64,36,.05,1.05)
++                payload=child.stdout.read(meta.size)
++                transmit(tx,address,meta,payload)
++                sent+=1
++            if child.wait(timeout=10)!=0: raise RuntimeError("owned renderer failed")
++        finally:
++            if child.poll() is None: child.kill()
++    return sent,folder
++
++
++def send_owned(args):
++    count,folder=stream_owned(args.producer,args.work,(args.to,args.port))
++    print(f"Sent {count} completed GPU grids live; matching source pictures: {folder}")
++
++
++def receive_one(sock, allowed_peer, assembler, box):
++    packet, peer = sock.recvfrom(65535)
++    if peer[0] != allowed_peer:
++        return False
++    result = assembler.ingest(packet)
++    return bool(result and box.publish(*result))
++
++
++def receive(args):
++    assembler, box = Assembler(), Mailbox()
++    try:
++        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
++            sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,2*1024*1024)
++            sock.bind((args.bind,args.port))
++            print(f"Receiving {sock.getsockname()} from {args.peer}; Ctrl+C stops",flush=True)
++            while True:
++                receive_one(sock,args.peer,assembler,box)
++    except KeyboardInterrupt:
++        pass
++    finally:
++        print(f"published={box.published} busy={box.busy} expired={assembler.expired} rejected={assembler.rejected}")
++        box.close()
++
++
++def convert_dump(a):
++    # mvview.comp v0.8: 1280x720 float4, decimated from 2560x1440.
++    # Identity, FOV and time cannot be recovered from this headerless array.
++    if a.dump.stat().st_size != 1280*720*16:
++        raise ValueError("mvview v0.8 requires exactly 14745600 bytes")
++    f=Frame(a.stream,a.frame,a.previous,a.source_us,2560,1440,2560,1440,
++            a.grid_width,a.grid_height,.05,a.fov_y,a.flags)
++    header=f.metadata()
++    raw=a.dump.read_bytes()
++    out=bytearray(f.size)
++    for gy in range(f.grid_h):
++        y=(2*gy+1)*720//(2*f.grid_h)
++        for gx in range(f.grid_w):
++            x=(2*gx+1)*1280//(2*f.grid_w)
++            dx,dy,z=struct.unpack_from("<fff",raw,(y*1280+x)*16)
++            if not all(math.isfinite(v) for v in (dx,dy,z)) or not 0<=z<=1 or not all(-32768<=round(v*16)<=32767 for v in (dx,dy)):
++                raise ValueError(f"Unrepresentable source vector/depth at ({x},{y})")
++            CELL.pack_into(out,(gy*f.grid_w+gx)*6,round(dx*16),round(dy*16),round(z*65535))
++    a.out.write_bytes(header+out)
++    print(f"{a.out}: {f.grid_w}x{f.grid_h} cells for offline replay")
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    s=p.add_subparsers(required=True)
++    r=s.add_parser("receive",help="Windows UDP receiver for the patched Veyra")
++    r.add_argument("--bind",default="127.0.0.1")
++    r.add_argument("--peer",default="127.0.0.1",help="exact sender IPv4 address")
++    r.add_argument("--port",type=int,default=45941)
++    r.set_defaults(run=receive)
++    r=s.add_parser("replay",help="send offline records to a receiver in source-time order")
++    r.add_argument("records",nargs="+")
++    r.add_argument("--to",default="127.0.0.1")
++    r.add_argument("--port",type=int,default=45941)
++    r.set_defaults(run=replay)
++    r=s.add_parser("send-owned",help="stream completed GPU readbacks live from the included renderer")
++    r.add_argument("--producer",type=Path,default=Path(__file__).with_name("owned_capture.exe"))
++    r.add_argument("--work",type=Path,required=True)
++    r.add_argument("--to",default="127.0.0.1")
++    r.add_argument("--port",type=int,default=45941)
++    r.set_defaults(run=send_owned)
++    r=s.add_parser("convert-mvview",help="convert a local v0.8 float4 dump with known provenance")
++    r.add_argument("dump",type=Path); r.add_argument("out",type=Path)
++    for key in ("stream","frame","previous","source-us"):
++        r.add_argument("--"+key,type=int,required=True)
++    r.add_argument("--fov-y",type=float,required=True,help="known vertical field of view in radians")
++    r.add_argument("--flags",type=int,choices=range(4),default=0)
++    r.add_argument("--grid-width",type=int,default=160); r.add_argument("--grid-height",type=int,default=90)
++    r.set_defaults(run=convert_dump)
++    args=p.parse_args()
++    args.run(args)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/aux_guidance/demo.py b/tools/aux_guidance/demo.py
+new file mode 100644
+index 0000000..0dfe415
+--- /dev/null
++++ b/tools/aux_guidance/demo.py
+@@ -0,0 +1,149 @@
++"""Replay an owned two-layer scene across real loopback UDP and D3D12 WARP."""
++import argparse
++import csv
++import concurrent.futures
++from dataclasses import replace
++import os
++from pathlib import Path
++import socket
++import subprocess
++import time
++import zlib
++
++from bridge import Assembler, Frame, Mailbox, packets, receive_one, stream_owned
++
++
++def test_live_source(directory,binary):
++    received={}
++    class ObservedMailbox(Mailbox):
++        def publish(self,frame,data):
++            if not super().publish(frame,data):return False
++            received[frame.frame]=(frame,zlib.crc32(data))
++            return True
++    box=ObservedMailbox(rf"Local\VeyraAuxV1.LiveTest.{os.getpid()}")
++    try:
++        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as rx, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
++            rx.bind(("127.0.0.1",0));rx.settimeout(.2)
++            assembly=Assembler()
++            source=pool.submit(stream_owned,binary/"owned_capture.exe",directory,rx.getsockname())
++            deadline=time.monotonic()+15
++            while len(received)<12 and time.monotonic()<deadline:
++                try: receive_one(rx,"127.0.0.1",assembly,box)
++                except socket.timeout:
++                    if source.done():break
++            sent,folder=source.result(timeout=5)
++        with (folder/"frames.csv").open() as file:
++            manifest=list(csv.DictReader(file))
++        if len(manifest)!=12 or sorted(received)!=list(range(1,13)) or sent!=12:
++            raise RuntimeError(f"live chain incomplete: sent={sent} published={len(received)}")
++        for row in manifest:
++            n=int(row["frame"]);f,crc=received[n]
++            if (f.stream!=int(row["stream"]) or f.source_us!=int(row["source_us"])
++                    or crc!=zlib.crc32((folder/f"{n}.cells").read_bytes())):
++                raise RuntimeError("live network data disagrees with its source readback")
++        print(f"PASS live D3D11 readback -> UDP -> mailbox: {sent}/12; source identity, time and grid verified")
++    finally:box.close()
++
++
++def run(args):
++    directory=args.work.resolve()
++    directory.mkdir(parents=True,exist_ok=True)
++    binary=args.bin_dir.resolve()
++    if args.live_source:
++        test_live_source(directory,binary)
++        return
++    # Make a unique run directory; a dropped readback can never pick up an older file.
++    import tempfile
++    directory=Path(tempfile.mkdtemp(prefix="aux-run-",dir=directory))
++    print(f"Fixture: {directory}",flush=True)
++    subprocess.run([binary/"owned_capture.exe",directory],check=True,timeout=20)
++    with (directory/"frames.csv").open() as file:
++        data={int(row["frame"]):row for row in csv.DictReader(file)}
++    if sorted(data)!=list(range(1,13)):
++        raise RuntimeError("Renderer dropped a fixture; this truth test requires twelve source frames")
++    channel=rf"Local\VeyraAuxV1.Test.{os.getpid()}"
++    box=Mailbox(channel)
++    mailbox=Assembler()
++    env=os.environ.copy()
++    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as rx, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as tx:
++        rx.bind(("127.0.0.1",0)); rx.settimeout(2)
++        reader=args.fsr_exe.resolve() if args.fsr_exe else binary/"pc_check.exe"
++        p=subprocess.Popen([reader,directory,channel],stdin=subprocess.PIPE,
++                           stdout=subprocess.PIPE,text=True,env=env)
++        try:
++            ready=p.stdout.readline().strip()
++            if ready!=("READY FSR3" if args.fsr_exe else "READY D3D12 WARP"):
++                raise RuntimeError(f"Receiver GPU failed to initialize: {ready}")
++            print(ready)
++            def deliver(n, mode="all", reverse=False, **overrides):
++                row=data[n]
++                f=Frame(int(row["stream"]),n,n-1,int(row["source_us"]),
++                        192,108,384,216,64,36,.05,1.05)
++                f=replace(f,**overrides)
++                payload=(directory/f"{n}.cells").read_bytes()
++                (directory/f"{n}.vga").write_bytes(f.metadata()+payload)
++                parts=list(packets(f,payload))
++                if reverse: parts.reverse()
++                if mode=="missing": parts.pop()
++                if mode=="corrupt":
++                    altered=bytearray(parts[-1]); altered[-1]^=1; parts[-1]=bytes(altered)
++                published=0
++                for part in parts:
++                    tx.sendto(part,rx.getsockname())
++                    published+=receive_one(rx,"127.0.0.1",mailbox,box)
++                if published!=(mode=="all"):
++                    raise RuntimeError(f"Unexpected reassembly for frame {n}: {published}")
++            count=0
++            def check(n, action, want, reason):
++                nonlocal count
++                p.stdin.write(f"{n} {action}\n");p.stdin.flush()
++                result=p.stdout.readline().strip()
++                prefix="EXTERNAL GPU-values=pass" if want else "FALLBACK"
++                if not result.startswith(prefix):
++                    raise RuntimeError(f"{reason}: wanted {prefix}, received {result}")
++                print(f"  {n:2d}  {result:<35} {reason}")
++                count+=1
++            deliver(1); check(1,"reset",False,"first picture seeds history")
++            if args.fsr_exe:
++                for n in range(2,13):
++                    deliver(n)
++                    check(n,"normal",True,"real FSR 3.1 Prepare/Generate")
++                p.stdin.write("quit\n"); p.stdin.flush()
++                if p.wait(timeout=5)!=0:
++                    raise RuntimeError("FSR probe failed")
++                print("PASS 11 FSR dispatches; 9 midpoint comparisons in RGB10/PQ")
++                return
++            deliver(2,reverse=True); check(2,"normal",True,"reordered UDP; exact adjacent markers")
++            check(2,"normal",False,"second HDMI copy of frame 2")
++            check(2,"normal",False,"third HDMI copy of frame 2")
++            deliver(3,mode="missing"); check(3,"normal",False,"one UDP fragment missing")
++            deliver(4); check(4,"nv12",True,"valid next pair; NV12 marker and P010 identity agree")
++            deliver(5); check(5,"busy",False,"upload slot still owned by GPU")
++            check(5,"damage",False,"ambiguous optical marker")
++            deliver(6); check(6,"normal",False,"previous picture identity is unknown")
++            deliver(7,flags=1); check(7,"normal",False,"scene cut")
++            deliver(8,mode="corrupt"); check(8,"normal",False,"body CRC mismatch")
++            deliver(9); time.sleep(.16); check(9,"normal",False,"arrival expired on the PC clock")
++            deliver(10,display_w=768,display_h=432); check(10,"normal",False,"capture extent disagrees")
++            deliver(11,stream=(int(data[11]["stream"])^2)); check(11,"normal",False,"other session")
++            deliver(12); check(12,"normal",True,"recovery and both depth surfaces")
++            p.stdin.write("quit\n"); p.stdin.flush()
++            if p.wait(timeout=5)!=0:
++                raise RuntimeError("GPU probe failed")
++            print(f"PASS {count} capture decisions; 3 external pairs, each checked at 4 texels for motion and depth")
++        finally:
++            if p.poll() is None:
++                p.kill();p.wait()
++            p.stdin.close();p.stdout.close()
++            box.close()
++
++
++if __name__=="__main__":
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--bin-dir",type=Path,default=Path(__file__).resolve().parent,
++                        help="directory with owned_capture.exe and pc_check.exe")
++    parser.add_argument("--work",required=True,type=Path,help="parent for a new run folder")
++    mode=parser.add_mutually_exclusive_group()
++    mode.add_argument("--fsr-exe",type=Path,help="optional vendor-runtime test executable")
++    mode.add_argument("--live-source",action="store_true",help="publish completed GPU grids during rendering")
++    run(parser.parse_args())
+diff --git a/tools/aux_guidance/fsr_check.h b/tools/aux_guidance/fsr_check.h
+new file mode 100644
+index 0000000..4916895
+--- /dev/null
++++ b/tools/aux_guidance/fsr_check.h
+@@ -0,0 +1,92 @@
++// Optional real-provider test host. Both graph adapters are built from Veyra.
++// All color conversion and waits in this file belong to the truth test only.
++#include "veyra/gfx/FsrFgPresenter.h"
++#include "veyra/Log.h"
++#include <format>
++
++namespace veyra::log {
++void info(const char* tag,const std::string& s){std::cerr<<tag<<" "<<s<<'\n';}
++void warn(const char* tag,const std::string& s){std::cerr<<tag<<" "<<s<<'\n';}
++void error(const char* tag,const std::string& s){std::cerr<<tag<<" "<<s<<'\n';}
++bool verboseFrameLogs(){return false;}
++}
++
++class FsrTest {
++    veyra::gfx::FsrFgPresenter fg_;
++    ComPtr<ID3D12Resource> color_,output_,upload_,read_;
++    bool started_=false;
++    double previousCenter_=0;
++    static constexpr DXGI_FORMAT format=DXGI_FORMAT_R10G10B10A2_UNORM;
++    static constexpr unsigned pitch=W*4;
++    static constexpr uint64_t bytes=uint64_t(pitch)*H;
++    static void transition(ID3D12GraphicsCommandList* list,ID3D12Resource* res,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b) {
++        D3D12_RESOURCE_BARRIER barrier{}; barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        barrier.Transition={res,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,a,b}; list->ResourceBarrier(1,&barrier);
++    }
++    static double center(const uint32_t* rgb) {
++        uint64_t sum=0,count=0;
++        for(unsigned y=H/2-12;y<H/2+12;++y)
++            for(unsigned x=0;x<W;++x) if((rgb[y*W+x]&1023)>525){sum+=x;++count;}
++        return count?double(sum)/count:-10000;
++    }
++public:
++    void open(ID3D12Device* dev) {
++        if(!fg_.initializeIndependent(dev,W,H,format,false))throw std::runtime_error("FSR 3.1 context unavailable");
++        D3D12_HEAP_PROPERTIES hp{}; hp.CreationNodeMask=hp.VisibleNodeMask=1; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=W;desc.Height=H;desc.Format=format;
++        desc.MipLevels=desc.DepthOrArraySize=desc.SampleDesc.Count=1;
++        auto resource=[&](auto& target,D3D12_RESOURCE_STATES initial) {
++            checked(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,initial,nullptr,IID_PPV_ARGS(&target)),"FSR test resource");
++        };
++        resource(color_,D3D12_RESOURCE_STATE_COMMON);
++        desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; resource(output_,D3D12_RESOURCE_STATE_COMMON);
++        desc={};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=bytes;desc.Height=1;
++        desc.MipLevels=desc.DepthOrArraySize=desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        hp.Type=D3D12_HEAP_TYPE_UPLOAD;resource(upload_,D3D12_RESOURCE_STATE_GENERIC_READ);
++        hp.Type=D3D12_HEAP_TYPE_READBACK;resource(read_,D3D12_RESOURCE_STATE_COPY_DEST);
++    }
++    template<class Gpu>
++    void check(Gpu& gpu,aux::Input& input,const std::vector<uint8_t>& frame,unsigned id,unsigned parity) {
++        D3D12_RANGE none{0,0};uint32_t* rgb=nullptr;
++        checked(upload_->Map(0,&none,reinterpret_cast<void**>(&rgb)),"map test color");
++        for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x) {
++            uint16_t y10;std::memcpy(&y10,frame.data()+2*((y/2)*384+x/2),2);
++            const unsigned v=std::clamp((int(y10>>6)-64)*1023/876,0,1023);
++            rgb[y*W+x]=v|(v<<10)|(v<<20)|0xc0000000u;
++        }
++        const double currentCenter=center(rgb);
++        upload_->Unmap(0,nullptr);
++        checked(gpu.allocator->Reset(),"reset FSR allocator");
++        checked(gpu.list->Reset(gpu.allocator.Get(),nullptr),"reset FSR list");
++        auto* list=gpu.list.Get();
++        input.record(list,parity);
++        D3D12_TEXTURE_COPY_LOCATION src{},dst{};
++        src.pResource=upload_.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        src.PlacedFootprint.Footprint={format,W,H,1,pitch};
++        dst.pResource=color_.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        transition(list,color_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
++        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
++        transition(list,color_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
++        if(!fg_.generate(list,color_.Get(),input.motion(),input.depth(),output_.Get(),!started_,25.f,input.fovY()))
++            throw std::runtime_error("FSR Prepare/Generate failed");
++        src.pResource=read_.Get();dst.pResource=output_.Get();
++        transition(list,output_.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
++        list->CopyTextureRegion(&src,0,0,0,&dst,nullptr);
++        transition(list,output_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
++        checked(list->Close(),"FSR close");ID3D12CommandList* lists[]={list};
++        gpu.queue->ExecuteCommandLists(1,lists);checked(gpu.queue->Signal(gpu.fence.Get(),++gpu.value),"FSR signal");
++        checked(gpu.fence->SetEventOnCompletion(gpu.value,gpu.completed),"FSR event");
++        if(WaitForSingleObject(gpu.completed,15000)!=WAIT_OBJECT_0)throw std::runtime_error("FSR GPU timeout");
++        const bool measure=started_ && id>=4;
++        if(measure){
++            uint32_t* read=nullptr;
++            checked(read_->Map(0,nullptr,reinterpret_cast<void**>(&read)),"map FSR output");
++            const double actual=center(read),expected=(currentCenter+previousCenter_)/2;
++            read_->Unmap(0,&none);
++            std::cerr<<"FSR_MIDPOINT frame="<<id<<" A="<<previousCenter_<<" B="<<currentCenter<<" generated="<<actual<<" expected="<<expected<<'\n';
++            if(std::abs(currentCenter-previousCenter_)<5.9 || std::abs(actual-expected)>=2.5)
++                throw std::runtime_error("generated centroid missed midpoint or copied an endpoint");
++        }
++        started_=true;previousCenter_=currentCenter;
++    }
++};
+diff --git a/tools/aux_guidance/owned_capture.cpp b/tools/aux_guidance/owned_capture.cpp
+new file mode 100644
+index 0000000..4a01db2
+--- /dev/null
++++ b/tools/aux_guidance/owned_capture.cpp
+@@ -0,0 +1,234 @@
++// Owned D3D11 renderer. GPU-computed cells and stamped P010 Y are copied
++// into a bounded staging ring; disk writes happen after the rendering run.
++#include <windows.h>
++#include <d3d11.h>
++#include <d3dcompiler.h>
++#include <wrl/client.h>
++#include <array>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <fcntl.h>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <io.h>
++#include <memory>
++#include <mutex>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++using Microsoft::WRL::ComPtr;
++using Clock=std::chrono::steady_clock;
++constexpr unsigned W=384,H=216,GW=64,GH=36;
++static void checked(HRESULT hr,const char* op) {
++    if (FAILED(hr)) throw std::runtime_error(std::string(op)+" HRESULT="+std::to_string(uint32_t(hr)));
++}
++constexpr char shaderText[]=R"(
++cbuffer Params : register(b0) { uint stamp0,stamp1,stamp2,frame; };
++RWTexture2D<int2> mv : register(u0);
++RWTexture2D<uint> z : register(u1);
++RWTexture2D<uint> yplane : register(u2);
++bool objectAt(float2 display) {
++    float2 render=display*0.5;
++    return all(abs(render-float2(96.0-1.5*frame,54.0+0.5*frame))<float2(32,24));
++}
++[numthreads(8,8,1)]
++void main(uint3 id : SV_DispatchThreadID) {
++    if (id.x>=384 || id.y>=216) return;
++    if(id.x<64 && id.y<36) {
++        bool front=objectAt((float2(id.xy)+0.5)*6);
++        mv[id.xy]=front?int2(24,-8):int2(-32,20);
++        z[id.xy]=front?16384:3277;
++    }
++    float2 r=float2(id.xy)*0.5-float2(2,-1.25)*frame;
++    uint tone=objectAt(id.xy)?580:((uint(floor(r.x/6)+floor(r.y/6))&1)?400:200);
++    if (id.x<192 && id.y<8) {
++        uint bit=(id.y/4)*48+id.x/4;
++        uint word=bit<32?stamp0:(bit<64?stamp1:stamp2);
++        tone=((word>>(31-(bit%32)))&1)?900:100;
++    }
++    yplane[id.xy]=tone<<6;
++})";
++struct Plane {
++    ComPtr<ID3D11Texture2D> tex;
++    ComPtr<ID3D11UnorderedAccessView> view;
++};
++struct Slot {
++    ComPtr<ID3D11Texture2D> cpu[3];
++    ComPtr<ID3D11Query> done;
++    uint32_t id=0;
++    uint64_t time=0;
++};
++struct Output {
++    uint32_t id;
++    uint64_t time;
++    std::vector<uint8_t> cells,picture;
++};
++// A slow or closed pipe can stall the worker only. Never take a waiting lock
++// on the rendering thread. A lost record is a hole in the same frame sequence.
++class StreamPipe {
++    struct Record { uint32_t stream,id; uint64_t sourceUs; std::vector<uint8_t> cells; };
++    std::mutex mutex_;
++    std::condition_variable wake_;
++    std::deque<Record> queue_;
++    bool stopping_=false;
++    std::thread worker_;
++    void writeLoop(){
++        for(;;){
++            std::unique_lock lock(mutex_);
++            wake_.wait(lock,[&]{return stopping_||!queue_.empty();});
++            if(queue_.empty())return;
++            Record r=std::move(queue_.front());queue_.pop_front();lock.unlock();
++            if(std::fwrite("OGF1",1,4,stdout)!=4 || std::fwrite(&r.stream,4,1,stdout)!=1 ||
++               std::fwrite(&r.id,4,1,stdout)!=1 || std::fwrite(&r.sourceUs,8,1,stdout)!=1 ||
++               std::fwrite(r.cells.data(),1,r.cells.size(),stdout)!=r.cells.size() || std::fflush(stdout)!=0) return;
++        }
++    }
++public:
++    unsigned dropped=0;
++    StreamPipe(){
++        if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("binary stream unavailable");
++        worker_=std::thread([this]{writeLoop();});
++    }
++    ~StreamPipe(){
++        {std::lock_guard lock(mutex_);stopping_=true;}
++        wake_.notify_one();worker_.join();
++    }
++    void publish(uint32_t stream,const Output& frame){
++        std::unique_lock lock(mutex_,std::try_to_lock);
++        if(!lock || queue_.size()>=3){++dropped;return;}
++        queue_.push_back({stream,frame.id,frame.time,frame.cells});
++        lock.unlock();wake_.notify_one();
++    }
++};
++static std::array<uint32_t,4> stamp(uint32_t stream,uint32_t frame) {
++    uint8_t b[12]={'V','G'};
++    for(unsigned i=0;i<4;++i) {
++        b[2+i]=uint8_t(stream>>(24-i*8)); b[6+i]=uint8_t(frame>>(24-i*8));
++    }
++    uint16_t crc=0xffff;
++    for(unsigned i=0;i<10;++i) {
++        crc^=uint16_t(b[i])<<8;
++        for(unsigned j=0;j<8;++j) crc=uint16_t((crc<<1)^((crc&0x8000)?0x1021:0));
++    }
++    b[10]=uint8_t(crc>>8); b[11]=uint8_t(crc);
++    std::array<uint32_t,4> words{0,0,0,frame};
++    for(unsigned i=0;i<12;++i) words[i/4]|=uint32_t(b[i])<<(24-8*(i%4));
++    return words;
++}
++
++static bool harvest(ID3D11DeviceContext* ctx,Slot& s,std::vector<Output>& out,StreamPipe* stream,uint32_t session) {
++    if (!s.id) return false;
++    HRESULT ready=ctx->GetData(s.done.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
++    if (ready==S_FALSE) return false;
++    checked(ready,"GetData");
++    D3D11_MAPPED_SUBRESOURCE maps[3]{};
++    for (unsigned i=0;i<3;++i) {
++        HRESULT hr=ctx->Map(s.cpu[i].Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&maps[i]);
++        if (FAILED(hr)) {
++            for(unsigned j=0;j<i;++j) ctx->Unmap(s.cpu[j].Get(),0);
++            if(hr==DXGI_ERROR_WAS_STILL_DRAWING) return false;
++            checked(hr,"Map");
++        }
++    }
++    Output result{s.id,s.time,std::vector<uint8_t>(GW*GH*6),std::vector<uint8_t>(W*H*3)};
++    for(unsigned y=0;y<GH;++y) {
++        const auto* m=static_cast<const uint8_t*>(maps[0].pData)+y*maps[0].RowPitch;
++        const auto* z=static_cast<const uint8_t*>(maps[1].pData)+y*maps[1].RowPitch;
++        for(unsigned x=0;x<GW;++x) {
++            auto* dest=result.cells.data()+6*(y*GW+x);
++            std::memcpy(dest,m+4*x,4); std::memcpy(dest+4,z+2*x,2);
++        }
++    }
++    for(unsigned y=0;y<H;++y)
++        std::memcpy(result.picture.data()+2*y*W,static_cast<const uint8_t*>(maps[2].pData)+y*maps[2].RowPitch,2*W);
++    for(unsigned i=2*W*H;i<result.picture.size();i+=2) result.picture[i+1]=128; // P010 neutral 512<<6
++    for (auto& plane:s.cpu) ctx->Unmap(plane.Get(),0);
++    if(stream)stream->publish(session,result);
++    out.push_back(std::move(result)); s.id=0; return true;
++}
++
++int main(int argc,char** argv) try {
++    if(argc!=2 && !(argc==3 && std::string(argv[2])=="--pipe"))
++        throw std::runtime_error("usage: owned_capture.exe output-directory [--pipe]");
++    auto stream=argc==3?std::make_unique<StreamPipe>():nullptr;
++    ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
++    // WARP is explicit so a run never depends on a particular physical GPU.
++    checked(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&ctx),"D3D11 WARP");
++    ComPtr<ID3DBlob> bytecode,errors;
++    HRESULT hr=D3DCompile(shaderText,sizeof(shaderText)-1,"OwnedScene",nullptr,nullptr,"main","cs_5_0",0,0,&bytecode,&errors);
++    if(FAILED(hr) && errors) std::cerr<<static_cast<char*>(errors->GetBufferPointer());
++    checked(hr,"compile scene");
++    ComPtr<ID3D11ComputeShader> shader;
++    checked(dev->CreateComputeShader(bytecode->GetBufferPointer(),bytecode->GetBufferSize(),nullptr,&shader),"scene shader");
++    D3D11_BUFFER_DESC bd{}; bd.ByteWidth=16; bd.Usage=D3D11_USAGE_DEFAULT; bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
++    ComPtr<ID3D11Buffer> constants; checked(dev->CreateBuffer(&bd,nullptr,&constants),"frame constants");
++    std::array<Plane,3> live;
++    std::array<Slot,3> slots;
++    DXGI_FORMAT formats[]={DXGI_FORMAT_R16G16_SINT,DXGI_FORMAT_R16_UINT,DXGI_FORMAT_R16_UINT};
++    for(unsigned i=0;i<3;++i) {
++        D3D11_TEXTURE2D_DESC d{};
++        d.Width=i==2?W:GW; d.Height=i==2?H:GH; d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
++        d.Format=formats[i]; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
++        checked(dev->CreateTexture2D(&d,nullptr,&live[i].tex),"scene texture");
++        checked(dev->CreateUnorderedAccessView(live[i].tex.Get(),nullptr,&live[i].view),"scene UAV");
++        d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
++        for(auto& s:slots) checked(dev->CreateTexture2D(&d,nullptr,&s.cpu[i]),"staging texture");
++    }
++    D3D11_QUERY_DESC query{D3D11_QUERY_EVENT,0};
++    for(auto& s:slots) checked(dev->CreateQuery(&query,&s.done),"event query");
++    ctx->CSSetShader(shader.Get(),nullptr,0); ID3D11Buffer* cb=constants.Get();
++    ctx->CSSetConstantBuffers(0,1,&cb);
++    ID3D11UnorderedAccessView* views[]={live[0].view.Get(),live[1].view.Get(),live[2].view.Get()};
++    ctx->CSSetUnorderedAccessViews(0,3,views,nullptr);
++    const uint32_t session=std::random_device{}()|1u;
++    unsigned dropped=0;
++    std::vector<Output> outputs; outputs.reserve(12);
++    auto start=Clock::now();
++    for(uint32_t id=1;id<=12;++id) {
++        std::this_thread::sleep_until(start+std::chrono::milliseconds((id-1)*25));
++        for(auto& s:slots) harvest(ctx.Get(),s,outputs,stream.get(),session);
++        const auto sourceTime=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
++        const auto words=stamp(session,id);
++        ctx->UpdateSubresource(cb,0,nullptr,words.data(),0,0);
++        ctx->Dispatch((W+7)/8,(H+7)/8,1);
++        Slot* free=nullptr;
++        for(auto& s:slots) if(!s.id) {free=&s;break;}
++        if(free) {
++            free->id=id; free->time=uint64_t(sourceTime);
++            for(unsigned i=0;i<3;++i) ctx->CopyResource(free->cpu[i].Get(),live[i].tex.Get());
++            ctx->End(free->done.Get());
++        } else ++dropped;
++        ctx->Flush(); // submit offscreen work; no fence wait on the renderer
++    }
++    const auto deadline=Clock::now()+std::chrono::seconds(3);
++    while(Clock::now()<deadline) {
++        bool pending=false;
++        for(auto& s:slots) {harvest(ctx.Get(),s,outputs,stream.get(),session); pending|=s.id!=0;}
++        if(!pending) break;
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    std::filesystem::path dir=argv[1]; std::filesystem::create_directories(dir);
++    std::ofstream manifest(dir/"frames.csv");
++    manifest.exceptions(std::ios::badbit|std::ios::failbit);
++    manifest<<"stream,frame,previous,source_us\n";
++    for(auto& f:outputs) {
++        manifest<<session<<','<<f.id<<','<<f.id-1<<','<<f.time<<'\n';
++        auto write=[&](const char* ext,const auto& data) {
++            std::ofstream file(dir/(std::to_string(f.id)+ext),std::ios::binary);
++            file.exceptions(std::ios::badbit|std::ios::failbit);
++            file.write(reinterpret_cast<const char*>(data.data()),data.size());
++        };
++        write(".cells",f.cells); write(".p010",f.picture);
++    }
++    auto& summary=stream?std::cerr:std::cout;
++    summary<<"D3D11 WARP; source=192x108; output=384x216; grid=64x36; harvested="<<outputs.size()<<" ring-full="<<dropped<<" stream-drops="<<(stream?stream->dropped:0)<<"\n";
++    return outputs.size()+dropped==12 ? 0 : 1;
++} catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
+diff --git a/tools/aux_guidance/pc_check.cpp b/tools/aux_guidance/pc_check.cpp
+new file mode 100644
+index 0000000..0e32585
+--- /dev/null
++++ b/tools/aux_guidance/pc_check.cpp
+@@ -0,0 +1,181 @@
++// Exercises the same Input, marker decoder, shader and textures used by the Veyra patch.
++// The probe waits only to inspect its own test results; Input never waits on the network.
++#include "veyra/pipeline/AuxGuidance.h"
++#include "veyra/engine/ContentDedup.h"
++#include <windows.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using Microsoft::WRL::ComPtr;
++namespace aux=veyra::pipeline::aux;
++constexpr UINT W=768,H=432;
++static void checked(HRESULT h,const char* where) {
++    if(FAILED(h)) throw std::runtime_error(std::string(where)+" HRESULT="+std::to_string(uint32_t(h)));
++}
++static void verifyCadence(const std::filesystem::path& dir) {
++    veyra::engine::ContentDedup dedup;
++    unsigned kept=0;
++    for(unsigned id=1;id<=12;++id){
++        std::ifstream f(dir/(std::to_string(id)+".p010"),std::ios::binary);
++        std::vector<uint8_t> rows(384*2*8);
++        if(!f.read(reinterpret_cast<char*>(rows.data()),rows.size()))throw std::runtime_error("cadence fixture missing");
++        auto m=aux::readMarker(rows.data(),768,384,216,true);
++        if(!m || m.frame!=id)throw std::runtime_error("cadence fixture marker invalid");
++        const uint64_t key=uint64_t(m.stream)<<32|m.frame;
++        for(unsigned repeat=0;repeat<3;++repeat){
++            const unsigned sample=(id-1)*3+repeat;
++            const auto choice=dedup.observe(&key,1000000+sample*83333,83333,sample==0,0,0,false,false);
++            if(choice.keep!=(repeat==0))throw std::runtime_error("120 Hz HDMI cadence did not keep exactly one copy");
++            kept+=choice.keep;
++        }
++    }
++    std::cerr<<"Veyra ContentDedup: 36 HDMI samples; "<<kept<<" distinct render frames\n";
++}
++#ifdef AUX_FSR_CHECK
++#include "fsr_check.h"
++#endif
++struct Probe {
++    ComPtr<ID3D12Device> dev;
++    ComPtr<ID3D12CommandQueue> queue;
++    ComPtr<ID3D12CommandAllocator> allocator;
++    ComPtr<ID3D12GraphicsCommandList> list;
++    ComPtr<ID3D12Fence> fence;
++    ComPtr<ID3D12Resource> read[2];
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layouts[2]{};
++    HANDLE completed=nullptr;
++    uint64_t value=0;
++    explicit Probe(aux::Input& input) {
++        ComPtr<IDXGIFactory4> factory; ComPtr<IDXGIAdapter> warp;
++        checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
++#ifdef AUX_FSR_CHECK
++        for (unsigned i=0;;++i) {
++            ComPtr<IDXGIAdapter1> adapter;
++            if(factory->EnumAdapters1(i,&adapter)==DXGI_ERROR_NOT_FOUND)break;
++            DXGI_ADAPTER_DESC1 desc{};
++            if(adapter && SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId==0x10de) {
++                checked(adapter.As(&warp),"select hardware adapter");
++                std::wcerr<<L"FSR test adapter: "<<desc.Description<<std::endl;
++                break;
++            }
++        }
++        if(!warp)throw std::runtime_error("no NVIDIA hardware adapter for the optional FSR test");
++#else
++        checked(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP adapter");
++#endif
++        checked(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev)),"D3D12 WARP");
++        if(!input.initialize(dev.Get(),W,H)) throw std::runtime_error("auxiliary texture/shader initialization failed");
++        D3D12_COMMAND_QUEUE_DESC q{};
++        checked(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"queue");
++        checked(dev->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&allocator)),"allocator");
++        checked(dev->CreateCommandList(0,q.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)),"command list");
++        checked(list->Close(),"initial close");
++        checked(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"fence");
++        completed=CreateEventW(nullptr,FALSE,FALSE,nullptr);
++        if(!completed) throw std::runtime_error("fence event failed");
++        ID3D12Resource* sources[]={input.motion(),input.depth()};
++        for(unsigned i=0;i<2;++i) {
++            auto desc=sources[i]->GetDesc(); UINT64 total=0;
++            dev->GetCopyableFootprints(&desc,0,1,0,&layouts[i],nullptr,nullptr,&total);
++            D3D12_HEAP_PROPERTIES heap{};
++            heap.Type=D3D12_HEAP_TYPE_READBACK; heap.CreationNodeMask=heap.VisibleNodeMask=1;
++            desc={}; desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width=total; desc.Height=1;
++            desc.MipLevels=desc.DepthOrArraySize=desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++            checked(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&read[i])),"readback");
++        }
++    }
++    ~Probe(){if(completed)CloseHandle(completed);}
++    void verify(aux::Input& input,unsigned parity) {
++        checked(allocator->Reset(),"allocator reset");
++        checked(list->Reset(allocator.Get(),nullptr),"list reset");
++        input.record(list.Get(),parity);
++        ID3D12Resource* textures[]={input.motion(),input.depth()};
++        for(unsigned i=0;i<2;++i) {
++            D3D12_RESOURCE_BARRIER b{};
++            b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            b.Transition={textures[i],D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE};
++            list->ResourceBarrier(1,&b);
++            D3D12_TEXTURE_COPY_LOCATION from{},to{};
++            from.pResource=textures[i]; from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            to.pResource=read[i].Get(); to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint=layouts[i];
++            list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
++            std::swap(b.Transition.StateBefore,b.Transition.StateAfter); list->ResourceBarrier(1,&b);
++        }
++        checked(list->Close(),"close"); ID3D12CommandList* lists[]={list.Get()};
++        queue->ExecuteCommandLists(1,lists); checked(queue->Signal(fence.Get(),++value),"signal");
++        input.submitted(parity,fence.Get(),value);
++        checked(fence->SetEventOnCompletion(value,completed),"event");
++        if(WaitForSingleObject(completed,5000)!=WAIT_OBJECT_0) throw std::runtime_error("probe GPU result timed out");
++        for(unsigned i=0;i<2;++i) {
++            uint8_t* mapped=nullptr;
++            checked(read[i]->Map(0,nullptr,reinterpret_cast<void**>(&mapped)),"inspect texture");
++            const auto pitch=layouts[i].Footprint.RowPitch;
++            for(unsigned x:{0u,14u,W/2,W/2+14}) {
++                const auto* cell=mapped+(H/2)*pitch+4*x;
++                bool front=x>=W/2;
++                if(i==0) {
++                    uint16_t bits[2]; std::memcpy(bits,cell,4);
++                    if (bits[0]!=(front?0x4600:0xc800) || bits[1]!=(front?0xc000:0x4500))
++                        throw std::runtime_error("RG16F motion does not match known geometry");
++                } else {
++                    float actual; std::memcpy(&actual,cell,4);
++                    float expected=(1000.f/999.9f)*(1.f-2.f*(front?16384.f:3277.f)/65535.f);
++                    if(!std::isfinite(actual) || std::abs(actual-expected)>0.00001f)
++                        throw std::runtime_error("R32F depth does not match known geometry");
++                }
++            }
++            D3D12_RANGE noWrite{0,0}; read[i]->Unmap(0,&noWrite);
++        }
++    }
++};
++
++int main(int argc,char** argv) try {
++    if(argc!=3) throw std::runtime_error("usage: pc_check.exe fixture-directory ipc-channel");
++    verifyCadence(argv[1]);
++    std::string name=argv[2]; std::wstring wide(name.begin(),name.end());
++    aux::Input input(wide.c_str()); Probe probe(input);
++#ifdef AUX_FSR_CHECK
++    FsrTest fsr;fsr.open(probe.dev.Get());
++    std::cout<<"READY FSR3"<<std::endl;
++#else
++    std::cout<<"READY D3D12 WARP"<<std::endl;
++#endif
++    std::string line;
++    while(std::getline(std::cin,line) && line!="quit") {
++        std::istringstream args(line); unsigned id=0; std::string action;
++        if(!(args>>id>>action) || id<1 || id>12) throw std::runtime_error("invalid fixture request");
++        std::ifstream video(std::filesystem::path(argv[1])/(std::to_string(id)+".p010"),std::ios::binary);
++        std::vector<uint8_t> pixels(384*216*3);
++        if(!video.read(reinterpret_cast<char*>(pixels.data()),pixels.size())) throw std::runtime_error("missing P010 fixture");
++        if(action=="damage") pixels[(2*384+2)*2+1]=120;
++        aux::Marker marker=aux::readMarker(pixels.data(),384*2,384,216,true);
++        if(action=="nv12") {
++            std::vector<uint8_t> y(384*216);
++            for(unsigned n=0;n<y.size();++n) y[n]=pixels[2*n+1];
++            marker=aux::readMarker(y.data(),384,384,216,false);
++        }
++        ComPtr<ID3D12Fence> pending;
++        if(action=="busy"){
++            checked(probe.dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&pending)),"busy fixture fence");
++            input.submitted(id%2,pending.Get(),1);
++        }
++        bool external=input.select(marker,384,216,action=="reset",id%2);
++        if(pending)checked(pending->Signal(1),"release busy fixture");
++        if(external) probe.verify(input,id%2);
++#ifdef AUX_FSR_CHECK
++        if(external)fsr.check(probe,input,pixels,id,id%2);
++#endif
++        std::cout<<(external?"EXTERNAL GPU-values=pass":"FALLBACK")<<" marker="<<marker.frame<<std::endl;
++    }
++    return 0;
++} catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+diff --git a/tools/aux_guidance/test_bridge.py b/tools/aux_guidance/test_bridge.py
+new file mode 100644
+index 0000000..1a4d78d
+--- /dev/null
++++ b/tools/aux_guidance/test_bridge.py
+@@ -0,0 +1,99 @@
++import argparse
++import math
++import os
++from dataclasses import replace
++import struct
++import unittest
++from pathlib import Path
++import tempfile
++
++from bridge import Assembler, CELL, CHUNK, Frame, HEADER, META, PART, SLOT_BYTES, convert_dump, packets, read_record
++
++F=Frame(7,12,11,300000,2560,1440,2560,1440,33,11,.05,1.05)
++DATA=CELL.pack(-37,28,5570)*(F.grid_w*F.grid_h)
++
++
++class ProtocolTests(unittest.TestCase):
++    def test_wire_sizes_and_known_values(self):
++        p=list(packets(F,DATA))
++        self.assertEqual((HEADER,len(p[0]),len(p)),(60,1200,2))
++        self.assertEqual(struct.unpack_from("!I",p[0],8)[0],7)
++        self.assertEqual(struct.unpack_from("<hhH",p[0],HEADER),(-37,28,5570))
++        self.assertEqual(SLOT_BYTES,345664)
++
++    def test_reorder_duplicate_and_crc(self):
++        a=Assembler()
++        first,last=packets(F,DATA)
++        self.assertIsNone(a.ingest(last,1.001))
++        self.assertIsNone(a.ingest(last,1.002))
++        header,result=a.ingest(first,1.003)
++        self.assertEqual(result,DATA)
++        self.assertEqual(header.metadata(),F.metadata())
++        self.assertIsNone(a.ingest(first,1.004))
++
++    def test_bad_crc_and_conflicting_fragment(self):
++        first,last=packets(F,DATA)
++        damaged=bytearray(last); damaged[-1]^=1
++        a=Assembler(); a.ingest(first);self.assertIsNone(a.ingest(damaged))
++        self.assertEqual(a.rejected,1)
++        b=Assembler();b.ingest(first);modified=bytearray(first);modified[-1]^=1
++        self.assertIsNone(b.ingest(modified));self.assertIsNone(b.ingest(last))
++        self.assertEqual(b.rejected,1)
++
++    def test_invalid_metadata(self):
++        for value in (replace(F,fov_y=math.nan),replace(F,near_m=math.inf),replace(F,grid_w=321),
++                      replace(F,flags=4),replace(F,display_h=600),replace(F,previous=1),replace(F,stream=0)):
++            with self.subTest(frame=value), self.assertRaises(ValueError):
++                value.metadata()
++        first,last=packets(F,DATA)
++        for offset in (0,4,6,51):
++            damaged=bytearray(first); damaged[offset]^=1
++            a=Assembler();self.assertIsNone(a.ingest(damaged));self.assertEqual(a.rejected,1)
++
++    def test_chunk_bounds_and_header_integrity(self):
++        first,last=packets(F,DATA)
++        for data in (first[:HEADER],first+b"X",last[:-1],b"",first[:META.size]+PART.pack(0,9,2)+first[HEADER:]):
++            a=Assembler();self.assertIsNone(a.ingest(data)); self.assertEqual(a.rejected,1)
++        # Change the timestamp consistently in every fragment without recomputing the CRC.
++        a=Assembler()
++        for data in (first,last):
++            corrupt=bytearray(data);corrupt[27]^=1;self.assertIsNone(a.ingest(corrupt))
++        self.assertEqual(a.rejected,1)
++
++    def test_timeout_and_fixed_reassembly_budget(self):
++        first,last=packets(F,DATA);a=Assembler()
++        a.ingest(first,0);self.assertIsNone(a.ingest(last,.051));self.assertEqual(a.expired,1)
++        for n in range(30,42):
++            f=replace(F,frame=n,previous=n-1);a.ingest(next(packets(f,DATA)),.052)
++        self.assertLessEqual(len(a.pending),4)
++
++    def test_full_grid_fits_and_odd_last_cell(self):
++        for x,y in ((1,1),(31,17),(320,180)):
++            f=replace(F,grid_w=x,grid_h=y)
++            raw=CELL.pack(-20,0,65535)*(x*y); pieces=list(packets(f,raw))
++            a=Assembler();result=None
++            for p in reversed(pieces): result=a.ingest(p,2)
++            self.assertEqual(result[1],raw)
++
++    def test_real_dump_layout_conversion(self):
++        with self.subTest(layout="mvview v0.8"):
++            parent=Path(os.environ.get("AUX_TEST_WORK","aux-test-work"))
++            parent.mkdir(parents=True,exist_ok=True)
++            root=Path(tempfile.mkdtemp(prefix="dump-format-",dir=parent));source=root/"mvview.bin"
++            raw=bytearray(1280*720*16)
++            # Center tap of a one-cell grid.
++            struct.pack_into("<4f",raw,(360*1280+640)*16,-2.25,1.5,.25,.8)
++            source.write_bytes(raw)
++            a=argparse.Namespace(dump=source,out=root/"frame.vga",stream=8,frame=3,previous=2,source_us=60000,
++                                 fov_y=1.1,flags=0,grid_width=1,grid_height=1)
++            convert_dump(a); frame,payload=read_record(a.out)
++            self.assertEqual(frame.render_w,2560)
++            self.assertEqual(CELL.unpack(payload),(-36,24,16384))
++            struct.pack_into("<f",raw,(360*1280+640)*16,float("nan"));source.write_bytes(raw)
++            with self.assertRaises(ValueError): convert_dump(a)
++            source.write_bytes(b"short")
++            with self.assertRaises(ValueError): convert_dump(a)
++
++
++if __name__=="__main__":
++    unittest.main()
+-- 
+2.55.0.windows.5
+

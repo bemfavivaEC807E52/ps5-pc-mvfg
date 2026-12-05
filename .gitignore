@@ -1,0 +1,14 @@
+/ps5-mvfg/
+build/
+logs/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.elf
+*.dll
+*.exe
+*.pdb
+*.bin
+*.log
+*.tmp

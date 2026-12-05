@@ -1,14 +1,14 @@
 [CmdletBinding()]
 param(
     [string]$DepsRoot = (Join-Path $PSScriptRoot '..\veyra-deps'),
-    [string]$BuildDir = (Join-Path $PSScriptRoot 'out\aux-app'),
+    [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\release'),
     [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
-    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.3'),
-    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime'),
+    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.4'),
+    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v224'),
     [ValidateRange(1, 2)][int]$Jobs = 2,
     [switch]$Stage,
     [switch]$StageOnly,
-    [string]$TempDir = (Join-Path $DepsRoot '_scratch\aux-build')
+    [string]$TempDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\temp')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,69 +44,93 @@ function Copy-Tree([string]$Source, [string]$Destination) {
     Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
 }
 
-function Stage-App {
-    $portable = Join-Path $OfficialRoot 'Veyra-2.2.3-NVIDIA-win64-portable\versions\2.2.3'
-    $ffmpegRecord = Get-Content -LiteralPath (Join-Path $portable 'licenses\FFMPEG-VEYRA-BUILD.json') -Raw |
-        ConvertFrom-Json
-    New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
-    foreach ($file in 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe') {
-        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination $RuntimeDir -Force
-    }
-    Copy-Tree (Join-Path $BuildDir 'qml\Veyra') (Join-Path $RuntimeDir 'qml\Veyra')
-    Copy-Tree (Join-Path $BuildDir 'shaders') (Join-Path $RuntimeDir 'shaders')
-    $virtualcam = Join-Path $RuntimeDir 'virtualcam'
-    New-Item -ItemType Directory -Force -Path $virtualcam | Out-Null
-    foreach ($file in 'virtualcam\veyra-virtualcam64.dll', 'virtualcam\veyra-camera-setup.exe',
-                      'virtualcam-x86\virtualcam\veyra-virtualcam32.dll') {
-        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination $virtualcam -Force
-    }
-    foreach ($record in $ffmpegRecord.files) {
-        $source = Join-Path $portable $record.name
-        if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $record.sha256) {
-            throw "Official FFmpeg runtime hash mismatch for $($record.name)"
+function Read-VerifiedManifest([string]$App, [string]$RelativePath) {
+    $manifest = Get-Content -LiteralPath (Join-Path $App $RelativePath) -Raw | ConvertFrom-Json
+    if (!$manifest.files.Count) { throw "Empty official manifest $RelativePath" }
+    foreach ($record in $manifest.files) {
+        $path = if ($record.PSObject.Properties['path']) { $record.path } else { $record.name }
+        $file = Get-Item -LiteralPath (Join-Path $App $path)
+        if ($file.Length -ne $record.size -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $record.sha256) {
+            throw "Official file does not match $RelativePath`: $path"
         }
-        Copy-Item -LiteralPath $source -Destination $RuntimeDir -Force
     }
-    # The official portable program links Crypto statically. This build uses the
-    # vcpkg OpenSSL import library, so stage its matching DLLs and license.
-    Get-ChildItem -LiteralPath (Join-Path $openssl 'bin') -Filter '*.dll' -File |
-        Copy-Item -Destination $RuntimeDir -Force
-    foreach ($folder in 'runtime', 'runtime_local', 'assets', 'media', 'licenses') {
-        Copy-Tree (Join-Path $portable $folder) (Join-Path $RuntimeDir $folder)
+    Write-Host "Verified $($manifest.files.Count) files against $RelativePath"
+    return $manifest
+}
+
+function Stage-App {
+    $bundle = Join-Path $OfficialRoot 'Veyra-2.2.4-NVIDIA-win64-portable'
+    $donor = Join-Path $bundle 'app'
+    $app = Join-Path $RuntimeDir 'app'
+    $package = Read-VerifiedManifest $donor 'package-manifest.json'
+    if ($package.version -ne '2.2.4' -or $package.gpuPackage -ne 'NVIDIA') { throw 'Unexpected official package' }
+    foreach ($manifest in 'release-runtime-manifest.json', 'vfg-runtime-manifest.json',
+                         'runtime\experimental\release-runtime-manifest.json',
+                         'licenses\FFMPEG-VEYRA-BUILD.json', 'licenses\FFMPEG-DEINTERLACE-BUILD.json') {
+        $null = Read-VerifiedManifest $donor $manifest
     }
-    Copy-Tree (Join-Path $openssl 'share\openssl') (Join-Path $RuntimeDir 'licenses\aux-openssl')
-    foreach ($file in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'qt.conf',
-                      'release-runtime-manifest.json', 'vfg-runtime-manifest.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
-        Copy-Item -LiteralPath (Join-Path $portable $file) -Destination $RuntimeDir -Force
+    if ((Get-Item -LiteralPath (Join-Path $donor 'Qt6Core.dll')).VersionInfo.FileVersion -ne
+        (Get-Item -LiteralPath (Join-Path $qt 'bin\Qt6Core.dll')).VersionInfo.FileVersion) {
+        throw 'The official Qt runtime version differs from the build SDK'
     }
 
-    $savedPath = $env:PATH
-    try {
-        $env:PATH = "$(Join-Path $qt 'bin');$env:SystemRoot\System32;$env:SystemRoot"
-        Invoke-Checked (Join-Path $qt 'bin\windeployqt.exe') @(
-            '--release', '--qmldir', (Join-Path $PSScriptRoot 'qml'),
-            '--no-compiler-runtime', '--no-translations', '--no-patchqt', '--no-opengl-sw',
-            '--no-system-d3d-compiler', '--no-system-dxc-compiler',
-            '--skip-plugin-types', 'qmltooling,generic', (Join-Path $RuntimeDir 'veyra_qml_ui.exe')
-        )
-    } finally {
-        $env:PATH = $savedPath
-    }
-    foreach ($file in 'platforms\qwindows.dll', 'qml\QtCore\qtqmlcoreplugin.dll',
-                      'qml\QtQuick\Dialogs\qtquickdialogsplugin.dll') {
-        if (!(Test-Path -LiteralPath (Join-Path $RuntimeDir $file) -PathType Leaf)) {
-            throw "Qt deployment is missing $file"
+    $builtShaders = Join-Path $BuildDir 'shaders'
+    $officialShaders = Join-Path $donor 'shaders'
+    $dxil = @(Get-ChildItem -LiteralPath $builtShaders -Recurse -Filter '*.dxil' -File)
+    if (!$dxil.Count) { throw 'No shaders in the build' }
+    foreach ($file in $dxil) {
+        $relative = $file.FullName.Substring($builtShaders.Length + 1)
+        $official = Join-Path $officialShaders $relative
+        if ((Test-Path -LiteralPath $official -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $official).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "Rebuilt shader differs from official v2.2.4: $relative"
         }
     }
-    $from = Join-Path $BuildDir 'shaders'
-    $shaders = @(Get-ChildItem -LiteralPath $from -Recurse -Filter '*.dxil' -File)
-    foreach ($shader in $shaders) {
-        $target = Join-Path (Join-Path $RuntimeDir 'shaders') $shader.FullName.Substring($from.Length + 1)
-        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $shader.FullName).Hash) {
-            throw "Staged shader differs from build: $target"
+
+    Copy-Tree $bundle $RuntimeDir
+    foreach ($file in 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe') {
+        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination $app -Force
+    }
+    Copy-Tree (Join-Path $BuildDir 'qml\Veyra') (Join-Path $app 'qml\Veyra')
+    Copy-Tree $builtShaders (Join-Path $app 'shaders')
+    foreach ($file in 'virtualcam\veyra-virtualcam64.dll', 'virtualcam\veyra-camera-setup.exe',
+                      'virtualcam-x86\virtualcam\veyra-virtualcam32.dll') {
+        Copy-Item -LiteralPath (Join-Path $BuildDir $file) -Destination (Join-Path $app 'virtualcam') -Force
+    }
+    # The donor uses static Crypto; this build links the installed MSVC DLL.
+    Get-ChildItem -LiteralPath (Join-Path $openssl 'bin') -Filter '*.dll' -File |
+        Copy-Item -Destination $app -Force
+    Copy-Tree (Join-Path $openssl 'share\openssl') (Join-Path $app 'licenses\aux-openssl')
+
+    $stagedShaders = Join-Path $app 'shaders'
+    $reference = @(Get-ChildItem -LiteralPath $officialShaders -Recurse -Filter '*.dxil' -File)
+    foreach ($file in $reference) {
+        $target = Join-Path $stagedShaders $file.FullName.Substring($officialShaders.Length + 1)
+        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "Staged shader differs from the official package: $target"
         }
     }
-    Write-Host "Staged $($shaders.Count) verified shaders in $RuntimeDir"
+    foreach ($file in $dxil) {
+        $target = Join-Path $stagedShaders $file.FullName.Substring($builtShaders.Length + 1)
+        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "Staged shader differs from the local build: $target"
+        }
+    }
+
+    # Record the patched payload as a local build rather than an official release.
+    $package.localOnly = $true
+    $package.releaseReady = $false
+    $package.baseCommit = git -C $PSScriptRoot rev-parse HEAD
+    $package.worktreeDirty = [bool](git -C $PSScriptRoot status --porcelain)
+    $package.files = @(Get-ChildItem -LiteralPath $app -Recurse -File | Where-Object {
+        $_.FullName -ne (Join-Path $app 'package-manifest.json')
+    } | Sort-Object FullName | ForEach-Object {
+        [ordered]@{ path = $_.FullName.Substring($app.Length + 1).Replace('\','/'); size = $_.Length;
+                    sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }
+    })
+    $package | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $app 'package-manifest.json')
+    Write-Host "Staged $($dxil.Count) rebuilt shaders; $($reference.Count) official shader hashes match"
+    Write-Host "Veyra executable: $(Join-Path $app 'veyra_qml_ui.exe')"
 }
 
 if ($StageOnly) {
@@ -178,7 +202,7 @@ try {
     Invoke-Checked $cmake $options
     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
         'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
-        'veyra_fg_harness', 'veyra_fsr_upscale_probe')
+        'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests')
     if ($Stage) {
         $targetList = & $ninja -C $BuildDir -t targets all
         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }

@@ -490,9 +490,11 @@ ps5-pc-mvfg/
 │   ├── owned_capture.cpp             自研 D3D11 测试渲染器
 │   ├── pc_check.cpp · fsr_check.h    D3D12 引导探针与可选 FSR 中点验证
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
-├── veyra-patch/                      ── Veyra-NRVideo 补丁 ──
-│   ├── veyra-v2.2.3-aux-guidance.patch   基于 Likely7/Veyra-NRVideo a5934c8 的完整合并补丁
-│   ├── patches/0001…0010-*.patch          等价的 10 提交 `git am` 补丁序列
+├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.4 + 兼容 v2.2.3）──
+│   ├── veyra-v2.2.4-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.4 (d4f731f) 的合并补丁
+│   ├── patches-v224/0001…0011-*.patch    v2.2.4 完整 11 提交 `git am` 补丁序列（推荐）
+│   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
+│   ├── patches/0001…0010-*.patch         旧版 v2.2.3 10 提交 `git am` 补丁序列
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与运行期打包脚本
 │   ├── include/veyra/pipeline/AuxGuidance.h  ┐
 │   ├── src/pipeline/AuxGuidance.cpp          │ 核心新增源码的独立查阅副本
@@ -538,22 +540,26 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) 为 Veyra-NRVideo 应用补丁并编译
 
+**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low 与假性调度降档修复）：**
+
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
-git checkout -b ps5-aux a5934c8
+git checkout -b ps5-aux-v224 v2.2.4
 
-# 方式一：保留完整 10 个提交历史（推荐，Git Bash）
-git am ../ps5-pc-mvfg/veyra-patch/patches/*.patch
+# 方式一：保留完整 11 个提交历史（推荐，Git Bash）
+git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
 # 方式二：一次性应用合并补丁
-git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
+git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 ```
+
+*（仓库中同步保留了面向旧版 v2.2.3 `a5934c8` 的 `veyra-v2.2.3-aux-guidance.patch` 与 `patches/` 序列。）*
 
 补丁会在 Veyra 根目录新增 `build-aux.ps1`，使用 Visual Studio 2022 Build Tools 中的 **MSVC 2022（toolset 14.44）+ Windows SDK 10.0.26100 + CMake + Ninja** 构建，开启 DLSS SR/FG、DLSSNR 与 NVOF 并关闭无关流媒体模块：
 
 ```powershell
-# 在打完补丁的 Veyra-NRVideo 根目录执行
-.\build-aux.ps1 -DepsRoot ..\veyra-deps -OfficialRoot ..\veyra-official-v2.2.3 -RuntimeDir ..\veyra-aux-runtime -Stage
+# 在打完补丁的 Veyra-NRVideo 根目录执行（v2.2.4 便携版采用根目录 Veyra.exe + app\veyra_qml_ui.exe 布局）
+.\build-aux.ps1 -DepsRoot ..\veyra-deps -OfficialRoot ..\veyra-official-v2.2.4 -RuntimeDir ..\veyra-aux-runtime-v224 -Stage
 ```
 
 <details>
@@ -561,7 +567,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
 
 配置前脚本会逐项检查：Qt `6.8.3\msvc2022_64`、含 `avfilter` 的 FFmpeg 开发包、OpenSSL、NVIDIA DLSS SDK（`nvsdk_ngx_s.lib`）、NVIDIA Optical Flow SDK `5.0.7`、AMD FidelityFX SDK `2.4.0`、`nv-codec-headers-13.0`、CUDA 驱动头文件、XeSS `3.0.2`、AMF SDK `1.5.3`、vcpkg `libass`（`x64-windows-static`）以及含 DirectML 的 ONNX Runtime。上述第三方 SDK **均不包含在本仓库中**。
 
-`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.3-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 二进制核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`。
+`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`。
 
 </details>
 
@@ -573,7 +579,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.3-aux-guidance.patch
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-RuntimeDir` | `$env:VEYRA_RUNTIME_DIR` | 存放补丁版 `veyra_qml_ui.exe` 的目录 |
+| `-RuntimeDir` | `$env:VEYRA_RUNTIME_DIR` | 便携运行时根目录（含 v2.2.4 的 `Veyra.exe` 或 v2.2.3 的 `veyra_qml_ui.exe`） |
 | `-BridgeDir` | `pc-bridge/` | `bridge.py`（及 `vga2_decode.dll`）所在目录 |
 | `-LogDir` | `logs/` | 输出 `bridge_live.log` 与 `bridge_live.err.log` |
 | `-BindIp` / `-Port` | `0.0.0.0` / `45941` | UDP 监听地址与端口 |

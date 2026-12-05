@@ -18,11 +18,24 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not $RuntimeDir) {
-    throw 'Specify -RuntimeDir or set VEYRA_RUNTIME_DIR to the folder containing your patched veyra_qml_ui.exe.'
+    throw 'Specify -RuntimeDir or set VEYRA_RUNTIME_DIR to the folder containing your patched Veyra portable runtime.'
 }
-$veyraExe = Join-Path $RuntimeDir 'veyra_qml_ui.exe'
+# v2.2.4 portable uses root Veyra.exe + app\veyra_qml_ui.exe; v2.2.3 uses root veyra_qml_ui.exe.
+$v224Launcher = Join-Path $RuntimeDir 'Veyra.exe'
+$v223Exe      = Join-Path $RuntimeDir 'veyra_qml_ui.exe'
+if (Test-Path -LiteralPath $v224Launcher -PathType Leaf) {
+    $launchTarget = $v224Launcher
+} elseif (Test-Path -LiteralPath $v223Exe -PathType Leaf) {
+    $launchTarget = $v223Exe
+} else {
+    throw "Missing Veyra.exe or veyra_qml_ui.exe in $RuntimeDir"
+}
+
+if (Get-Process -Name 'veyra_qml_ui' -ErrorAction SilentlyContinue) {
+    throw 'Another veyra_qml_ui.exe instance is already running. Close it first to avoid capture-card contention.'
+}
+
 $bridgePy = Join-Path $BridgeDir 'bridge.py'
-if (-not (Test-Path -LiteralPath $veyraExe -PathType Leaf)) { throw "Missing veyra_qml_ui.exe at $veyraExe" }
 if (-not (Test-Path -LiteralPath $bridgePy -PathType Leaf)) { throw "Missing bridge.py at $bridgePy" }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -60,4 +73,4 @@ if (-not $existingBridge) {
 $env:VEYRA_AUX_GUIDANCE = '1'
 $env:VEYRA_AUX_MODE = $AuxMode
 $env:VEYRA_AUX_NR = if ($DisableNrGuidance) { '0' } else { '1' }
-Start-Process -FilePath $veyraExe -WorkingDirectory $RuntimeDir -WindowStyle Normal
+Start-Process -FilePath $launchTarget -WorkingDirectory $RuntimeDir -WindowStyle Normal

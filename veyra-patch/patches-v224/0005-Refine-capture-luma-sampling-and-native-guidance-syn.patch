@@ -1,7 +1,7 @@
 From 3f5a03c9582f2d847ea4a64b004b89589d75dd96 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 21:05:49 +0800
-Subject: [PATCH 05/11] Refine capture luma sampling and native guidance sync
+Subject: [PATCH 05/12] Refine capture luma sampling and native guidance sync
 
 (cherry picked from commit 6960bf996e98f6ca1ec3050266a095aa60666ba9)
 ---

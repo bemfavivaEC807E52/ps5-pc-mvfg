@@ -492,14 +492,16 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.4 + 兼容 v2.2.3）──
 │   ├── veyra-v2.2.4-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.4 (d4f731f) 的合并补丁
-│   ├── patches-v224/0001…0011-*.patch    v2.2.4 完整 11 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v224/0001…0012-*.patch    v2.2.4 完整 12 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
 │   ├── patches/0001…0010-*.patch         旧版 v2.2.3 10 提交 `git am` 补丁序列
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与运行期打包脚本
-│   ├── include/veyra/pipeline/AuxGuidance.h  ┐
-│   ├── src/pipeline/AuxGuidance.cpp          │ 核心新增源码的独立查阅副本
-│   ├── src/pipeline/AuxFuse.h                │ （与补丁后代码完全一致）
-│   └── tests/integration/GuidanceProviderTests.cpp ┘
+│   ├── include/veyra/pipeline/AuxGuidance.h          ┐
+│   ├── include/veyra/source/CaptureCorruptionGuard.h │ 核心新增源码的独立查阅副本
+│   ├── src/pipeline/AuxGuidance.cpp                  │ （与补丁后代码完全一致）
+│   ├── src/pipeline/AuxFuse.h                        │
+│   ├── tests/integration/GuidanceProviderTests.cpp   │
+│   └── tests/unit/CaptureCorruptionTests.cpp         ┘
 └── scripts/
     └── Launch-Veyra-PS5-Aux.ps1      自动拉起 bridge.py 并携带环境变量启动补丁版 Veyra
 ```
@@ -540,14 +542,14 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) 为 Veyra-NRVideo 应用补丁并编译
 
-**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low 与假性调度降档修复）：**
+**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low、假性调度降档修复，以及 Elgato 4K Pro 1440p120 P010 采集坏帧首帧拦截与静默重连，可通过 `VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1` 旁路）：**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux-v224 v2.2.4
 
-# 方式一：保留完整 11 个提交历史（推荐，Git Bash）
+# 方式一：保留完整 12 个提交历史（推荐，Git Bash）
 git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
 # 方式二：一次性应用合并补丁
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
@@ -567,7 +569,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 
 配置前脚本会逐项检查：Qt `6.8.3\msvc2022_64`、含 `avfilter` 的 FFmpeg 开发包、OpenSSL、NVIDIA DLSS SDK（`nvsdk_ngx_s.lib`）、NVIDIA Optical Flow SDK `5.0.7`、AMD FidelityFX SDK `2.4.0`、`nv-codec-headers-13.0`、CUDA 驱动头文件、XeSS `3.0.2`、AMF SDK `1.5.3`、vcpkg `libass`（`x64-windows-static`）以及含 DirectML 的 ONNX Runtime。上述第三方 SDK **均不包含在本仓库中**。
 
-`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`。
+`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_capture_corruption_tests`、`veyra_live_timing_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`、`veyra_frame_analyzer`。
 
 </details>
 

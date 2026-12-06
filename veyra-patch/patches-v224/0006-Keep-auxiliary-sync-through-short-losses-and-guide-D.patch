@@ -1,7 +1,7 @@
 From ff90d311b7ac71757260c0eea5e0b3d55fd2387d Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 21:38:34 +0800
-Subject: [PATCH 06/11] Keep auxiliary sync through short losses and guide
+Subject: [PATCH 06/12] Keep auxiliary sync through short losses and guide
  DLSSNR
 
 (cherry picked from commit 90c373b54658a6f1aebe0813e3d7b77932a53615)

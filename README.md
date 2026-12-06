@@ -490,14 +490,16 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.4 primary + v2.2.3 legacy) ──
 │   ├── veyra-v2.2.4-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.4 (d4f731f)
-│   ├── patches-v224/0001…0011-*.patch    the v2.2.4 change as a `git am` series (recommended)
+│   ├── patches-v224/0001…0012-*.patch    the v2.2.4 change as a `git am` series (recommended)
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)
 │   ├── patches/0001…0010-*.patch         the legacy v2.2.3 `git am` series
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja build and runtime staging
-│   ├── include/veyra/pipeline/AuxGuidance.h  ┐
-│   ├── src/pipeline/AuxGuidance.cpp          │ reference copies of the key sources
-│   ├── src/pipeline/AuxFuse.h                │ (identical to the patched tree)
-│   └── tests/integration/GuidanceProviderTests.cpp ┘
+│   ├── include/veyra/pipeline/AuxGuidance.h       ┐
+│   ├── include/veyra/source/CaptureCorruptionGuard.h │ reference copies of the key sources
+│   ├── src/pipeline/AuxGuidance.cpp               │ (identical to the patched tree)
+│   ├── src/pipeline/AuxFuse.h                     │
+│   ├── tests/integration/GuidanceProviderTests.cpp│
+│   └── tests/unit/CaptureCorruptionTests.cpp      ┘
 └── scripts/
     └── Launch-Veyra-PS5-Aux.ps1      starts bridge.py and the patched Veyra with aux env vars
 ```
@@ -539,14 +541,14 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) Patching and building Veyra-NRVideo
 
-**Recommended: Veyra v2.2.4 (`d4f731f`, includes fixed-refresh pacing, 200 ms DXGI scanout 1% Low, and false FG step-down fixes):**
+**Recommended: Veyra v2.2.4 (`d4f731f`, includes fixed-refresh pacing, 200 ms DXGI scanout 1% Low, false FG step-down fixes, and Elgato 4K Pro 1440p120 P010 capture-corruption guard with silent reconnect; bypass via `VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1`):**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux-v224 v2.2.4
 
-# Either: the 11-commit series (Git Bash)
+# Either: the 12-commit series (Git Bash)
 git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
 # or: the single combined diff
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
@@ -566,7 +568,7 @@ The patch adds `build-aux.ps1` to the Veyra root. It builds with **MSVC 2022 (to
 
 The script checks that each of these exists before it configures: Qt `6.8.3\msvc2022_64`, an FFmpeg dev prefix with `avfilter`, OpenSSL, the NVIDIA DLSS SDK (`nvsdk_ngx_s.lib`), NVIDIA Optical Flow SDK `5.0.7`, FidelityFX SDK `2.4.0`, `nv-codec-headers-13.0`, CUDA driver headers, XeSS `3.0.2`, AMF SDK `1.5.3`, vcpkg `libass` (`x64-windows-static`) and ONNX Runtime with DirectML. These are **not** in this repository.
 
-`-Stage` copies the runtime from an **official** `Veyra-2.2.4-NVIDIA-win64-portable` release (or `v2.2.3` on the legacy patch) that you extract under `-OfficialRoot` (from the official releases page, checked against `SHA256SUMS.txt`). Staging also checks the bundled FFmpeg and vendor runtime manifests against the release's own SHA-256 manifest. Targets built: `veyra_qml_ui`, `veyra_guidance_tests`, `veyra_runtime_probe`, `veyra_dlssg_unlock_probe`, `veyra_fg_harness`, `veyra_fsr_upscale_probe`.
+`-Stage` copies the runtime from an **official** `Veyra-2.2.4-NVIDIA-win64-portable` release (or `v2.2.3` on the legacy patch) that you extract under `-OfficialRoot` (from the official releases page, checked against `SHA256SUMS.txt`). Staging also checks the bundled FFmpeg and vendor runtime manifests against the release's own SHA-256 manifest. Targets built: `veyra_qml_ui`, `veyra_guidance_tests`, `veyra_capture_corruption_tests`, `veyra_live_timing_tests`, `veyra_runtime_probe`, `veyra_dlssg_unlock_probe`, `veyra_fg_harness`, `veyra_fsr_upscale_probe`, `veyra_frame_analyzer`.
 
 </details>
 

@@ -1,0 +1,1601 @@
+From 81a59d30b89aabd22267a070e7be3be160b3a6d2 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:10:57 +0800
+Subject: [PATCH 12/12] Guard Elgato 4K Pro 1440p120 P010 capture corruption
+ with silent reconnect
+
+Detect P010 wrap-seam and odd-byte-shift chroma-noise corruption on Elgato 4K
+Pro 2560x1440@120 P010 streams before corrupted frames enter GPU enhancement,
+and trigger a silent zero-delay capture reconnect instead of stalling or
+poisoning the frame-pacing baseline.
+
+- Add CaptureCorruptionGuard with fast seam/chroma-noise detectors (gated against
+  neutral low-bit CSC values), bounded cadence baseline freeze across clock
+  drift, and VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1 kill switch.
+- Add OOM allocation guard in CaptureUploadFrame::resize and reset corruption
+  counters on graph close/driver run.
+- Add unit tests and replay/benchmark harness in veyra_capture_corruption_tests.
+---
+ CMakeLists.txt                                |   7 +
+ build-aux.ps1                                 |   3 +-
+ include/veyra/pipeline/CaptureUploadFrame.h   |  20 +-
+ include/veyra/source/CaptureCardSource.h      |   2 +
+ include/veyra/source/CaptureCorruptionGuard.h | 367 +++++++++++
+ src/engine/EngineController.cpp               |  82 ++-
+ src/source/CaptureCardSource.cpp              | 166 ++++-
+ tests/unit/CaptureCorruptionTests.cpp         | 581 ++++++++++++++++++
+ 8 files changed, 1174 insertions(+), 54 deletions(-)
+ create mode 100644 include/veyra/source/CaptureCorruptionGuard.h
+ create mode 100644 tests/unit/CaptureCorruptionTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7dbc8e4..11e832b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1349,6 +1349,13 @@ include_directories(${FFMPEG_INCLUDE_DIRS})
+   target_compile_features(veyra_capture_startup_tests PRIVATE cxx_std_20)
+   target_compile_options(veyra_capture_startup_tests PRIVATE /utf-8)
+   target_link_libraries(veyra_capture_startup_tests PRIVATE veyra_sources ole32)
++  add_executable(veyra_capture_corruption_tests tests/unit/CaptureCorruptionTests.cpp)
++  target_compile_features(veyra_capture_corruption_tests PRIVATE cxx_std_20)
++  target_compile_options(veyra_capture_corruption_tests PRIVATE /utf-8)
++  target_compile_definitions(veyra_capture_corruption_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
++  target_include_directories(veyra_capture_corruption_tests PRIVATE include ${FFMPEG_INCLUDE_DIRS})
++  target_link_libraries(veyra_capture_corruption_tests PRIVATE ${FFMPEG_LIBRARIES} d3d12 dxgi)
++  add_test(NAME veyra_capture_corruption COMMAND veyra_capture_corruption_tests)
+   add_executable(veyra_capture_compressed_tests tests/unit/CaptureCompressedDecoderTests.cpp)
+   target_compile_features(veyra_capture_compressed_tests PRIVATE cxx_std_20)
+   target_compile_definitions(veyra_capture_compressed_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index 8de671c..f87c49c 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -202,7 +202,8 @@ try {
+     Invoke-Checked $cmake $options
+     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
+         'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
+-        'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests')
++        'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests',
++        'veyra_capture_corruption_tests')
+     if ($Stage) {
+         $targetList = & $ninja -C $BuildDir -t targets all
+         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }
+diff --git a/include/veyra/pipeline/CaptureUploadFrame.h b/include/veyra/pipeline/CaptureUploadFrame.h
+index eb30f6f..0a903fb 100644
+--- a/include/veyra/pipeline/CaptureUploadFrame.h
++++ b/include/veyra/pipeline/CaptureUploadFrame.h
+@@ -165,17 +165,25 @@ inline AVFrame* allocCaptureUploadFrame(ID3D12Device* device, AVPixelFormat form
+ 
+ // Capture callback, before it writes a frame: point the planes at the upload
+ // buffer, or at the CPU planes while the GPU still reads the buffer.
+-inline void selectCaptureUploadTarget(AVFrame& frame) {
++inline bool selectCaptureUploadTarget(AVFrame& frame) {
+     auto* info = captureUploadFrame(&frame);
+-    if (!info) return;
++    if (!info) return true;
+     uint8_t* base = info->mapped;
+-    info->direct = true; info->proxyValid = false; info->pictureValid = false;
+-    if (info->gpuBusy()) {
+-        if (!info->cpu) { info->cpu = static_cast<uint8_t*>(av_malloc(size_t(info->bytes))); if (info->cpu) std::memset(info->cpu, 0, size_t(info->bytes)); }
+-        if (info->cpu) { base = info->cpu; info->direct = false; ++info->fallbacks; }
++    const bool direct = !info->gpuBusy();
++    if (!direct) {
++        if (!info->cpu) {
++            info->cpu = static_cast<uint8_t*>(av_malloc(size_t(info->bytes)));
++            if (!info->cpu) return false;
++            std::memset(info->cpu, 0, size_t(info->bytes));
++        }
++        base = info->cpu;
++        ++info->fallbacks;
+     }
++    info->direct = direct;
++    info->proxyValid = info->pictureValid = false;
+     frame.data[0] = base;
+     if (info->planes == 2) frame.data[1] = base + info->chromaOffset;
++    return true;
+ }
+ 
+ // A writer that cannot supply the analysis pixels (generic swscale output)
+diff --git a/include/veyra/source/CaptureCardSource.h b/include/veyra/source/CaptureCardSource.h
+index 578594f..2d61dc0 100644
+--- a/include/veyra/source/CaptureCardSource.h
++++ b/include/veyra/source/CaptureCardSource.h
+@@ -83,6 +83,7 @@ public:
+     bool reconnect(float gain,unsigned syncMode,int offsetMs);
+     void releaseForRetry();
+     bool noVideoAfterRun() const { return noVideoAfterRun_; }
++    bool corruptionDetected() const { return corruptionDetected_; }
+     void setDriverStageObserver(std::function<void(CaptureDriverStage)> observer);
+     // Polling does not call the driver. Run the due recovery on the graph
+     // owner while the frame consumer is parked.
+@@ -136,6 +137,7 @@ private:
+     long lastFailureCode_ = 0;
+     bool deviceRemoved_ = false;
+     bool noVideoAfterRun_ = false;
++    bool corruptionDetected_ = false;
+     std::chrono::steady_clock::time_point nextCadenceReconnect_{};
+     void clearFailure();
+     void setFailure(const wchar_t* stage, long code);
+diff --git a/include/veyra/source/CaptureCorruptionGuard.h b/include/veyra/source/CaptureCorruptionGuard.h
+new file mode 100644
+index 0000000..22b1aca
+--- /dev/null
++++ b/include/veyra/source/CaptureCorruptionGuard.h
+@@ -0,0 +1,367 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++
++namespace veyra::source {
++
++struct P010CorruptionView {
++    const uint8_t* luma;
++    const uint8_t* chroma;
++    unsigned width, height, lumaStride, chromaStride;
++};
++
++class CaptureCorruptionGuard {
++public:
++    static constexpr unsigned columns = 96, rows = 54;
++    enum class Cause { None, Chroma, ChromaNoise, PhaseCadence };
++    struct Decision {
++        Cause cause = Cause::None;
++        unsigned seamRows = 0, quietPercent = 0, chromaPercent = 0, lumaStepPoints = 0;
++        unsigned saturatedPercent = 0, flipXPercent = 0, flipYPercent = 0;
++        unsigned byteOffsetPercent = 0;
++        double chromaDeviation = 0;
++        int64_t baselinePhase100ns = 0, phase100ns = 0;
++        unsigned novel = 0;
++        bool drop = false, reconnect = false, firstDrop = false;
++    };
++
++    Decision observe(const P010CorruptionView& frame, std::optional<int64_t> phase100ns) {
++        Decision result;
++        result.baselinePhase100ns = phaseBaseline_;
++        result.phase100ns = phase100ns.value_or(0);
++        if (confirmed_ != Cause::None) {
++            result.cause = confirmed_;
++            result.drop = true;
++            return result;
++        }
++        if (!frame.luma || !frame.chroma || frame.width < 2*columns || frame.height < 2*rows ||
++            frame.lumaStride < 2*frame.width || frame.chromaStride < 2*frame.width) return result;
++
++        std::array<unsigned, columns> offsets;
++        for (unsigned x = 0; x < columns; ++x)
++            offsets[x] = ((2*x + 1) * (frame.width/2) / (2*columns)) * 4;
++        NoiseStats noise;
++        unsigned changed = 0, index = 0;
++        for (unsigned y = 0; y < rows; ++y) {
++            const auto row = (2*y + 1) * (frame.height/2) / (2*rows);
++            const auto* chroma = frame.chroma + size_t(row)*frame.chromaStride;
++            const auto* luma = frame.luma + size_t(2*row)*frame.lumaStride;
++            uint32_t leftChroma = 0;
++            for (unsigned x = 0; x < columns; ++x) {
++                const auto uWord = readWord(chroma + offsets[x]);
++                const auto vWord = readWord(chroma + offsets[x] + 2);
++                const unsigned u = uWord >> 6;
++                const unsigned v = vWord >> 6;
++                const unsigned l = readWord(luma + offsets[x]) >> 6;
++                const auto difference = int(v) - int(u);
++                const auto mean = (u+v)/2;
++                grid_[y*columns+x] = {classify(difference), uint16_t(mean), int16_t(difference), uint16_t(l)};
++                leftChroma = noise.observe(u, v, mean, x, y, leftChroma, uWord | vWord);
++                if (y % 3 == 1 && x % 4 == 1) {
++                    const auto previous = previous_[index];
++                    changed += std::abs(int(l)-int(previous & 1023)) >= 8 ||
++                        std::abs(int(u)-int((previous >> 10) & 1023)) +
++                        std::abs(int(v)-int(previous >> 20)) >= 16;
++                    previous_[index++] = l | (u << 10) | (v << 20);
++                }
++            }
++        }
++        const bool novel = !previousValid_ || changed >= 12;
++        previousValid_ = true;
++        if (noise.matches(result)) result.cause = Cause::ChromaNoise;
++        else if (findSeam(grid_, result)) result.cause = Cause::Chroma;
++        if (result.cause != Cause::None) {
++            chromaRun_ += novel;
++            ++chromaSamples_;
++        } else {
++            chromaRun_ = chromaSamples_ = 0;
++            updateCadence(phase100ns, novel, result);
++        }
++        result.drop = result.cause != Cause::None;
++        result.firstDrop = result.drop && !dropping_;
++        dropping_ = result.drop;
++        result.reconnect = chromaRun_ >= 3 || chromaSamples_ >= 24 || phaseWindows_ >= 2;
++        if (result.reconnect) confirmed_ = result.cause;
++        return result;
++    }
++
++private:
++    struct NoiseStats {
++        // Packed 10-bit UV neighbors, populated by the same sparse sample loop.
++        std::array<uint32_t, columns> above;
++        uint64_t sum = 0, squares = 0;
++        unsigned green = 0, magenta = 0, saturated = 0, flipsX = 0, flipsY = 0;
++        unsigned byteOffset = 0;
++
++        static bool largeJump(uint32_t previous, int u, int v) {
++            return std::abs(u-int(previous&1023)) + std::abs(v-int(previous>>10)) >= 512;
++        }
++
++        uint32_t observe(unsigned u, unsigned v, unsigned mean, unsigned x, unsigned y, uint32_t left,
++                         unsigned wordBits) {
++            // Check for both green and magenta without excluding cyan, yellow
++            // and other neighboring colors in the full-screen noise.
++            green += mean <= 352 && std::max(u,v) <= 416;
++            magenta += mean >= 672 && std::min(u,v) >= 608;
++            const bool extreme = std::max(std::abs(int(u)-512),std::abs(int(v)-512)) >= 248;
++            saturated += extreme;
++            flipsX += x && largeJump(left,int(u),int(v));
++            flipsY += y && largeJump(above[x],int(u),int(v));
++            // A one-byte slip puts the adjacent word's six padding bits in
++            // bits 8..13. Require extreme chroma so neutral 512..515 words
++            // with non-zero FPGA/CSC low bits never trigger on black/gray screens.
++            byteOffset += extreme && (wordBits & 0x3F00) == 0 && (wordBits & 0x003F) != 0;
++            const auto packed = u|(v<<10);
++            above[x] = packed;
++            sum += mean;
++            squares += mean*mean;
++            return packed;
++        }
++
++        bool matches(Decision& result) const {
++            constexpr unsigned points = columns*rows;
++            constexpr unsigned edgesX = (columns-1)*rows, edgesY = columns*(rows-1);
++            constexpr uint64_t pointSquares = uint64_t(points)*points;
++            const auto spread = squares*points-sum*sum;
++            // Raw-word evidence survives mixing half a corrupt frame with
++            // aligned pixels, while still requiring chroma spread and spatial flips.
++            const bool shiftedBytes = byteOffset*100 >= 35*points &&
++                flipsX*100 >= 12*edgesX && flipsY*100 >= 12*edgesY &&
++                spread >= 120*120*pointSquares;
++            if (!shiftedBytes && (saturated*100 < 45*points ||
++                green*100 < 12*points || magenta*100 < 5*points ||
++                flipsX*100 < 30*edgesX || flipsY*100 < 30*edgesY ||
++                spread < 195*195*pointSquares)) return false;
++            result.chromaDeviation = std::sqrt(double(spread)/double(pointSquares));
++            result.saturatedPercent = saturated*100/points;
++            result.flipXPercent = flipsX*100/edgesX;
++            result.flipYPercent = flipsY*100/edgesY;
++            result.byteOffsetPercent = byteOffset*100/points;
++            return true;
++        }
++    };
++
++    // Near-equal U and V in one strip, a signed chroma split in the other.
++    // Require support beyond the seam so a narrow HUD edge cannot qualify.
++    struct Chroma { int8_t kind; uint16_t average; int16_t difference; uint16_t luma; };
++    static int8_t classify(int difference) {
++        if (difference >= 70) return 1;
++        if (difference <= -70) return -1;
++        return std::abs(difference) <= 25 ? 0 : 2;
++    }
++    static uint16_t readWord(const uint8_t* pixel) {
++        uint16_t value;
++        std::memcpy(&value, pixel, sizeof(value));
++        return value;
++    }
++    static bool findSeam(const std::array<Chroma, columns*rows>& grid, Decision& result) {
++        constexpr unsigned bandHeight = 18, stripWidth = 12;
++        std::array<int, columns> lumaSteps;
++        lumaSteps.fill(-1);
++        std::array<std::array<uint8_t, columns+1>, rows-1> lumaPrefix;
++        bool lumaReady = false;
++        struct StripStats {
++            unsigned quiet, positive, negative;
++            unsigned sum, squares, differenceSquares;
++            int differenceSum;
++        };
++        std::array<StripStats, columns+1> stripPrefix;
++        for (unsigned top : {3u, 13u, 23u, 33u}) {
++            bool stripReady = false;
++            for (unsigned x = 1; x+2 < columns; ++x) {
++                unsigned votes[4]{};
++                for (unsigned y = top; y < top+bandHeight; ++y) {
++                    const auto left = grid[y*columns+x].kind;
++                    const auto right = grid[y*columns+x+1].kind;
++                    votes[0] += left == 0 && right == 1;
++                    votes[1] += left == 0 && right == -1;
++                    votes[2] += right == 0 && left == 1;
++                    votes[3] += right == 0 && left == -1;
++                }
++                for (unsigned mode = 0; mode < 4; ++mode) {
++                    result.seamRows = std::max(result.seamRows, votes[mode]);
++                    if (votes[mode] < 6) continue;
++                    const bool quietLeft = mode < 2;
++                    const unsigned left = x >= stripWidth-1 ? x-(stripWidth-1) : 0;
++                    const auto right = std::min(x+2+stripWidth, columns);
++                    const unsigned leftCount = (x-left)*bandHeight;
++                    const unsigned rightCount = (right-x-2)*bandHeight;
++                    const auto quietCount = quietLeft ? leftCount : rightCount;
++                    const auto chromaCount = quietLeft ? rightCount : leftCount;
++                    if (quietCount < 2*bandHeight || chromaCount < 2*bandHeight) continue;
++                    if (!lumaReady) {
++                        for (unsigned y = 0; y+1 < rows; ++y) {
++                            unsigned jumps = 0;
++                            lumaPrefix[y][0] = 0;
++                            for (unsigned i = 0; i < columns; ++i) {
++                                jumps += std::abs(int(grid[y*columns+i].luma)-int(grid[(y+1)*columns+i].luma)) >= 100;
++                                lumaPrefix[y][i+1] = uint8_t(jumps);
++                            }
++                        }
++                        lumaReady = true;
++                    }
++                    auto& lumaStep = lumaSteps[x];
++                    if (lumaStep < 0) {
++                        lumaStep = 0;
++                        for (const auto& row : lumaPrefix)
++                            lumaStep = std::max(lumaStep, row[right]-row[left]);
++                    }
++                    if (unsigned(lumaStep)*2 < right-left) continue;
++                    // Tally each point once per band so adjacent candidate seams
++                    // and both polarities share the strip statistics.
++                    if (!stripReady) {
++                        StripStats running{};
++                        stripPrefix[0] = running;
++                        for (unsigned i = 0; i < columns; ++i) {
++                            for (unsigned y = top; y < top+bandHeight; ++y) {
++                                const auto point = grid[y*columns+i];
++                                running.quiet += point.kind == 0;
++                                running.positive += point.kind == 1;
++                                running.negative += point.kind == -1;
++                                running.sum += point.average;
++                                running.squares += unsigned(point.average)*point.average;
++                                running.differenceSum += point.difference;
++                                running.differenceSquares += unsigned(int(point.difference)*point.difference);
++                            }
++                            stripPrefix[i+1] = running;
++                        }
++                        stripReady = true;
++                    }
++                    const auto& quietBegin = stripPrefix[quietLeft ? left : x+2];
++                    const auto& quietEnd = stripPrefix[quietLeft ? x : right];
++                    const auto& chromaBegin = stripPrefix[quietLeft ? x+2 : left];
++                    const auto& chromaEnd = stripPrefix[quietLeft ? right : x];
++                    const auto quiet = quietEnd.quiet-quietBegin.quiet;
++                    const auto chroma = mode % 2 == 0 ? chromaEnd.positive-chromaBegin.positive :
++                        chromaEnd.negative-chromaBegin.negative;
++                    if (quiet*100 < 60*quietCount || chroma*100 < 22*chromaCount) continue;
++                    const auto sum = uint64_t(quietEnd.sum-quietBegin.sum);
++                    const auto squareSum = uint64_t(quietEnd.squares-quietBegin.squares);
++                    const auto chromaSum = int64_t(chromaEnd.differenceSum-chromaBegin.differenceSum);
++                    const auto chromaSquareSum = int64_t(chromaEnd.differenceSquares-chromaBegin.differenceSquares);
++                    const auto variance = (squareSum*quietCount-sum*sum) /
++                        (double(quietCount)*quietCount);
++                    const auto chromaVariance = (chromaSquareSum*chromaCount-chromaSum*chromaSum) /
++                        (double(chromaCount)*chromaCount);
++                    if (variance < 16*16 || chromaVariance < 144) continue;
++                    result.seamRows = votes[mode];
++                    result.quietPercent = quiet*100/quietCount;
++                    result.chromaPercent = chroma*100/chromaCount;
++                    result.chromaDeviation = std::sqrt(variance);
++                    result.lumaStepPoints = unsigned(lumaStep);
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    void updateCadence(std::optional<int64_t> phase, bool novel, Decision& result) {
++        if (!phase) {
++            phaseCount_ = novelCount_ = stableWindows_ = baseNovel_ = phaseWindows_ = 0;
++            phaseTransitionWindows_ = cadenceChangeWindows_ = phaseOnlyWindows_ = 0;
++            phaseBaseline_ = 0;
++            return;
++        }
++        // Keep discarding while the second timing window is being verified.
++        if (phaseWindows_) result.cause = Cause::PhaseCadence;
++        phases_[phaseCount_++] = *phase;
++        novelCount_ += novel;
++        if (phaseCount_ != phases_.size()) return;
++        auto midpoint = phases_.begin() + phases_.size()/2;
++        std::nth_element(phases_.begin(), midpoint, phases_.end());
++        const auto current = *midpoint;
++        result.baselinePhase100ns = phaseBaseline_;
++        result.phase100ns = current;
++        result.novel = novelCount_;
++
++        const auto shift = current-phaseBaseline_;
++        if (stableWindows_ && (shift > 250'000 || shift < -250'000)) {
++            // Start the new phase baseline with this window after a PTS jump.
++            stableWindows_ = baseNovel_ = phaseWindows_ = 0;
++            phaseTransitionWindows_ = cadenceChangeWindows_ = phaseOnlyWindows_ = 0;
++        }
++        const bool raisedPhase = shift >= 8'000;
++        const bool fast = novelCount_ >= std::max(baseNovel_+5, (baseNovel_*7+3)/4);
++        const bool accelerated = novelCount_ >= std::max(baseNovel_+4, (baseNovel_*3+1)/2);
++        if (baseNovel_ && ((raisedPhase && fast) || (shift >= 25'000 && accelerated))) {
++            ++phaseWindows_;
++            phaseTransitionWindows_ = cadenceChangeWindows_ = phaseOnlyWindows_ = 0;
++            result.cause = Cause::PhaseCadence;
++        } else {
++            const auto [low, high] = std::minmax({cadence_[1],cadence_[2],novelCount_});
++            const bool changedCadence = novelCount_ >= baseNovel_+3 || novelCount_+2 < baseNovel_ ||
++                high-low > 2;
++            if (phaseWindows_ && (!raisedPhase || novelCount_ <= baseNovel_ || ++phaseTransitionWindows_ > 2)) {
++                phaseWindows_ = phaseTransitionWindows_ = 0;
++            }
++            if (!phaseWindows_) result.cause = Cause::None;
++            if (baseNovel_ && changedCadence) {
++                phaseOnlyWindows_ = 0;
++                if (++cadenceChangeWindows_ >= 8) {
++                    stableWindows_ = baseNovel_ = cadenceChangeWindows_ = 0;
++                }
++            } else {
++                cadenceChangeWindows_ = 0;
++                if (!raisedPhase) phaseOnlyWindows_ = 0;
++                // After six phase-only windows, follow clock drift with the
++                // existing smoother until phase returns inside the margin.
++                if (baseNovel_ && raisedPhase && phaseOnlyWindows_ < 6) ++phaseOnlyWindows_;
++            }
++            if (!baseNovel_ || (!changedCadence && (!raisedPhase || phaseOnlyWindows_ == 6))) {
++                learnCadence(current);
++            }
++        }
++        phaseCount_ = novelCount_ = 0;
++    }
++
++    void learnCadence(int64_t phase) {
++        if (novelCount_ < 3 || novelCount_ > 18) {
++            stableWindows_ = baseNovel_ = 0;
++            return;
++        }
++        phaseBaseline_ = stableWindows_ ? phaseBaseline_+(phase-phaseBaseline_)/4 : phase;
++        if (stableWindows_ < cadence_.size()) cadence_[stableWindows_++] = novelCount_;
++        else cadence_ = {cadence_[1],cadence_[2],novelCount_};
++        if (stableWindows_ == cadence_.size()) {
++            const auto [low, high] = std::minmax_element(cadence_.begin(),cadence_.end());
++            baseNovel_ = *high-*low <= 2 ? cadence_[0]+cadence_[1]+cadence_[2]-*low-*high : 0;
++        }
++    }
++
++    std::array<Chroma, columns*rows> grid_;
++    std::array<uint32_t, (rows/3)*(columns/4)> previous_{};
++    std::array<int64_t, 24> phases_{};
++    std::array<unsigned, 3> cadence_{};
++    int64_t phaseBaseline_ = 0;
++    unsigned phaseCount_ = 0, novelCount_ = 0, stableWindows_ = 0, baseNovel_ = 0, phaseWindows_ = 0;
++    unsigned phaseTransitionWindows_ = 0, cadenceChangeWindows_ = 0, phaseOnlyWindows_ = 0;
++    unsigned chromaRun_ = 0, chromaSamples_ = 0;
++    bool previousValid_ = false, dropping_ = false;
++    Cause confirmed_ = Cause::None;
++};
++
++class CaptureCorruptionRetry {
++public:
++    using Clock = std::chrono::steady_clock;
++    std::chrono::seconds delay(Clock::time_point now) {
++        using namespace std::chrono;
++        const bool repeat = last_ && now-*last_ < seconds(60);
++        const bool burst = earlier_ && now-*earlier_ < seconds(60);
++        earlier_ = last_;
++        last_ = now;
++        return burst ? seconds(30) : repeat ? seconds(5) : seconds(0);
++    }
++
++private:
++    std::optional<Clock::time_point> earlier_, last_;
++};
++
++}
+diff --git a/src/engine/EngineController.cpp b/src/engine/EngineController.cpp
+index ac1c704..273b672 100644
+--- a/src/engine/EngineController.cpp
++++ b/src/engine/EngineController.cpp
+@@ -41,6 +41,7 @@
+ #include "veyra/engine/FramePacingRepair.h"
+ #include "veyra/source/MediaFileSource.h"
+ #include "veyra/source/CaptureCardSource.h"
++#include "veyra/source/CaptureCorruptionGuard.h"
+ #include "veyra/source/DeckLinkCapture.h"
+ #include "veyra/source/ScreenCaptureSource.h"
+ #include "veyra/xbox/DisconnectPolicy.h"
+@@ -2998,6 +2999,26 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+             };
+             uint64_t hdrDisplayCheck=0;
+             CaptureReconnectBudget captureRetries;
++            source::CaptureCorruptionRetry corruptionRetries;
++            bool captureCorruptionRecovery=false;
++            bool captureCorruptionAwaitingPresent=false;
++            uint64_t firstCleanCaptureSource=0;
++            std::wstring captureDisconnectReason;
++            auto finishCorruptionRecovery=[&](uint64_t sourceId){
++                if(!captureCorruptionAwaitingPresent||!firstCleanCaptureSource||sourceId<firstCleanCaptureSource)return;
++                log::info("capture-corruption",std::format("action=real-frame-submitted source={} attempt={}",sourceId,captureRetries.attempts()));
++                captureCorruptionRecovery=false;
++                captureCorruptionAwaitingPresent=false;
++                firstCleanCaptureSource=0;
++                captureRetries.frameDelivered();
++                captureDisconnectReason.clear();
++                {
++                    std::lock_guard lock(mutex_);
++                    snapshot_.captureRecovering=false;
++                    snapshot_.captureReconnectAttempts=0;
++                }
++                status(L"采集卡已自动重连，画面已恢复");
++            };
+             std::optional<Clock::time_point> captureRetryAt;
+             enum class CaptureWork { Release, Reconnect, Maintenance };
+             std::optional<CaptureWork> captureWork;
+@@ -3010,7 +3031,6 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                 captureWork=work;
+                 return true;
+             };
+-            std::wstring captureDisconnectReason;
+             std::chrono::seconds captureReleaseDelay{};
+             // A file-backed integration test simulates one removal followed by
+             // successful opens that never deliver video. It never calls the driver.
+@@ -3031,21 +3051,22 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                 if(!isCapture&&result==source::SourceReadStatus::Frame)lastFileDuration=packet.duration;
+                 return result;
+             };
+-            auto scheduleCaptureRetry=[&]{
++            auto scheduleCaptureRetry=[&](std::optional<std::chrono::seconds> corruptionDelay={}){
+                 const auto now=Clock::now();
+                 const bool testRemoval=testCaptureNoVideo&&captureRetries.attempts()==0;
+                 const auto code=testRemoval?HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE):captureSource.lastFailureCode();
+                 const auto detail=testRemoval?source::captureFailureAdvice(code):captureSource.errorMessage();
+                 if(source::isCaptureDisconnect(code))captureDisconnectReason=detail;
+                 const auto decision=captureRetries.afterFailure(now,testRemoval||captureSource.deviceRemoved(),testCaptureRelease||captureSource.noVideoAfterRun());
++                const auto delay=decision.releaseDevice?decision.delay:corruptionDelay.value_or(decision.delay);
+                 const bool exhausted=decision.limit!=CaptureReconnectBudget::Limit::None;
+                 const char* limit=decision.limit==CaptureReconnectBudget::Limit::DeviceRemovals?"device-removals":
+                     decision.limit==CaptureReconnectBudget::Limit::NoVideoAfterRelease?"no-video-after-release":
+                     exhausted?"no-frames":"none";
+                 log::warn("capture-reconnect",std::format("attempts={} delaySec={} removals10min={} limit={} hr=0x{:08X} reason={}",
+-                    captureRetries.attempts(),decision.delay.count(),captureRetries.recentRemovals(),limit,uint32_t(code),
++                    captureRetries.attempts(),delay.count(),captureRetries.recentRemovals(),limit,uint32_t(code),
+                     !detail.empty()?"source-error":"no-valid-frame"));
+-                {
++                if(!captureCorruptionRecovery||exhausted){
+                     std::lock_guard lock(mutex_);
+                     snapshot_.captureRecovering=!exhausted;
+                     snapshot_.captureReconnectAttempts=captureRetries.attempts();
+@@ -3061,7 +3082,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     return false;
+                 }
+                 if(decision.releaseDevice){
+-                    status(L"采集卡连续两次重连未出画面，正在释放设备后重试");
++                    if(!captureCorruptionRecovery)status(L"采集卡连续两次重连未出画面，正在释放设备后重试");
+                     log::warn("capture-reconnect","releasing video, DirectShow audio and WASAPI before the last attempt");
+                     if(physicalCapture){
+                         captureReleaseDelay=decision.delay;
+@@ -3071,10 +3092,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                         }))return false;
+                         return true;
+                     }
+-                }else{
++                }else if(corruptionDelay&&corruptionDelay->count()>0){
++                    log::warn("capture-corruption",std::format("action=retry-backoff delaySec={}",delay.count()));
++                    status(std::format(L"采集画面持续损坏，{} 秒后自动重连",delay.count()));
++                }else if(!captureCorruptionRecovery){
+                     status(detail.empty()?L"采集信号中断，等待原设备恢复":detail);
+                 }
+-                captureRetryAt=Clock::now()+decision.delay;
++                captureRetryAt=Clock::now()+delay;
+                 return true;
+             };
+             auto finishCaptureReconnect=[&]{
+@@ -3083,7 +3107,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     std::lock_guard lock(mutex_);
+                     if(captureSource.info().videoDecodePath=="decklink")snapshot_.nominalSourceFps=captureSource.info().averageFps;
+                 }
+-                status(L"采集设备已重新连接，等待新画面");
++                if(!captureCorruptionRecovery)status(L"采集设备已重新连接，等待新画面");
+             };
+             bool xessPresentationRecovery=false;
+             auto recoverXessPresentation=[&]{
+@@ -3201,6 +3225,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     captureWork.reset();
+                     if(work==CaptureWork::Reconnect){
+                         if(!*result){
++                            captureCorruptionRecovery=false;
+                             if(!scheduleCaptureRetry())break;
+                             continue;
+                         }
+@@ -3217,8 +3242,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     if(Clock::now()<*captureRetryAt){const auto idleStart=Clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(20));loopTrace.excludeIdle(Clock::now()-idleStart);continue;}
+                     captureRetryAt.reset();
+                     captureRetries.attemptStarted();
+-                    {std::lock_guard lock(mutex_);snapshot_.captureReconnectAttempts=captureRetries.attempts();}
+-                    status(std::format(L"采集信号中断，正在重连原设备（第 {} 次）",captureRetries.attempts()));
++                    if(!captureCorruptionRecovery){
++                        {std::lock_guard lock(mutex_);snapshot_.captureReconnectAttempts=captureRetries.attempts();}
++                        status(std::format(L"采集信号中断，正在重连原设备（第 {} 次）",captureRetries.attempts()));
++                    }
+                     log::info("capture-reconnect",std::format("opening attempt={}",captureRetries.attempts()));
+                     captureSource.setAudioIngress(unsigned(options.settings.captureAudio));
+                     captureSource.setVerticalFlip(options.settings.captureFlipVertical);
+@@ -4043,10 +4070,19 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     }
+                     if(rs!=source::SourceReadStatus::Frame||pkt.pts.isUnknown()){
+                         if(physicalCapture||testCaptureNoVideo){
++                            captureCorruptionRecovery=physicalCapture&&captureSource.corruptionDetected();
++                            captureCorruptionAwaitingPresent=captureCorruptionRecovery;
++                            std::optional<std::chrono::seconds> corruptionDelay;
++                            if(captureCorruptionRecovery){
++                                corruptionDelay=corruptionRetries.delay(Clock::now());
++                                captureCorruptionRecovery=corruptionDelay->count()==0;
++                            }
++                            firstCleanCaptureSource=0;
+                             drainLivePresentation();if(!ring.drainQueue()){status(L"采集恢复时GPU排空失败",true);break;}
++                            presenter->dropPrepared();
+                             if(physicalCapture)captureSource.videoReset();
+                             av_frame_free(&cachedFrame);hasOutput=false;out={};
+-                            if(!scheduleCaptureRetry())break;
++                            if(!scheduleCaptureRetry(corruptionDelay))break;
+                             continue;
+                         }
+ #ifdef VEYRA_ENABLE_REMOTEPLAY
+@@ -4098,11 +4134,18 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+ #endif
+                         status(isScreen?screenSource.status():isCapture?L"采集信号中断，请检查设备连接或格式":source.errorMessage().empty()?L"视频解码或时间戳错误":source.errorMessage(),true);break;}
+                     if(physicalCapture&&captureRetries.attempts()&&frame&&frame!=cachedFrame){
+-                        log::info("capture-reconnect",std::format("first valid frame after attempt={}",captureRetries.attempts()));
+-                        captureRetries.frameDelivered();
+-                        captureDisconnectReason.clear();
+-                        {std::lock_guard lock(mutex_);snapshot_.captureRecovering=false;snapshot_.captureReconnectAttempts=0;}
+-                        status(L"采集卡已自动重连，画面已恢复");
++                        if(captureCorruptionAwaitingPresent){
++                            if(!firstCleanCaptureSource){
++                                firstCleanCaptureSource=pkt.sequence;
++                                log::info("capture-corruption",std::format("action=clean-frame-read source={} attempt={}",pkt.sequence,captureRetries.attempts()));
++                            }
++                        }else{
++                            log::info("capture-reconnect",std::format("first valid frame after attempt={}",captureRetries.attempts()));
++                            captureRetries.frameDelivered();
++                            captureDisconnectReason.clear();
++                            {std::lock_guard lock(mutex_);snapshot_.captureRecovering=false;snapshot_.captureReconnectAttempts=0;}
++                            status(L"采集卡已自动重连，画面已恢复");
++                        }
+                     }
+                 }
+                 if(isScreen){std::lock_guard lock(mutex_);snapshot_.sourceNotice=screenSource.status();}
+@@ -5672,7 +5715,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     // loop, so all of these are declared above it. Adding a reference to a
+                     // local declared after that guard is now a compile error instead of a
+                     // silent dangling reference.
+-                    if(!liveScheduler->push([this,&anchor,&anchorMs,&captureSource,&xessSubmissions,&lastFilePresentLateness,&lastFilePresentedMs,&liveSubmissions,&presentationCompletedReal,
++                    if(!liveScheduler->push([this,&anchor,&anchorMs,&captureSource,&finishCorruptionRecovery,&xessSubmissions,&lastFilePresentLateness,&lastFilePresentedMs,&liveSubmissions,&presentationCompletedReal,
+ #ifdef VEYRA_ENABLE_REMOTEPLAY
+                         &remote,
+ #endif
+@@ -6144,7 +6187,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                             // paused cached frames must not invent input anchors.
+                             // Always pass driver PTS (when available) to DirectShow audio sync so
+                             // dedup contentPts holds/shifts never cause audio drift or stutter (L1-B1).
+-                            if(didPresent&&physicalCapture&&!generated&&!rereadCached)captureSource.videoPresented(double(hasDriverPts?driverPts100ns:item.pts100ns)/10000,host100ns(),captureArrival);
++                            if(didPresent&&physicalCapture&&!generated&&!rereadCached){
++                                captureSource.videoPresented(double(hasDriverPts?driverPts100ns:item.pts100ns)/10000,host100ns(),captureArrival);
++                                finishCorruptionRecovery(item.identity.sourceFrameId);
++                            }
+ #ifdef VEYRA_ENABLE_REMOTEPLAY
+                             if(didPresent&&remote&&!generated&&!rereadCached)
+                                 remote->videoPresented(double(item.pts100ns)/10000,host100ns(),
+diff --git a/src/source/CaptureCardSource.cpp b/src/source/CaptureCardSource.cpp
+index 9c2bd63..471c0ec 100644
+--- a/src/source/CaptureCardSource.cpp
++++ b/src/source/CaptureCardSource.cpp
+@@ -8,6 +8,7 @@
+ #include "veyra/source/CaptureMediaType.h"
+ #include "veyra/source/DirectShowCaptureSetup.h"
+ #include "veyra/source/CaptureSignalProbe.h"
++#include "veyra/source/CaptureCorruptionGuard.h"
+ #include "veyra/pipeline/CaptureUploadFrame.h"
+ #include "veyra/source/NativeCaptureSink.h"
+ #include "veyra/source/CaptureDriverCadence.h"
+@@ -192,6 +193,7 @@ std::wstring captureFailureAdvice(long code) {
+ }
+ 
+ void CaptureCardSource::clearFailure() {
++    corruptionDetected_ = false;
+     error_.clear();
+     lastFailureCode_ = 0;
+     deviceRemoved_ = false;
+@@ -653,8 +655,22 @@ static bool copyCapturePixels(const CaptureMediaLayout& layout,const uint8_t* da
+ // is interleaved into the frame's NV12 layout here instead of in the graph.
+ // commit: the caller copies a new picture into `pictures` after publishing the
+ // frame (commitCaptureSample); without it the copy happens here.
+-static bool writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* data,size_t bytes,AVFrame& frame,bool flipRows,pipeline::PictureReference* pictures,bool* commit=nullptr,bool* skipCopyIfRepeat=nullptr,uint64_t expectedRepeatId=0){
+-    pipeline::selectCaptureUploadTarget(frame);
++enum class CaptureWrite { Written, Invalid, UploadUnavailable };
++
++static bool captureUploadTargetReady(AVFrame& frame) {
++    if (pipeline::selectCaptureUploadTarget(frame)) return true;
++    using Clock = std::chrono::steady_clock;
++    static thread_local Clock::time_point nextWarning;
++    const auto now = Clock::now();
++    if (now >= nextWarning) {
++        nextWarning = now + std::chrono::seconds(5);
++        log::warn("capture-upload", "GPU still reading capture buffer and CPU fallback allocation failed; dropping sample");
++    }
++    return false;
++}
++
++static CaptureWrite writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* data,size_t bytes,AVFrame& frame,bool flipRows,pipeline::PictureReference* pictures,bool* commit=nullptr,bool* skipCopyIfRepeat=nullptr,uint64_t expectedRepeatId=0){
++    if (!captureUploadTargetReady(frame)) return CaptureWrite::UploadUnavailable;
+     // Compare on the CPU-cached driver sample BEFORE touching write-combined
+     // upload memory. When the caller only wants to retain an already-unread
+     // first copy of the same picture, skip the 12-25 MB upload copy completely.
+@@ -665,11 +681,11 @@ static bool writeCaptureFrame(const CaptureMediaLayout& layout,const uint8_t* da
+             const auto* info=pipeline::captureUploadFrame(&frame);
+             if(info&&info->pictureValid&&info->pictureRepeat&&info->pictureId==expectedRepeatId){
+                 *skipCopyIfRepeat=true;
+-                return true;
++                return CaptureWrite::Written;
+             }
+         }
+     }
+-    return copyCapturePixels(layout,data,bytes,frame,flipRows);
++    return copyCapturePixels(layout,data,bytes,frame,flipRows) ? CaptureWrite::Written : CaptureWrite::Invalid;
+ }
+ struct CaptureCardSource::Impl:ISampleGrabberCB {
+     using Clock=std::chrono::steady_clock;
+@@ -828,14 +844,70 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+     std::vector<double> driverAges;
+     CaptureDriverCadence driverCadence;
+     bool watchDriverCadence=false,driverCadenceLost=false;
++    CaptureCorruptionGuard corruptionGuard;
++    bool watchCorruption=false,driverCorruptionDetected=false;
++    uint64_t corruptionDrops=0;
++    Clock::time_point nextCorruptionDropLog{};
++
++    void recordArrival(double time, Clock::time_point arrival) {
++        lastCallbackTime=time;
++        if(!received)firstArrival=arrival;
++        ++received;
++        latestArrival=arrival;
++        recentArrivals.push_back(arrival);
++        while(recentArrivals.size()>1&&(recentArrivals.size()>1024||arrival-recentArrivals.front()>std::chrono::seconds(2)))
++            recentArrivals.pop_front();
++    }
++
++    bool rejectCorruptSample(const uint8_t* data, double time, Clock::time_point arrival,
++                             std::optional<int64_t> pts) {
++        std::optional<int64_t> phase;
++        if (pts && *pts >= 0 && driverRunAt != Clock::time_point{})
++            phase=std::chrono::duration_cast<std::chrono::nanoseconds>(arrival-driverRunAt).count()/100-*pts;
++        const auto decision=corruptionGuard.observe(
++            {data,data+layout.chromaOffset,layout.width,layout.height,layout.stride,layout.chromaStride},phase);
++        if (!decision.drop) return false;
++
++        const auto rejected=++corruptionDrops;
++        uint64_t sample;
++        {
++            std::lock_guard lock(mutex);
++            recordArrival(time,arrival);
++            sample=received;
++            if (decision.reconnect) {
++                driverCorruptionDetected=true;
++                pending=pendingRetained=false;
++                if (frameEvent) SetEvent(frameEvent);
++            }
++        }
++        if (decision.reconnect) wake.notify_one();
++        if (decision.reconnect || arrival>=nextCorruptionDropLog) {
++            nextCorruptionDropLog=arrival+std::chrono::seconds(1);
++            const char* cause=decision.cause==CaptureCorruptionGuard::Cause::ChromaNoise?"p010-chroma-noise":
++                decision.cause==CaptureCorruptionGuard::Cause::Chroma?"p010-seam":"phase-cadence";
++            const auto message=std::format(
++                "action={} cause={} sample={} rejected={} seamRows={} quietPct={} chromaPct={} chromaStd={:.1f} lumaStepPoints={} saturatedPct={} flipXPct={} flipYPct={} byteOffsetPct={} baselinePhaseMs={:.3f} phaseMs={:.3f} novel24={}",
++                decision.reconnect?"reconnect":decision.firstDrop?"first-drop":"drop-total",cause,
++                sample,rejected,decision.seamRows,decision.quietPercent,decision.chromaPercent,
++                decision.chromaDeviation,decision.lumaStepPoints,decision.saturatedPercent,decision.flipXPercent,
++                decision.flipYPercent,decision.byteOffsetPercent,double(decision.baselinePhase100ns)/10000.0,
++                double(decision.phase100ns)/10000.0,decision.novel);
++            if (decision.reconnect) log::warn("capture-corruption",message);
++            else log::info("capture-corruption",message);
++        }
++        return true;
++    }
+     void markDriverRun(){
+         driverRunAt=Clock::now();
++        nextCorruptionDropLog={};
+         driverAgeAnchored=false;
+         driverAgeOrigin100ns=0;
+         driverAges.clear();
+         driverCadence.reset();
+         nextDriverAgeWarning={};
+         driverCadenceLost=false;
++        corruptionGuard={};
++        driverCorruptionDetected=false;
+     }
+     int64_t observeDriverAge(REFERENCE_TIME sampleStart,Clock::time_point arrival){
+         if(driverRunAt==Clock::time_point{}||sampleStart<0)return -1;
+@@ -874,7 +946,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+         // A new picture's reference copy runs when this call returns, after the publish below.
+         struct CommitAfterPublish{Impl& p;const uint8_t* data;bool& owed;~CommitAfterPublish(){if(owed)commitCaptureSample(p.layout,data,p.pictureReference);}} commitLater{*this,data,commitPicture};
+         {std::lock_guard lock(mutex);if(stagingFrame&&!stagingBusy){stagingBusy=true;staged=stagingFrame;}}
+-        if(staged)written=writeCaptureFrame(layout,data,bytes,*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture);
++        if(staged)written=writeCaptureFrame(layout,data,bytes,*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture)==CaptureWrite::Written;
+         {
+             std::lock_guard lock(mutex);
+             if(staged)stagingBusy=false;
+@@ -891,12 +963,9 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+             pendingDiscontinuity=captureDiscontinuity(pending,pendingDiscontinuity,discontinuity,received>0,lastCallbackTime,time,info.averageFps);
+             pending=true;pendingRetained=false;pendingTime=time;pendingArrival=arrival;
+             pendingNativePts100ns=nativePts100ns;
+-            pendingSequence=received+1;lastCallbackTime=time;
++            pendingSequence=received+1;
+             pendingDuration=captureDuration(0,duration100ns,duration100ns>0,nominalDuration100ns);
+-            if(!received)firstArrival=arrival;
+-            ++received;latestArrival=arrival;
+-            recentArrivals.push_back(arrival);
+-            while(recentArrivals.size()>1&&(recentArrivals.size()>1024||arrival-recentArrivals.front()>std::chrono::seconds(2)))recentArrivals.pop_front();
++            recordArrival(time,arrival);
+             if(frameEvent)SetEvent(frameEvent);
+         }
+         wake.notify_one();
+@@ -950,14 +1019,18 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+                 target=compressedFree.back();compressedFree.pop_back();
+             }
+             // Upload-backed target: written once, straight into GPU upload memory.
+-            pipeline::selectCaptureUploadTarget(*target);
+-            if(auto* upload=pipeline::captureUploadFrame(target))upload->contentPictureId=0;
++            const bool writable=captureUploadTargetReady(*target);
++            if(writable)if(auto* upload=pipeline::captureUploadFrame(target))upload->contentPictureId=0;
+             AVFrame* decodedFrame=nullptr;bool hardware=false;
+-            const bool produced=decoder.decode(sample.payload.data(),sample.payload.size(),int64_t(sample.time*1e7),target,&decodedFrame,hardware)&&!hardware;
++            const bool produced=writable&&decoder.decode(sample.payload.data(),sample.payload.size(),int64_t(sample.time*1e7),target,&decodedFrame,hardware)&&!hardware;
+             {
+                 std::lock_guard lock(mutex);
+                 if(sample.payload.capacity())returnPayload(std::move(sample.payload));
+-                if(!produced){++compressedErrors;compressedFree.push_back(target);continue;}
++                if(!produced){
++                    if(writable)++compressedErrors;
++                    else{++compressedDropped;++dropped;}
++                    compressedFree.push_back(target);continue;
++                }
+                 if(sample.order<=lastPublishedOrder){
+                     // A newer picture is already in the mailbox.
+                     ++reorderDrops;++compressedDropped;++dropped;compressedFree.push_back(target);continue;
+@@ -1001,7 +1074,16 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+             // Upload-backed target (single-thread MJPEG): choose upload memory or CPU fallback
+             // before decoding so the decoder never overwrites a GPU-busy buffer or leaves
+             // direct=false with data[] pointing at write-combined upload memory.
+-            pipeline::selectCaptureUploadTarget(*target);
++            if(!captureUploadTargetReady(*target)){
++                draining=false;
++                metadata.clear();
++                if(codec!=CaptureCodec::Mjpeg)compressedDecoder.recoverAtKeyframe();
++                recoveryBoundary=true;
++                std::lock_guard lock(mutex);
++                if(sample.payload.capacity())returnPayload(std::move(sample.payload));
++                workerFrame=target;++compressedDropped;++dropped;
++                continue;
++            }
+             if(auto* upload=pipeline::captureUploadFrame(target))upload->contentPictureId=0;
+             const bool produced=compressedDecoder.decode(draining?nullptr:sample.payload.data(),draining?0:sample.payload.size(),
+                 int64_t(sample.time*1e7),target,&decodedFrame,hardware);
+@@ -1072,9 +1154,13 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+         if(!hasStopTime)sampleEnd=0;
+         const bool valid=sample&&std::isfinite(time)&&SUCCEEDED(sample->GetPointer(&data))&&data&&
+             (compressedPath?sample->GetActualDataLength()>0:sample->GetActualDataLength()>=LONG(layout.sampleBytes));
++        const bool driverFlag=valid&&sample->IsDiscontinuity()==S_OK;
++        if(valid&&watchCorruption&&rejectCorruptSample(data,time,arrival,
++            hasStartTime&&!driverFlag?std::optional<int64_t>(sampleStart):std::nullopt))return S_OK;
+         bool enqueued=false,publishedNewPending=false;uint64_t timingSequence=0,repeatCount=0;int64_t copied100ns=0;double lockWaitMs=0,arrivalDeltaMs=0,ptsDeltaMs=0;
+         // Native path: claim the staging frame, copy outside the lock.
+-        AVFrame* staged=nullptr;bool stagedOk=false,probeNow=false,commitPicture=false,skippedRepeatCopy=false;CaptureSignalSample signalSample;
++        AVFrame* staged=nullptr;bool probeNow=false,commitPicture=false,skippedRepeatCopy=false;CaptureSignalSample signalSample;
++        auto stagedWrite=CaptureWrite::Invalid;
+         bool canSkipRepeatCopy=false;uint64_t unreadPictureId=0;
+         // A new picture's reference copy runs when this call returns (every path), after the publish below.
+         struct CommitAfterPublish{Impl& p;const uint8_t* data;bool& owed;~CommitAfterPublish(){if(owed)commitCaptureSample(p.layout,data,p.pictureReference);}} commitLater{*this,data,commitPicture};
+@@ -1086,7 +1172,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+                 }
+                 if(signalProbeEnabled&&arrival>=nextSignalProbe){nextSignalProbe=arrival+std::chrono::seconds(1);probeNow=true;}}
+             if(probeNow)signalSample=sampleCaptureSignal(layout,data,size_t(sample->GetActualDataLength()));
+-            if(staged)stagedOk=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture,canSkipRepeatCopy?&skippedRepeatCopy:nullptr,unreadPictureId);
++            if(staged)stagedWrite=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr,&commitPicture,canSkipRepeatCopy?&skippedRepeatCopy:nullptr,unreadPictureId);
+         }
+         {
+             std::lock_guard lock(mutex);
+@@ -1104,7 +1190,6 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+             else {
+                 const double previous=lastCallbackTime;
+                 if(received){arrivalDeltaMs=std::chrono::duration<double,std::milli>(arrival-latestArrival).count();ptsDeltaMs=(time-previous)*1000;}
+-                const bool driverFlag=sample->IsDiscontinuity()==S_OK;
+                 const bool validSampleTime=hasStartTime&&(!hasStopTime||sampleEnd>sampleStart);
+                 const bool mjpegPath=compressedPath&&codec==CaptureCodec::Mjpeg;
+                 const bool driverBreak=mjpegPath
+@@ -1158,7 +1243,8 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+                     bool retain=false;
+                     if(staged){
+                         stagingBusy=false;
+-                        if(!stagedOk){callbackError=true;wake.notify_one();return S_OK;}
++                        if(stagedWrite==CaptureWrite::UploadUnavailable){++dropped;recordArrival(time,arrival);return S_OK;}
++                        if(stagedWrite!=CaptureWrite::Written){callbackError=true;wake.notify_one();return S_OK;}
+                         // A repeat of the unread first copy would delay the
+                         // same picture by a full slot. Keep it for one callback;
+                         // on a longer backlog the mailbox still takes the latest.
+@@ -1172,14 +1258,15 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+                         if(!retain&&skippedRepeatCopy){
+                             // Pending state changed while unlocked; finish copying pixels while
+                             // preserving the valid picture comparison metadata on staged.
+-                            stagedOk=copyCapturePixels(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load());
+-                            if(!stagedOk){callbackError=true;wake.notify_one();return S_OK;}
++                            if(!copyCapturePixels(layout,data,size_t(sample->GetActualDataLength()),*staged,verticalFlip.load())){callbackError=true;wake.notify_one();return S_OK;}
+                         }
+                         if(!retain)std::swap(stagingFrame,pendingFrame);
+                     }else{
+                         // Staging frame unavailable (should not happen once
+                         // configured); keep the locked copy as a safe fallback.
+-                        if(!writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*pendingFrame,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr)){callbackError=true;wake.notify_one();return S_OK;}
++                        const auto written=writeCaptureFrame(layout,data,size_t(sample->GetActualDataLength()),*pendingFrame,verticalFlip.load(),pictureCompare.load(std::memory_order_relaxed)?&pictureReference:nullptr);
++                        if(written==CaptureWrite::UploadUnavailable){++dropped;recordArrival(time,arrival);return S_OK;}
++                        if(written!=CaptureWrite::Written){callbackError=true;wake.notify_one();return S_OK;}
+                     }
+                     if(pending&&!retain)++dropped;
+                     if(retain){
+@@ -1210,11 +1297,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
+                             sampleStart,double(driverAge)/10000,info.averageFps,dropped));
+                     }
+                 }
+-                lastCallbackTime=time;
+-                if(!received)firstArrival=arrival;
+-                ++received;latestArrival=arrival;
+-                recentArrivals.push_back(arrival);
+-                while(recentArrivals.size()>1&&(recentArrivals.size()>1024||arrival-recentArrivals.front()>std::chrono::seconds(2)))recentArrivals.pop_front();
++                recordArrival(time,arrival);
+                 timingSequence=received;copied100ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()/100;
+                 // Signal manual-reset frameEvent while holding mutex so readWithWait()
+                 // cannot consume pending + ResetEvent before SetEvent fires (stale-signal spin).
+@@ -2112,6 +2195,19 @@ bool CaptureCardSource::configureDevice(const SourceOpenDesc& desc) {
+         freeType(native);layoutValid=SUCCEEDED(hr)&&captureMediaLayout(connected,p.layout);freeType(&connected,false);
+     }
+     if(!layoutValid){log::error("capture",std::format("unsupported negotiated layout/connect failure hr=0x{:08X}",uint32_t(hr)));if(error_.empty())setFailure(L"DirectShow negotiated layout",FAILED(hr)?hr:VFW_E_INVALIDMEDIATYPE);return false;}
++    if(isElgatoDevice(deviceName)&&p.layout.packing==CapturePacking::P010){
++        wchar_t disableCorruption[2]{};
++        const bool disabled=GetEnvironmentVariableW(L"VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE",disableCorruption,2)==1&&disableCorruption[0]==L'1';
++        const bool pro=captureToLower(deviceName).find(L"4k pro")!=std::wstring::npos;
++        const bool mode=!compressedPath&&p.layout.width==2560&&p.layout.height==1440&&
++            p.layout.duration>=82'000&&p.layout.duration<=85'000;
++        // The signature is calibrated for 1440p120 on the 4K Pro.
++        p.watchCorruption=!disabled&&pro&&mode;
++        const char* reason=disabled?"disabled-env":!pro?"unsupported-elgato-model":
++            !mode?"unsupported-mode":"elgato-4k-pro-1440p120-p010";
++        log::info("capture-corruption",std::format("armed={} reason={} width={} height={} interval100ns={}",
++            unsigned(p.watchCorruption),reason,p.layout.width,p.layout.height,p.layout.duration));
++    }
+     if(p.cpuUnpack&&captureLegacyCpuLayout(p.layout))log::warn("capture-unpack",std::format("legacy CPU unpack path active packing={} format={} (per-pixel conversion stays on the callback thread)",int(p.layout.packing),int(p.layout.format)));
+     if(!validCaptureColorOverride(selection.colorOverride))return false;
+     const unsigned colorOverride=effectiveCaptureColorOverride(selection.colorOverride,compressedPath);
+@@ -3104,7 +3200,10 @@ bool CaptureCardSource::reconnect(float gain,unsigned syncMode,int offsetMs){
+             setFailure(L"DirectShow negotiated layout",VFW_E_INVALIDMEDIATYPE);
+         }
+     }
+-    if(ok&&!cancelled()){setAudioGain(gain);setAudioSync(syncMode,offsetMs);ok=start();}
++    if(ok&&!cancelled()){
++        p_->forceDiscontinuity=true;
++        setAudioGain(gain);setAudioSync(syncMode,offsetMs);ok=start();
++    }
+     else ok=false;
+     if(ok){++epoch_;log::info("capture-reconnect",std::format("reconnected epoch={} formatIndex={} history reset required",epoch_,format));return true;}
+     close();reconnectDesc_=desc;reconnectFormat_=key;reconnectInfo_=expected;return false;
+@@ -3182,7 +3281,12 @@ SourceReadStatus CaptureCardSource::readWithWait(pipeline::FramePacket& packet,c
+     }
+     double time=0;int64_t nativeTime100ns=0;uint32_t flags=0;uint64_t sequence=0;pipeline::Rational duration;AVFrame* delivered=nullptr;AVFrame* expiredHardware=nullptr;bool feedDecode=false;
+     {
+-        std::unique_lock lock(p.mutex);if(milliseconds)p.wake.wait_for(lock,std::chrono::milliseconds(milliseconds),[&]{return p.pending||p.callbackError||p.driverCadenceLost;});
++        std::unique_lock lock(p.mutex);if(milliseconds)p.wake.wait_for(lock,std::chrono::milliseconds(milliseconds),[&]{return p.pending||p.callbackError||p.driverCadenceLost||p.driverCorruptionDetected;});
++        if(p.driverCorruptionDetected){
++            corruptionDetected_=true;
++            error_=L"采集卡 P010 样本持续损坏，正在自动重连";
++            return SourceReadStatus::Error;
++        }
+         if(p.callbackError)return SourceReadStatus::Error;
+         if(p.driverCadenceLost){
+             p.driverCadenceLost=false;
+@@ -3297,6 +3401,10 @@ void CaptureCardSource::closeGraph(bool stopped)noexcept{
+     p.sequence=p.received=p.dropped=p.lastDrop=p.pendingSequence=p.retainedRepeats=0;p.pending=p.pendingRetained=p.callbackError=p.configured=p.forceDiscontinuity=false;p.lastPts=p.readAgeMs=0;
+     p.recentArrivals.clear();
+     p.signalProbeEnabled=false;p.signalProbe={};p.nextSignalProbe={};
++    p.watchCorruption=false;p.driverCorruptionDetected=false;p.corruptionGuard={};
++    p.nextCorruptionDropLog={};
++    if(stopped)p.corruptionDrops=0;
++    p.pictureReference.reset();
+     p.driverDiscontinuity.reset();p.suppressedDriverDiscontinuities=p.discontinuitySamples=0;
+     p.interfaceMonitor.flush();
+     if (p.deviceLease) {
+diff --git a/tests/unit/CaptureCorruptionTests.cpp b/tests/unit/CaptureCorruptionTests.cpp
+new file mode 100644
+index 0000000..f2819c8
+--- /dev/null
++++ b/tests/unit/CaptureCorruptionTests.cpp
+@@ -0,0 +1,581 @@
++#include "veyra/pipeline/CaptureUploadFrame.h"
++#include "veyra/source/CaptureCorruptionGuard.h"
++
++#include <dxgi1_4.h>
++#include <fcntl.h>
++#include <io.h>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++#include <vector>
++
++using veyra::source::CaptureCorruptionGuard;
++using veyra::source::P010CorruptionView;
++using Microsoft::WRL::ComPtr;
++
++namespace {
++struct P010 {
++    unsigned width, height;
++    std::vector<uint16_t> words;
++    P010(unsigned w, unsigned h) : width(w), height(h), words(size_t(w)*h*3/2) {}
++    auto y() { return words.data(); }
++    auto uv() { return y()+size_t(width)*height; }
++    P010CorruptionView view() const {
++        const auto* data = reinterpret_cast<const uint8_t*>(words.data());
++        return {data,data+size_t(width)*height*2,width,height,width*2,width*2};
++    }
++    void solid(unsigned luma, unsigned u, unsigned v) {
++        std::fill(y(),uv(),uint16_t(luma<<6));
++        for (size_t i=0;i<size_t(width)*height/2;i+=2) {
++            uv()[i]=uint16_t(u<<6);
++            uv()[i+1]=uint16_t(v<<6);
++        }
++    }
++};
++
++int failures=0;
++void check(bool passed, const char* name) {
++    failures+=!passed;
++    std::printf("%s %s\n",passed?"PASS":"FAIL",name);
++}
++
++P010 testScene(bool wrapped) {
++    P010 picture(2560,1440);
++    for (unsigned y=0;y<picture.height;++y) {
++        for (unsigned x=0;x<picture.width;++x) {
++            const unsigned sourceY=(y+(wrapped?816:0))%picture.height;
++            const unsigned sourceX=(x+(wrapped?1550:0))%picture.width;
++            picture.y()[size_t(y)*picture.width+x]=uint16_t((110+sourceY/4+sourceX%97)<<6);
++        }
++    }
++    for (unsigned y=0;y<picture.height/2;++y) {
++        for (unsigned x=0;x<picture.width/2;++x) {
++            const unsigned sourceY=(y+(wrapped?408:0))%(picture.height/2);
++            const unsigned sourceX=(x+(wrapped?775:0))%(picture.width/2);
++            auto* cell=picture.uv()+size_t(y)*picture.width+2*x;
++            const unsigned value=330+sourceY%300+sourceX%50;
++            const unsigned separation=70+sourceY%100;
++            cell[0]=uint16_t(value<<6);
++            cell[1]=uint16_t((value+(wrapped&&x>=505?0:separation))<<6);
++        }
++    }
++    return picture;
++}
++
++P010 edgeSeam(unsigned seamColumn, unsigned stepRow, unsigned quietSlopeTenths=40) {
++    P010 sample(2*CaptureCorruptionGuard::columns,2*CaptureCorruptionGuard::rows);
++    for (unsigned y=0;y<sample.height;++y) {
++        auto* row=sample.y()+size_t(y)*sample.width;
++        std::fill_n(row,sample.width,uint16_t((y/2<=stepRow?260:480)<<6));
++    }
++    for (unsigned y=0;y<sample.height/2;++y) {
++        for (unsigned x=0;x<sample.width/2;++x) {
++            auto* cell=sample.uv()+size_t(y)*sample.width+2*x;
++            const unsigned level=350+quietSlopeTenths*y/10+x%7;
++            cell[0]=uint16_t(level<<6);
++            cell[1]=uint16_t((level+(x<=seamColumn?78+3*y:0))<<6);
++        }
++    }
++    return sample;
++}
++
++void pixelTests(const P010& good, const P010& bad) {
++    P010 sample(2560,1440);
++    bool safe=true;
++    for (const auto& codes : {std::array{64u,512u,512u},std::array{940u,512u,512u},
++                             std::array{330u,330u,1000u},std::array{170u,1000u,451u},
++                             std::array{642u,135u,110u}}) {
++        sample.solid(codes[0],codes[1],codes[2]);
++        safe &= !CaptureCorruptionGuard{}.observe(sample.view(),std::nullopt).drop;
++    }
++    check(safe,"black, white and saturated red/blue/green");
++    sample.solid(250,650,650);
++    for (unsigned y=0;y<sample.height/2;++y) {
++        for(unsigned x=0;x<505;++x) {
++            auto* cell=sample.uv()+size_t(y)*sample.width+2*x;
++            cell[0]=400<<6;
++            cell[1]=630<<6;
++        }
++    }
++    check(!CaptureCorruptionGuard{}.observe(sample.view(),std::nullopt).drop,"ordinary saturated vertical split");
++    sample=bad;
++    std::fill(sample.y(),sample.uv(),uint16_t(350<<6));
++    check(!CaptureCorruptionGuard{}.observe(sample.view(),std::nullopt).drop,"chroma seam without luma break");
++
++    CaptureCorruptionGuard guard;
++    check(!guard.observe(good.view(),std::nullopt).drop,"normal textured HDR game proxy");
++    const auto first=guard.observe(bad.view(),std::nullopt);
++    check(first.drop&&first.firstDrop&&!first.reconnect,"first wrapped P010 frame quarantined");
++    check(!guard.observe(good.view(),std::nullopt).drop,"isolated hit clears on the next clean sample");
++    bool allRejected=true, earlyReconnect=false, staticReconnect=false;
++    for(unsigned i=1;i<=24;++i){
++        const auto decision=guard.observe(bad.view(),std::nullopt);
++        allRejected &= decision.drop;
++        earlyReconnect |= i<24&&decision.reconnect;
++        if(i==3)check(allRejected&&!earlyReconnect,"one bad-looking 40 fps picture repeated three times stays below reconnect threshold");
++        if(i==24)staticReconnect=decision.reconnect;
++    }
++    check(allRejected&&!earlyReconnect&&staticReconnect,"static corruption reconnects on the 24th consecutive sample");
++    const auto latched=guard.observe(good.view(),std::nullopt);
++    check(latched.drop&&!latched.reconnect,"confirmed old graph stays quarantined");
++    guard={};
++    check(guard.observe(bad.view(),std::nullopt).drop,"first post-Run sample still passes through the gate");
++    check(!guard.observe(good.view(),std::nullopt).drop,"clean post-Run sample resumes delivery");
++
++    const auto firstDistinct=guard.observe(bad.view(),std::nullopt);
++    sample=bad;
++    for(auto* luma=sample.y();luma!=sample.uv();++luma)*luma+=16<<6;
++    const auto secondDistinct=guard.observe(sample.view(),std::nullopt);
++    const auto repeat=guard.observe(sample.view(),std::nullopt);
++    for(auto* luma=sample.y();luma!=sample.uv();++luma)*luma+=16<<6;
++    const auto thirdDistinct=guard.observe(sample.view(),std::nullopt);
++    check(firstDistinct.drop&&!firstDistinct.reconnect&&secondDistinct.drop&&!secondDistinct.reconnect&&
++          repeat.drop&&!repeat.reconnect&&thirdDistinct.drop&&thirdDistinct.reconnect,
++          "three distinct bad pictures reconnect even with a repeated transport sample");
++
++    const auto hitEdge=[](unsigned x,unsigned y){
++        const auto edge=edgeSeam(x,y);
++        return CaptureCorruptionGuard{}.observe(edge.view(),std::nullopt).drop;
++    };
++    constexpr auto columns=CaptureCorruptionGuard::columns, rows=CaptureCorruptionGuard::rows;
++    check(hitEdge(2,20),"left-edge chroma seam with two supported columns");
++    check(hitEdge(columns-4,20),"right-edge chroma seam with two supported columns");
++    check(hitEdge(40,0),"first adjacent rows can supply the luma break");
++    check(hitEdge(40,rows-2),"last adjacent rows can supply the luma break");
++    check(!hitEdge(1,20)&&!hitEdge(columns-3,20),"reject seams with only one supporting column");
++
++    const auto lowSpread=edgeSeam(40,20,26);
++    check(!CaptureCorruptionGuard{}.observe(lowSpread.view(),std::nullopt).drop,
++          "08:12 low-chroma-spread seam lookalike passes with a strong luma edge");
++}
++
++void noiseTests() {
++    constexpr auto columns=CaptureCorruptionGuard::columns, rows=CaptureCorruptionGuard::rows;
++    P010 sample(2*columns,2*rows);
++    auto fillNoise=[&](uint32_t seed,unsigned amplitude,bool stripe){
++        std::fill(sample.y(),sample.uv(),uint16_t(400<<6));
++        for(unsigned y=0;y<rows;++y){
++            for(unsigned x=0;x<columns;++x){
++                seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
++                const bool magenta=stripe?((x/3)%2!=0):(seed&1)!=0;
++                const unsigned mean=magenta?512+amplitude:512-amplitude;
++                auto* uv=sample.uv()+size_t(y)*sample.width+2*x;
++                const unsigned separation=50-(seed>>1)%16;
++                uv[0]=uint16_t((mean-separation)<<6);
++                uv[1]=uint16_t((mean+separation)<<6);
++            }
++        }
++    };
++    CaptureCorruptionGuard moving;
++    for(unsigned i=0;i<3;++i){
++        fillNoise(12+i,i==1?300u:225u,false);
++        const auto hit=moving.observe(sample.view(),std::nullopt);
++        check(hit.drop&&hit.cause==CaptureCorruptionGuard::Cause::ChromaNoise&&hit.reconnect==(i==2)&&
++              hit.chromaDeviation>=220&&hit.saturatedPercent==100&&hit.flipXPercent>=40&&hit.flipYPercent>=40,
++              i==0?"rainbow noise quarantined on its first frame":
++              i==1?"second random rainbow picture stays quarantined":"three distinct rainbow pictures reconnect");
++    }
++    CaptureCorruptionGuard still;
++    bool allQuarantined=true, reconnectOn24=true;
++    for(unsigned i=1;i<=24;++i){
++        const auto hit=still.observe(sample.view(),std::nullopt);
++        allQuarantined &= hit.drop&&hit.cause==CaptureCorruptionGuard::Cause::ChromaNoise;
++        reconnectOn24 &= hit.reconnect==(i==24);
++    }
++    check(allQuarantined&&reconnectOn24,"static rainbow noise reconnects on sample 24");
++
++    auto passes=[&]{return !CaptureCorruptionGuard{}.observe(sample.view(),std::nullopt).drop;};
++    fillNoise(12,230,true);
++    check(passes(),"saturated alternating color bars pass without vertical flips");
++    fillNoise(12,110,false);
++    check(passes(),"two-dimensional moderate chroma texture passes");
++    fillNoise(12,230,false);
++    for(unsigned y=rows/4;y<rows;++y)
++        std::fill_n(sample.uv()+size_t(y)*sample.width,sample.width,uint16_t(512<<6));
++    check(passes(),"localized neon high-frequency texture passes");
++    constexpr std::array<std::array<unsigned,2>,6> colors{{
++        {240,240},{790,790},{770,450},{430,800},{512,180},{300,530}
++    }};
++    for(unsigned y=0;y<rows;++y){
++        for(unsigned x=0;x<columns;++x){
++            const auto& c=colors[(x+2*y)%colors.size()];
++            auto* uv=sample.uv()+size_t(y)*sample.width+2*x;
++            uv[0]=uint16_t(c[0]<<6);
++            uv[1]=uint16_t(c[1]<<6);
++        }
++    }
++    check(passes(),"full-color high-frequency palette passes");
++    for(unsigned y=0;y<rows;++y){
++        for(unsigned x=0;x<columns;++x){
++            const bool red=(x+y)%2==0;
++            auto* uv=sample.uv()+size_t(y)*sample.width+2*x;
++            uv[0]=uint16_t((red?409:189)<<6);
++            uv[1]=uint16_t((red?960:100)<<6);
++        }
++    }
++    check(passes(),"red-green chroma checkerboard passes");
++    for(unsigned y=0;y<2*rows;++y){
++        for(unsigned x=0;x<2*columns;++x){
++            const bool mortar=y%8==0||(x+4*(y/8))%8==0;
++            sample.y()[size_t(y)*sample.width+x]=uint16_t((mortar?650:370+(x*13+y*7)%50)<<6);
++        }
++    }
++    for(unsigned y=0;y<rows;++y){
++        for(unsigned x=0;x<columns;++x){
++            auto* uv=sample.uv()+size_t(y)*sample.width+2*x;
++            uv[0]=uint16_t((460+(x*13+y*7)%50)<<6);
++            uv[1]=uint16_t((560+(x*7+y*13)%50)<<6);
++        }
++    }
++    check(passes(),"brick and mortar with fine luma/chroma texture passes");
++}
++
++void byteOffsetTests(const P010& clean) {
++    P010 damaged=clean;
++    const auto* source=reinterpret_cast<const uint8_t*>(clean.words.data());
++    auto* data=reinterpret_cast<uint8_t*>(damaged.words.data());
++    const size_t yBytes=size_t(clean.width)*clean.height*2;
++    const size_t uvBytes=yBytes/2;
++    auto firstFrameHit=[&]{
++        const auto decision=CaptureCorruptionGuard{}.observe(damaged.view(),std::nullopt);
++        return decision.drop&&decision.firstDrop&&!decision.reconnect&&
++            decision.cause==CaptureCorruptionGuard::Cause::ChromaNoise&&decision.byteOffsetPercent>=35;
++    };
++    std::memcpy(data+yBytes,source+yBytes+1,uvBytes-1);
++    check(firstFrameHit(),"P010 UV plane shifted by one byte is quarantined immediately");
++
++    const auto ySpillOffset=yBytes-size_t(64)*clean.width*2;
++    std::memcpy(data+yBytes,source+ySpillOffset+1,uvBytes);
++    check(firstFrameHit(),"P010 luma spill into UV with a one-byte shift is quarantined immediately");
++
++    for(bool left : {true,false}){
++        std::memcpy(data,source,yBytes+uvBytes);
++        for(unsigned y=0;y<clean.height/2;++y){
++            const auto half=yBytes+size_t(y)*clean.width*2+(left?0:clean.width);
++            std::memcpy(data+half,source+(left?half+1:half-1),clean.width);
++        }
++        check(firstFrameHit(),left?"P010 left half shifted by one byte is quarantined immediately":
++              "P010 right half shifted by one byte is quarantined immediately");
++    }
++
++    // Neutral black/dark-gray frames whose FPGA/CSC low 6 bits are non-zero must never false-trigger.
++    for(const uint16_t lowBits : {uint16_t(0x20), uint16_t(0x3F)}){
++        P010 neutral(clean.width,clean.height);
++        neutral.solid(lowBits==0x20?64:220,512,512);
++        for(size_t i=0;i<size_t(neutral.width)*(neutral.height/2);++i) neutral.uv()[i] |= lowBits;
++        const auto decision=CaptureCorruptionGuard{}.observe(neutral.view(),std::nullopt);
++        check(!decision.drop&&decision.byteOffsetPercent==0,
++              lowBits==0x20?"neutral black frame with 0x20 CSC low bits passes":
++              "dark gray frame with 0x3F low bits passes");
++    }
++}
++
++void cadenceTests() {
++    P010 first(192,108), second(192,108);
++    first.solid(280,512,512);
++    second.solid(420,512,512);
++    for (unsigned experiment=0;experiment<5;++experiment) {
++        CaptureCorruptionGuard guard;
++        bool cleanWarmup=true;
++        bool scene=false;
++        for (unsigned i=0;i<72;++i) {
++            if (i%3==0) scene=!scene;
++            cleanWarmup &= !guard.observe((scene?first:second).view(),50'000).drop;
++        }
++        check(cleanWarmup,"normal 40/120 cadence learns baseline");
++        unsigned firstDrop=0, reconnect=0;
++        bool dropping=false;
++        for (unsigned i=0;i<48;++i) {
++            const bool transientEnded=experiment==4&&i>=24;
++            const bool shift=experiment!=2&&!transientEnded;
++            const bool faster=experiment!=1&&!transientEnded;
++            if (faster?i%3!=1:i%3==0) scene=!scene;
++            const auto age=shift?90'000:50'000;
++            const auto decision=guard.observe((scene?first:second).view(),experiment==3?std::nullopt:std::optional<int64_t>(age));
++            if(decision.drop&&!firstDrop)firstDrop=i+1;
++            if(decision.reconnect)reconnect=i+1;
++            dropping=decision.drop;
++        }
++        if(experiment==0)check(firstDrop==24&&reconnect==48,"phase step and 80/120 cadence quarantine then reconnect");
++        else if(experiment==4)check(firstDrop==24&&!reconnect&&!dropping,"phase and cadence recover during confirmation");
++        else check(!firstDrop&&!reconnect,experiment==1?"phase step alone passes":
++                   experiment==2?"cadence change alone passes":"invalid clock cannot arm timing lane");
++    }
++    bool scene=false;
++    auto window=[&](CaptureCorruptionGuard& guard,unsigned changes,int64_t phase,bool* allPass=nullptr){
++        CaptureCorruptionGuard::Decision last;
++        for(unsigned i=0;i<24;++i){
++            if(i*changes/24!=(i+1)*changes/24)scene=!scene;
++            last=guard.observe((scene?first:second).view(),phase);
++            if(allPass)*allPass &= !last.drop&&!last.reconnect;
++        }
++        return last;
++    };
++    for(const auto& cadence:{std::array{6u,6u,6u,10u},std::array{7u,8u,7u,11u},std::array{8u,8u,8u,12u}}){
++        CaptureCorruptionGuard guard;
++        bool warmup=true;
++        for(unsigned i=0;i<3;++i)warmup &= !window(guard,cadence[i],50'000).drop;
++        const auto below=window(guard,cadence[3]-1,90'000);
++        // Re-establish the baseline after testing the lower boundary.
++        for(unsigned i=0;i<3;++i)warmup &= !window(guard,cadence[i],50'000).drop;
++        const auto suspect=window(guard,cadence[3],90'000);
++        const auto confirm=window(guard,cadence[3],90'000);
++        check(warmup&&!below.drop&&suspect.drop&&!suspect.reconnect&&confirm.reconnect&&
++              confirm.cause==CaptureCorruptionGuard::Cause::PhaseCadence,
++              cadence[0]==6?"30 fps learns relative timing threshold":
++              cadence[0]==7?"36 fps tolerates 7/8-frame cadence":"40 fps learns relative timing threshold");
++    }
++    for(const auto jump:{300'000,-300'000}){
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,550'000);
++        const auto suspect=window(guard,12,590'000);
++        const auto jumped=window(guard,7,550'000+jump);
++        const auto second=window(guard,8,550'000+jump);
++        const auto third=window(guard,7,550'000+jump);
++        const auto newSuspect=window(guard,11,590'000+jump);
++        const auto newConfirm=window(guard,11,590'000+jump);
++        check(suspect.drop&&!suspect.reconnect&&!jumped.drop&&!second.drop&&!third.drop&&
++              newSuspect.drop&&!newSuspect.reconnect&&newConfirm.reconnect,
++              jump>0?"positive PTS jump clears confirmation and relearns in three windows":
++                     "negative PTS jump clears confirmation and relearns in three windows");
++    }
++    struct TransitionCase {
++        const char* name;
++        int64_t baseline, transitionPhase, corruptPhase;
++        unsigned transitionNovel;
++    };
++    for(const auto& c : {
++        TransitionCase{"17:58 partial 12/24 window preserves clean baseline",50'000,60'000,112'000,12},
++        TransitionCase{"08:16 transition then +1.6 ms joins strong cadence",53'000,61'000,69'000,11},
++        TransitionCase{"S4 strong cadence detects a +0.9 ms phase step",44'000,44'000,53'000,0}
++    }){
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,c.baseline);
++        const bool bridgePassed=c.transitionNovel==0||!window(guard,c.transitionNovel,c.transitionPhase).drop;
++        const auto suspect=window(guard,16,c.corruptPhase);
++        const auto confirm=window(guard,16,c.corruptPhase);
++        check(bridgePassed&&suspect.drop&&!suspect.reconnect&&confirm.reconnect&&
++              suspect.baselinePhase100ns==c.baseline&&confirm.baselinePhase100ns==c.baseline,
++              c.name);
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,50'000);
++        bool passes=true;
++        for(unsigned i=0;i<12;++i)passes &= !window(guard,12,54'000).drop;
++        const auto afterMenu=window(guard,16,63'000);
++        check(passes&&!afterMenu.drop&&afterMenu.baselinePhase100ns==54'000,
++              "normal 60 fps menu with phase shift below +0.8 ms stays clean and relearns");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,46'000);
++        const auto suspect=window(guard,16,96'000);
++        const auto transition=window(guard,10,63'000);
++        const auto confirm=window(guard,16,96'000);
++        check(suspect.drop&&!suspect.reconnect&&transition.drop&&!transition.reconnect&&
++              confirm.reconnect&&confirm.baselinePhase100ns==46'000,
++              "partial gap between qualifying windows keeps clean baseline and first vote");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(const unsigned changes : {8u,7u,8u})window(guard,changes,50'000);
++        const auto borderline=window(guard,10,54'000);
++        const auto suspect=window(guard,16,99'000);
++        const auto confirm=window(guard,16,99'000);
++        check(!borderline.drop&&suspect.drop&&!suspect.reconnect&&confirm.reconnect&&
++              confirm.baselinePhase100ns==50'000,
++              "borderline +2 novelty window cannot invalidate a learned variable cadence");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,50'000);
++        bool passes=true;
++        for(unsigned i=0;i<8;++i)passes &= !window(guard,8,90'000).drop;
++        const auto menu=window(guard,12,90'000);
++        const auto second=window(guard,12,90'000);
++        check(passes&&!menu.drop&&!second.drop&&menu.baselinePhase100ns==73'125,
++              "eight +4 ms phase-only windows track the offset before a 60 fps menu");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,50'000);
++        bool passes=true;
++        for(unsigned i=0;i<300;++i){
++            // One 200 ms window adds 60 ticks at a drift of +1.8 ms/min.
++            window(guard,12,60'000+60*i,&passes);
++        }
++        const auto faster=window(guard,16,80'000);
++        check(passes&&!faster.drop&&faster.baselinePhase100ns>76'000,
++              "60 fps menu with +1 ms phase step and +1.8 ms/min drift relearns");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,50'000);
++        const auto suspect=window(guard,16,90'000);
++        const auto menu=window(guard,12,50'000);
++        bool passes=true;
++        for(unsigned i=0;i<10;++i)window(guard,12,50'000,&passes);
++        check(suspect.drop&&!suspect.reconnect&&!menu.drop&&!menu.reconnect&&passes,
++              "phase recovery into a different cadence clears the pending quarantine");
++    }
++    {
++        CaptureCorruptionGuard guard;
++        for(unsigned i=0;i<3;++i)window(guard,8,50'000);
++        const auto suspect=window(guard,16,90'000);
++        const auto first=window(guard,11,61'000);
++        const auto second=window(guard,11,61'000);
++        const auto third=window(guard,11,61'000);
++        const auto again=window(guard,16,90'000);
++        check(suspect.drop&&first.drop&&second.drop&&!third.drop&&again.drop&&!again.reconnect,
++              "confirmation keeps its first vote across at most two anomalous transitions");
++    }
++    veyra::source::CaptureCorruptionRetry retry;
++    using namespace std::chrono;
++    const auto t=steady_clock::time_point{};
++    check(retry.delay(t)==seconds(0)&&retry.delay(t+seconds(2))==seconds(5)&&
++        retry.delay(t+seconds(10))==seconds(30)&&retry.delay(t+seconds(71))==seconds(0),
++        "rolling 60-second corruption reconnect cooldown");
++}
++
++void uploadTests() {
++    ComPtr<IDXGIFactory4> factory;
++    ComPtr<IDXGIAdapter> warp;
++    ComPtr<ID3D12Device> device;
++    ComPtr<ID3D12Fence> fence;
++    const bool ready=SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))&&
++        SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)))&&
++        SUCCEEDED(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)))&&
++        SUCCEEDED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
++    check(ready,"CPU WARP device and unsignalled fence");
++    if(!ready)return;
++    using namespace veyra::pipeline;
++    auto* frame=allocCaptureUploadFrame(device.Get(),AV_PIX_FMT_P010,192,108);
++    check(frame!=nullptr,"P010 upload buffer");
++    if(!frame)return;
++    auto* info=captureUploadFrame(frame);
++    check(selectCaptureUploadTarget(*frame)&&info->direct,"idle slot uses mapped upload");
++    info->mapped[0]=47;
++    info->mapped[info->chromaOffset]=83;
++    info->gpuRead(fence.Get(),1);
++    av_max_alloc(128);
++    const bool rejected=!selectCaptureUploadTarget(*frame);
++    av_max_alloc(std::numeric_limits<int>::max());
++    check(rejected&&info->gpuBusy()&&!info->cpu&&frame->data[0]==info->mapped&&
++          info->mapped[0]==47&&info->mapped[info->chromaOffset]==83,
++          "busy slot OOM returns false with both planes untouched");
++    check(selectCaptureUploadTarget(*frame)&&info->cpu&&!info->direct&&frame->data[0]==info->cpu&&
++          frame->data[1]==info->cpu+info->chromaOffset,"busy slot selects independent CPU planes");
++    const bool retired=SUCCEEDED(fence->Signal(1))&&selectCaptureUploadTarget(*frame)&&info->direct&&
++        frame->data[0]==info->mapped;
++    check(retired,"retired fence restores direct upload");
++    av_frame_free(&frame);
++}
++
++P010 worstCaseSeamTexture() {
++    P010 sample(2560,1440);
++    uint32_t noise=42;
++    auto next=[&]{
++        noise^=noise<<13;
++        noise^=noise>>17;
++        noise^=noise<<5;
++        return noise&63;
++    };
++    // Every candidate stripe supplies seam votes, and the same horizontal
++    // boundary passes the luma check across all viable strip pairs.
++    for(unsigned y=0;y<sample.height;++y){
++        const unsigned level=y<sample.height/2?295:500;
++        for(unsigned x=0;x<sample.width;++x)
++            sample.y()[size_t(y)*sample.width+x]=uint16_t((level+next())<<6);
++    }
++    for(unsigned y=0;y<sample.height/2;++y){
++        for(unsigned x=0;x<sample.width/2;++x){
++            const unsigned stripe=((2*x+1)*CaptureCorruptionGuard::columns/sample.width)%2;
++            const unsigned u=360+next();
++            const unsigned v=u+(stripe==0?85+next():0);
++            auto* cell=sample.uv()+size_t(y)*sample.width+2*x;
++            cell[0]=uint16_t(u<<6);
++            cell[1]=uint16_t(v<<6);
++        }
++    }
++    return sample;
++}
++
++void benchmark(const P010& frame, const char* label, bool expectedBad) {
++    using Clock=std::chrono::steady_clock;
++    std::vector<double> samples;
++    constexpr unsigned loops=3000;
++    samples.reserve(loops);
++    unsigned hits=0;
++    CaptureCorruptionGuard guard;
++    for(unsigned i=0;i<loops;++i){
++        const auto before=Clock::now();
++        const auto decision=guard.observe(frame.view(),50'000);
++        const auto after=Clock::now();
++        samples.push_back(std::chrono::duration<double,std::milli>(after-before).count());
++        hits+=decision.drop;
++        if(decision.drop)guard={};
++    }
++    std::sort(samples.begin(),samples.end());
++    std::printf("BENCH %s n=%u hits=%u p50=%.4f p95=%.4f p99=%.4f max=%.4f ms\n",
++                label,loops,hits,samples[loops/2],samples[loops*95/100],samples[loops*99/100],samples.back());
++    check(samples[loops*99/100]<.15,"P010 guard p99 < 0.15 ms");
++    check(hits==(expectedBad?loops:0),"benchmark frames preserve expected classification");
++}
++
++int replay(unsigned width, unsigned height, bool expectedBad) {
++    _setmode(_fileno(stdin),_O_BINARY);
++    P010 frame(width,height);
++    unsigned hit=0, noiseHits=0, total=0, minRows=CaptureCorruptionGuard::rows, maxRows=0;
++    unsigned minQuiet=100, minChroma=100, minLuma=CaptureCorruptionGuard::columns;
++    std::array<unsigned,CaptureCorruptionGuard::rows+1> histogram{};
++    while (const auto n=std::fread(frame.words.data(),sizeof(uint16_t),frame.words.size(),stdin)) {
++        if (n!=frame.words.size()) return 2;
++        const auto decision=CaptureCorruptionGuard{}.observe(frame.view(),std::nullopt);
++        noiseHits+=decision.cause==CaptureCorruptionGuard::Cause::ChromaNoise;
++        if (total<5 || decision.drop!=expectedBad)
++            std::printf("frame=%u drop=%d seamRows=%u quiet=%u chroma=%u std=%.2f lumaStep=%u saturated=%u flipX=%u flipY=%u byteOffset=%u\n",
++                        total,decision.drop,decision.seamRows,decision.quietPercent,decision.chromaPercent,
++                        decision.chromaDeviation,decision.lumaStepPoints,decision.saturatedPercent,
++                        decision.flipXPercent,decision.flipYPercent,decision.byteOffsetPercent);
++        if(decision.drop){
++            ++hit;
++            minQuiet=std::min(minQuiet,decision.quietPercent);
++            minChroma=std::min(minChroma,decision.chromaPercent);
++            minLuma=std::min(minLuma,decision.lumaStepPoints);
++        }
++        ++total;
++        minRows=std::min(minRows,decision.seamRows);
++        maxRows=std::max(maxRows,decision.seamRows);
++        ++histogram[decision.seamRows];
++    }
++    unsigned median=0, count=0;
++    for (;median<histogram.size();++median) {
++        count+=histogram[median];
++        if(count>total/2)break;
++    }
++    std::printf("REPLAY total=%u hits=%u noiseHits=%u seamRows(min/median/max)=%u/%u/%u minQuietPct=%u minChromaPct=%u minLumaStep=%u\n",
++                total,hit,noiseHits,minRows,median,maxRows,minQuiet,minChroma,minLuma);
++    return total && hit==(expectedBad?total:0) ? 0 : 1;
++}
++}
++
++int main(int argc,char** argv) {
++    if(argc==5&&std::strcmp(argv[1],"--replay")==0)
++        return replay(unsigned(std::strtoul(argv[2],nullptr,10)),unsigned(std::strtoul(argv[3],nullptr,10)),std::strcmp(argv[4],"bad")==0);
++    const auto good=testScene(false);
++    const auto bad=testScene(true);
++    pixelTests(good,bad);
++    noiseTests();
++    byteOffsetTests(good);
++    cadenceTests();
++    uploadTests();
++    benchmark(good,"textured-clean",false);
++    benchmark(bad,"wrapped",true);
++    const auto worst=worstCaseSeamTexture();
++    const auto seam=CaptureCorruptionGuard{}.observe(worst.view(),std::nullopt);
++    check(!seam.drop&&seam.seamRows==18,"worst-case striped texture supplies all 18 seam votes");
++    benchmark(worst,"worst-seam-texture",false);
++    return failures?1:0;
++}
+-- 
+2.55.0.windows.5
+

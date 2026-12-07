@@ -195,7 +195,7 @@ Veyra 每秒输出一条 `aux-sync` 状态日志，包含小数 `leadMs`、`lear
 HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的运动矢量（`RG16F`）与深度（`R32F`）：
 
 - **内部平坦区**（周围 4 格运动差异 `≤ 0.75 px` 且深度差异 `≤ 8%`）：走边缘感知**双线性插值**，平滑无块状感。
-- **物体边缘与轮廓**：以最近网格为起点，在周围 `3 × 3` 原生网格、**NVIDIA 光流矢量**（仅 `hybrid` 模式）和零运动候选之间投票；代价函数采用 BT.2020 亮度权重的 5 点采样式重投影残差。**即便运动矢量选了光流，深度也始终来自选中的原生网格。**
+- **物体边缘与轮廓**：以最近网格为起点，对周围 `3 × 3` 原生网格结合 **9 点 RGB 时序重投影残差**与**当前帧联合双边色彩匹配**（专治遮挡后新露出的背景边缘），保持原生 `(MV, depth)` 成对选用，避免单帧零运动覆写误杀移动中的平滑天空或云层；在 `hybrid` 模式下，仅当 **NVIDIA 光流矢量** 相对原生候选达到严格改善门槛时才接管运动矢量，且**深度始终取自选中的原生网格**。
 - **HUD 矛盾保护**：若原生几何显示某像素正在运动（`> 1.5 px`）但实际显示像素静止不动，逐像素历史置信度递增（每次矛盾 `+0.125`，真实运动每帧 `-0.016`）；超过 `0.5` 即判定为界面叠层，强制赋予**零运动 + 最近深度**，避免小地图、准星与字幕出现拖影或撕裂。
 - **MV 爆发帧兜底**：当帧带有 `FLAG_MV_INVALID` 或未通过 PC 侧健康检查（`≥ 8` 格触顶 `±32767` 或 `≥ 1%` 格超 `512 px`）时，Veyra **保留原生深度与 FOV**，仅把运动矢量切回 NVOF，并在连续 10 对干净帧后再切回原生 MV（`mv-fallback … seed=0`）。NR 路径在回退期间仍保持内部区域深度的**双线性连续性**。
 
@@ -203,7 +203,7 @@ HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的�
 
 | 消费管线 | 运动矢量 | 深度约定 | 额外参数 |
 |---|---|---|---|
-| **DLSS 帧生成（FG）** | 原生与混合融合（当前帧指向前一帧，工作分辨率像素单位） | 转换为**正向深度 Normal-Z**（`saturate((1000/999.9)·(1 − 0.1·z/near))`，`0.1–1000 m`） | 外部 FOV 写入 `cameraFOV` 与投影矩阵；仅 `raw` 模式置位 `motionVectorsDilated` |
+| **DLSS 帧生成（FG）** | 原生与混合融合（当前帧指向前一帧 `+(prev − curr)`，工作分辨率像素单位，`mvecScale = +1.0, +1.0`） | 转换为**正向深度 Normal-Z**（`saturate((1000/999.9)·(1 − 0.1·z/near))`，`0.1–1000 m`），显式设置 `minRelativeLinearDepthObjectSeparation = 40.0f` | 外部 FOV 写入 `cameraFOV` 与投影矩阵；CPU 6-DOF 刚体背景求解器（`AuxCameraMotion`，中位约 `0.16 ms`）每帧合成互逆行主序 `ClipToPrevClip` / `PrevClipToClip`（切镜、重置或重度遮挡自动回退单位阵）；仅 `raw` 模式置位 `motionVectorsDilated` |
 | **DLSSNR 神经渲染（NR）** | 原生与 NVOF 融合（无色差保护路径） | **保留原生反向深度：`1.0 = 最近`、`0.0 = 最远`**，与 Veyra 的 `DLSSNR.DepthInverted = 1` 完全匹配 | HUD 区域自动锁定静止运动 + 最近深度（`1.0`） |
 
 两路消费者共享双缓冲上传资源 `upload[parity]`，各自追踪 GPU 读取栅栏（`readThrough[parity]`）与描述符表，确保 CPU 绝不会覆写 GPU 仍在读取的数据。渲染线程获取邮箱互斥锁采用**零超时非阻塞尝试（`try-lock`）**，**绝不阻塞等待网络**；若槽位正忙则仅该帧回退至默认光流。
@@ -437,6 +437,7 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 | `VEYRA_AUX_MODE` | **`hybrid`**（默认）、`native`、`raw` | `hybrid`：边缘在原生 MV、NVOF 与静止候选间融合；`native`：仅在原生 MV 与静止间选择；`raw`：纯最近网格展开，不做融合。其他未识别值默认按 `hybrid` 处理 |
 | `VEYRA_AUX_NR` | `1`（默认）/ `0` | 是否同步向 DLSSNR 注入原生引导；设为 `0`（或加 `-DisableNrGuidance`）仅用于 FG |
 | `VEYRA_AUX_DUMP` | *（默认不设置）* / `<路径>` | 可选诊断配对抓取（记录 QPC 采集时间戳、`160 × 90` 缩略图与邮箱快照；硬上限 2,400 帧 / 768 MiB；未设置时零开销）；可通过 `veyra_guidance_tests.exe --replay <路径>` 离线回放验证 |
+| `VEYRA_DLSSG_CAMERA_MATRICES` | `1`（默认）/ `0` | 可选 A/B 开关，控制是否向 DLSS-G 注入 CPU 6-DOF `ClipToPrevClip` / `PrevClipToClip` 相机矩阵（`0` 强制退回单位阵）；其余调试覆写：`VEYRA_DLSSG_MVEC_LEGACY=1`、`VEYRA_DLSSG_DEPTH_SEP=<浮点数>`、`VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1` |
 
 **Veyra 界面设置：** 选择 Elgato 采集源的 **P010** 格式，开启**自动去重（content dedup）**，将帧生成运动来源设为**光流（Optical Flow）**，选择 **DLSS 帧生成 3×** 并开启 **DLSSNR**。外部引导仅在 FG 与 NR 处于基于光流的运动模式下挂载；挂载成功后日志会打印 `aux-guidance ready for P010/NV12 capture pairs fg=… nr=…`。
 
@@ -492,16 +493,19 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.4 + 兼容 v2.2.3）──
 │   ├── veyra-v2.2.4-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.4 (d4f731f) 的合并补丁
-│   ├── patches-v224/0001…0012-*.patch    v2.2.4 完整 12 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v224/0001…0015-*.patch    v2.2.4 完整 15 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
 │   ├── patches/0001…0010-*.patch         旧版 v2.2.3 10 提交 `git am` 补丁序列
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与运行期打包脚本
 │   ├── include/veyra/pipeline/AuxGuidance.h          ┐
+│   ├── include/veyra/pipeline/AuxCameraMotion.h      │
 │   ├── include/veyra/source/CaptureCorruptionGuard.h │ 核心新增源码的独立查阅副本
 │   ├── src/pipeline/AuxGuidance.cpp                  │ （与补丁后代码完全一致）
+│   ├── src/pipeline/AuxCameraMotion.cpp              │
 │   ├── src/pipeline/AuxFuse.h                        │
 │   ├── tests/integration/GuidanceProviderTests.cpp   │
-│   └── tests/unit/CaptureCorruptionTests.cpp         ┘
+│   ├── tests/unit/CaptureCorruptionTests.cpp         │
+│   └── tests/unit/DlssgCameraMotionTests.cpp         ┘
 └── scripts/
     └── Launch-Veyra-PS5-Aux.ps1      自动拉起 bridge.py 并携带环境变量启动补丁版 Veyra
 ```
@@ -542,14 +546,14 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) 为 Veyra-NRVideo 应用补丁并编译
 
-**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low、假性调度降档修复，以及 Elgato 4K Pro 1440p120 P010 采集坏帧首帧拦截与静默重连，可通过 `VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1` 旁路）：**
+**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low、假性调度降档修复、强化版 Elgato 4K Pro 1440p120 P010 采集坏帧首帧拦截与静默重连、修正版 DLSS-G 运动矢量缩放与深度分离阈值 + CPU 6-DOF 相机矩阵，以及 9 点 RGB / 联合双边 `AuxFuse` 剪影边缘融合）：**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux-v224 v2.2.4
 
-# 方式一：保留完整 12 个提交历史（推荐，Git Bash）
+# 方式一：保留完整 15 个提交历史（推荐，Git Bash）
 git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
 # 方式二：一次性应用合并补丁
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
@@ -569,7 +573,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 
 配置前脚本会逐项检查：Qt `6.8.3\msvc2022_64`、含 `avfilter` 的 FFmpeg 开发包、OpenSSL、NVIDIA DLSS SDK（`nvsdk_ngx_s.lib`）、NVIDIA Optical Flow SDK `5.0.7`、AMD FidelityFX SDK `2.4.0`、`nv-codec-headers-13.0`、CUDA 驱动头文件、XeSS `3.0.2`、AMF SDK `1.5.3`、vcpkg `libass`（`x64-windows-static`）以及含 DirectML 的 ONNX Runtime。上述第三方 SDK **均不包含在本仓库中**。
 
-`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_capture_corruption_tests`、`veyra_live_timing_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`、`veyra_frame_analyzer`。
+`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_dlssg_camera_tests`、`veyra_capture_corruption_tests`、`veyra_live_timing_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`、`veyra_frame_analyzer`。
 
 </details>
 
@@ -625,7 +629,9 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 
 | 测试套件 | 覆盖范围 | 结果 |
 |---|---|---|
-| `GuidanceProviderTests`（`veyra_guidance_tests`） | 光学标记解码、亮度缩略图（快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（锁帧/滑行/静止与切镜按 `lead` 取数及 2 px MV 守门/3 次胜出 `lag` 滞后/学习延迟/断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid` 融合、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`130 / 130`** 通过 |
+| `GuidanceProviderTests`（`veyra_guidance_tests`） | 光学标记解码、亮度缩略图（快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（锁帧/滑行/静止与切镜按 `lead` 取数及 2 px MV 守门/3 次胜出 `lag` 滞后/学习延迟/断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid` 融合及 9 点 RGB / 联合双边剪影边缘回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`150 / 150`** 通过 |
+| `DlssgCameraMotionTests`（`veyra_dlssg_camera_tests`） | CPU 6-DOF 刚体背景求解、多假设共识与严格 >50% 多数门槛、PTX 行主序 `ClipToPrevClip` / `PrevClipToClip` 重投影一致性、216 组混合深度/遮挡/噪声压测矩阵（0 误判）、切镜/重置/退化安全回退 | **`272 / 272`** 通过 |
+| `CaptureCorruptionTests`（`veyra_capture_corruption_tests`） | P010 卷绕接缝、奇数字节偏移色度噪点、归零/暗部溢出色度超色域荧光绿检测、静止画面相位基线追踪、重配暂停窗口及 BT.709/BT.2020 合法绿色零误报保护 | **`87 / 87`** 通过 |
 | `pc_check.cpp` | 复用与 Veyra 补丁完全一致的 `Input`、着色器与纹理，通过真实本机回环 UDP 与 D3D12 WARP 运行 | **`15 / 15`** 采集判定通过 + **`3` 组** GPU 回读（每组 4 像素坐标校验）通过 |
 | `fsr_check.h` | 真实 AMD FSR 3.1.6 插帧提供方接收 UDP 引导（RGB10/PQ 输入） | **`11` 次**调度、**`9 / 9`** PQ 中点像素校验全部命中相邻帧中点 |
 | `test_bridge.py` | 60 字节帧头、CRC32、乱序/重复/冲突分片、50 ms / 4 帧重组上限、16 槽回绕、400 ms 过期窗口、`VGA2` 原生库与纯 Python 一致性 | Python `unittest` 全部通过（无本地 `.bin` 快照时自动跳过 3 项快照用例） |

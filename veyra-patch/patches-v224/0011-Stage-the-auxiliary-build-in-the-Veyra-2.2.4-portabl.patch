@@ -1,7 +1,7 @@
 From ec0875c85f1e1f37972ab1c2471f5f76cb456300 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sun, 6 Dec 2026 03:11:02 +0800
-Subject: [PATCH 11/12] Stage the auxiliary build in the Veyra 2.2.4 portable
+Subject: [PATCH 11/15] Stage the auxiliary build in the Veyra 2.2.4 portable
  layout
 
 ---

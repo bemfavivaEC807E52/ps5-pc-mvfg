@@ -1,7 +1,7 @@
 From 3264bab9579189f0e6e09c4709505b8a5101cd94 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 22:04:57 +0800
-Subject: [PATCH 07/12] Protect auxiliary NR HUD and retain sync through
+Subject: [PATCH 07/15] Protect auxiliary NR HUD and retain sync through
  capture hitches
 
 (cherry picked from commit 20fe7cd835739fafdd335c20e4978375cbf03ca7)

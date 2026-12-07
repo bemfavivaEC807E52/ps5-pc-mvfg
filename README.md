@@ -195,7 +195,7 @@ Once per second, Veyra logs an `aux-sync` line with sub-millisecond `leadMs`, `l
 An HLSL compute pass turns the 320 × 180 grid into full working-resolution motion (`RG16F`) and depth (`R32F`). For each output pixel:
 
 - **Interior** (the 4 surrounding cells agree within 0.75 px of motion and 8 % of depth): edge-aware **bilinear** interpolation.
-- **Edges and silhouettes:** start from the nearest cell, then vote among the 3 × 3 neighbouring native cells, the **NVIDIA Optical Flow** vector (`hybrid` mode only) and a zero-motion candidate. The vote uses a 5-tap luma cost against the previous colour frame, warped by each candidate (BT.2020 luma weights). **Depth always comes from the selected native cell**, even when optical flow wins on motion.
+- **Edges and silhouettes:** start from the nearest cell, then score the 3 × 3 neighbouring native cells with a **9-tap RGB temporal cost** plus **current-frame joint-bilateral colour matching** for newly disoccluded rim pixels (keeping native `(MV, depth)` pairs intact, without a single-frame zero-motion override that would zero out moving low-texture sky or clouds). In `hybrid` mode, the **NVIDIA Optical Flow** vector is allowed to override motion only when it clears a strict improvement threshold over native candidates, while **depth always comes from the selected native cell**.
 - **HUD contradiction guard:** if geometry says a pixel is moving (more than 1.5 px) but the displayed colour stayed put, a per-pixel history accumulator rises (+0.125 per contradiction, −0.016 per frame of real motion). Above 0.5 the pixel is treated as an overlay: **zero motion and nearest depth**. HUD elements and subtitles stay sharp.
 - **MV burst fallback:** when a frame is `FLAG_MV_INVALID`, or fails the PC sanity check (8 or more cells clamped at ±32767, or 1 % of cells beyond 512 px), Veyra keeps the external **depth and FOV**, uses NVOF motion, and keeps NVOF for 10 clean pairs before switching back to native MVs (`mv-fallback … seed=0`). On the NR path, depth in interior areas stays **bilinearly continuous** during the fallback.
 
@@ -203,7 +203,7 @@ An HLSL compute pass turns the 320 × 180 grid into full working-resolution moti
 
 | Consumer | Motion | Depth convention | Extras |
 |---|---|---|---|
-| **DLSS Frame Generation** | Native and fused, current-to-previous, in working pixels | Converted to **normal-Z** (`saturate((1000/999.9)·(1 − 0.1·z/near))`, 0.1–1000 m) | External FOV feeds `cameraFOV` and the projection matrix. `motionVectorsDilated` is set only in `raw` mode |
+| **DLSS Frame Generation** | Native and fused, current-to-previous (`+(prev − curr)`), in working pixels (`mvecScale = +1.0, +1.0`) | Converted to **normal-Z** (`saturate((1000/999.9)·(1 − 0.1·z/near))`, 0.1–1000 m), `minRelativeLinearDepthObjectSeparation = 40.0f` | External FOV feeds `cameraFOV` and projection; CPU 6-DOF rigid background solver (`AuxCameraMotion`, ~0.16 ms median) feeds exact inverse row-major `ClipToPrevClip` / `PrevClipToClip` (safe identity fallback on cuts/resets/heavy occlusion). `motionVectorsDilated` is set only in `raw` mode |
 | **DLSSNR Neural Rendering** | Native and NVOF-adapted, colorless fusion path | **Reversed-Z kept as is: `1.0 = near`, `0.0 = far`**, matching Veyra's `DLSSNR.DepthInverted = 1` | HUD → static motion with nearest depth (`1.0`) |
 
 Both consumers share two upload buffers, `upload[parity]`, each with its own fence value (`readThrough[parity]`) and its own descriptor tables. The CPU never overwrites a buffer the GPU is still reading. The render thread only *tries* the mailbox mutex, with a zero timeout, and **never waits on the network**. If a slot is busy, Veyra falls back to its configured optical flow for that frame.
@@ -435,6 +435,7 @@ Logs are written to `/data/ps5-framegen-logs/`: `ps5-mvexport.txt`, `ps5-mvexpor
 | `VEYRA_AUX_MODE` | **`hybrid`** (default), `native`, `raw` | `hybrid`: native, NVOF and static candidates at edges. `native`: native and static candidates only. `raw`: nearest-cell unpack, no fusion. Any unrecognized value defaults to `hybrid` |
 | `VEYRA_AUX_NR` | `1` (default) / `0` | Routes guidance to DLSSNR. `0` keeps it for FG only (`-DisableNrGuidance`) |
 | `VEYRA_AUX_DUMP` | *(unset by default)* / `<path>` | Optional diagnostic paired dump (capture QPC timestamps, `160 × 90` thumbnails, and mailbox snapshots; capped at 2,400 frames / 768 MiB; zero overhead when unset). Replay offline via `veyra_guidance_tests.exe --replay <path>` |
+| `VEYRA_DLSSG_CAMERA_MATRICES` | `1` (default) / `0` | Optional A/B toggle for CPU 6-DOF `ClipToPrevClip` / `PrevClipToClip` matrices (`0` forces identity matrices). Additional debug overrides: `VEYRA_DLSSG_MVEC_LEGACY=1`, `VEYRA_DLSSG_DEPTH_SEP=<float>`, `VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1` |
 
 **In the Veyra UI:** select the Elgato capture source in **P010**, turn on **automatic content dedup**, set the frame-generation motion source to **Optical Flow** (or **Auto** where it applies), choose **DLSS FG 3×**, and turn on **DLSSNR**. External guidance only attaches when FG and NR are using flow-based motion. When it attaches, Veyra logs `aux-guidance ready for P010/NV12 capture pairs fg=… nr=…`.
 
@@ -490,16 +491,19 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.4 primary + v2.2.3 legacy) ──
 │   ├── veyra-v2.2.4-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.4 (d4f731f)
-│   ├── patches-v224/0001…0012-*.patch    the v2.2.4 change as a `git am` series (recommended)
+│   ├── patches-v224/0001…0015-*.patch    the v2.2.4 change as a `git am` series (recommended)
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)
 │   ├── patches/0001…0010-*.patch         the legacy v2.2.3 `git am` series
 │   ├── build-aux.ps1                      MSVC + CMake + Ninja build and runtime staging
 │   ├── include/veyra/pipeline/AuxGuidance.h       ┐
+│   ├── include/veyra/pipeline/AuxCameraMotion.h   │
 │   ├── include/veyra/source/CaptureCorruptionGuard.h │ reference copies of the key sources
 │   ├── src/pipeline/AuxGuidance.cpp               │ (identical to the patched tree)
+│   ├── src/pipeline/AuxCameraMotion.cpp           │
 │   ├── src/pipeline/AuxFuse.h                     │
 │   ├── tests/integration/GuidanceProviderTests.cpp│
-│   └── tests/unit/CaptureCorruptionTests.cpp      ┘
+│   ├── tests/unit/CaptureCorruptionTests.cpp      │
+│   └── tests/unit/DlssgCameraMotionTests.cpp      ┘
 └── scripts/
     └── Launch-Veyra-PS5-Aux.ps1      starts bridge.py and the patched Veyra with aux env vars
 ```
@@ -541,14 +545,14 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) Patching and building Veyra-NRVideo
 
-**Recommended: Veyra v2.2.4 (`d4f731f`, includes fixed-refresh pacing, 200 ms DXGI scanout 1% Low, false FG step-down fixes, and Elgato 4K Pro 1440p120 P010 capture-corruption guard with silent reconnect; bypass via `VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1`):**
+**Recommended: Veyra v2.2.4 (`d4f731f`, includes fixed-refresh pacing, 200 ms DXGI scanout 1% Low, false FG step-down fixes, hardened Elgato 4K Pro 1440p120 P010 capture-corruption guard with silent reconnect, corrected DLSS-G MV scaling & depth separation with CPU 6-DOF camera matrices, and 9-tap RGB / joint-bilateral `AuxFuse` silhouette rim matching):**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux-v224 v2.2.4
 
-# Either: the 12-commit series (Git Bash)
+# Either: the 15-commit series (Git Bash)
 git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
 # or: the single combined diff
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
@@ -568,7 +572,7 @@ The patch adds `build-aux.ps1` to the Veyra root. It builds with **MSVC 2022 (to
 
 The script checks that each of these exists before it configures: Qt `6.8.3\msvc2022_64`, an FFmpeg dev prefix with `avfilter`, OpenSSL, the NVIDIA DLSS SDK (`nvsdk_ngx_s.lib`), NVIDIA Optical Flow SDK `5.0.7`, FidelityFX SDK `2.4.0`, `nv-codec-headers-13.0`, CUDA driver headers, XeSS `3.0.2`, AMF SDK `1.5.3`, vcpkg `libass` (`x64-windows-static`) and ONNX Runtime with DirectML. These are **not** in this repository.
 
-`-Stage` copies the runtime from an **official** `Veyra-2.2.4-NVIDIA-win64-portable` release (or `v2.2.3` on the legacy patch) that you extract under `-OfficialRoot` (from the official releases page, checked against `SHA256SUMS.txt`). Staging also checks the bundled FFmpeg and vendor runtime manifests against the release's own SHA-256 manifest. Targets built: `veyra_qml_ui`, `veyra_guidance_tests`, `veyra_capture_corruption_tests`, `veyra_live_timing_tests`, `veyra_runtime_probe`, `veyra_dlssg_unlock_probe`, `veyra_fg_harness`, `veyra_fsr_upscale_probe`, `veyra_frame_analyzer`.
+`-Stage` copies the runtime from an **official** `Veyra-2.2.4-NVIDIA-win64-portable` release (or `v2.2.3` on the legacy patch) that you extract under `-OfficialRoot` (from the official releases page, checked against `SHA256SUMS.txt`). Staging also checks the bundled FFmpeg and vendor runtime manifests against the release's own SHA-256 manifest. Targets built: `veyra_qml_ui`, `veyra_guidance_tests`, `veyra_dlssg_camera_tests`, `veyra_capture_corruption_tests`, `veyra_live_timing_tests`, `veyra_runtime_probe`, `veyra_dlssg_unlock_probe`, `veyra_fg_harness`, `veyra_fsr_upscale_probe`, `veyra_frame_analyzer`.
 
 </details>
 
@@ -624,7 +628,9 @@ The launcher restarts any `bridge.py receive` process that is older than the `br
 
 | Suite | Scope | Result |
 |---|---|---|
-| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (fast and generic paths, NV12 and P010, flipped strides), `VGM2` QPC microsecond timing & `VGM1` rejection, sync state machine (lock, coast, static/post-cut lead-prior & 2 px MV guard, 3-win `lag` hysteresis, learned lead, absent-frame tolerance), paired dump + `--replay`, raw/native/hybrid fusion, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **130 / 130** on RTX 4090 |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (fast and generic paths, NV12 and P010, flipped strides), `VGM2` QPC microsecond timing & `VGM1` rejection, sync state machine (lock, coast, static/post-cut lead-prior & 2 px MV guard, 3-win `lag` hysteresis, learned lead, absent-frame tolerance), paired dump + `--replay`, raw/native/hybrid fusion & 9-tap RGB / joint-bilateral silhouette rim regressions, camera-fit lifecycle, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **150 / 150** on RTX 4090 |
+| `DlssgCameraMotionTests` (`veyra_dlssg_camera_tests`) | 6-DOF rigid background camera solver, multi-hypothesis consensus & strict >50% majority gate, PTX row-major `ClipToPrevClip` / `PrevClipToClip` reprojection parity, 216-case mixed-depth / occlusion / noise stress matrix (0 false accepts), cut/reset/degenerate fallback | **272 / 272** |
+| `CaptureCorruptionTests` (`veyra_capture_corruption_tests`) | P010 wrap-seam, odd-byte-shift chroma noise, out-of-gamut neon-green zeroed/dark-luma UV planes, static-phase baseline tracking, pause-on-reconfigure & BT.709/BT.2020 false-positive guards | **87 / 87** |
 | `pc_check.cpp` | Same `Input`, marker decoder, shaders and textures as the Veyra patch, over real loopback UDP and D3D12 WARP | **15 / 15** capture decisions (first frame, reorder, duplicate, loss, bad CRC, corrupt marker, expiry, session, size, GPU slot busy, cut and recovery) and **3** GPU readback pairs, each checked at 4 pixel positions |
 | `fsr_check.h` | Real FSR 3.1.6 provider fed with guidance received over UDP, RGB10/PQ input | **11** dispatches, **9 / 9** PQ midpoint comparisons hit the midpoint between neighbouring frames |
 | `test_bridge.py` | 60-byte framing, CRC, reorder, duplicate and conflicting fragments, 50 ms / 4-frame reassembly budget, 16-slot wraparound, 400 ms retention, VGA2 native vs Python parity | Python `unittest` |

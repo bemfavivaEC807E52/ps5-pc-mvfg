@@ -1,7 +1,7 @@
 From 5056661c8ff0acf461a83dc24ee8a26a64a0d82e Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 08:06:45 +0800
-Subject: [PATCH 02/12] Preserve external depth during motion-vector bursts
+Subject: [PATCH 02/15] Preserve external depth during motion-vector bursts
 
 (cherry picked from commit 758fc7ee1ec1c294424c3604f62d72932b4d65a0)
 ---

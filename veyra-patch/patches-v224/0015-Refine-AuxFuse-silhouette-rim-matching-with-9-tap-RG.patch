@@ -1,0 +1,242 @@
+From d410fcd004eb3185fcf42d73ee0df1d6aa19d286 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:25:45 +0800
+Subject: [PATCH 15/15] Refine AuxFuse silhouette rim matching with 9-tap RGB
+ and bilateral selection
+
+Eliminate the ~12 px speckled halo along foreground/background silhouettes
+during fast camera pans:
+
+- Remove the single-frame zero-motion override in silhouette voting that
+  overwrote moving low-texture backgrounds (clouds, pavement) with MV=0 while
+  leaving far depth attached (persistent HUD protection remains handled by the
+  multi-frame contradiction latch).
+- Upgrade silhouette candidate scoring from 5-tap luma to 9-tap RGB temporal
+  matching plus current-frame joint-bilateral color selection for newly
+  disoccluded rim pixels, keeping native (MV, depth) pairs intact.
+- Tighten NVOF silhouette fallback thresholds so marginal optical-flow noise
+  cannot steal clean native foreground/background edges, with 3 GPU regression
+  cases in GuidanceProviderTests.
+---
+ src/pipeline/AuxFuse.h                      | 105 ++++++++++++++------
+ tests/integration/GuidanceProviderTests.cpp |  59 +++++++++++
+ 2 files changed, 135 insertions(+), 29 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 90cb4f5..f3df33b 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -30,20 +30,49 @@ float3 cell(int2 grid) {
+ }
+ 
+ static const float3 lumaWeights = float3(0.2627, 0.6780, 0.0593);
+-static const int2 taps[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
++static const float3 rgbWeights = float3(0.35, 0.45, 0.20);
++static const int2 taps[9] = {
++    int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
++    int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
++};
++static const int2 cellOffsets[9] = {
++    int2(-1, -1), int2(0, -1), int2(1, -1),
++    int2(-1,  0), int2(0,  0), int2(1,  0),
++    int2(-1,  1), int2(0,  1), int2(1,  1)
++};
+ 
+ float previousLuma(float2 pixel) {
+     float2 uv = (pixel + 0.5) / float2(workW, workH);
+     return dot(previousColor.SampleLevel(linearClamp, uv, 0).rgb, lumaWeights);
+ }
+ 
+-float vote(int2 p, float2 mv, float ys[5]) {
+-    float cost = 0;
++float voteRgb(int2 p, float2 mv, float3 colors[9]) {
++    int2 last = int2(workW, workH) - 1;
++    float2 warped = float2(p) + mv;
++    float cost = 9.0;
++    if (all(warped >= 0.0) && all(warped <= float2(last))) {
++        cost = 0.0;
++        [unroll] for (int i = 0; i < 9; ++i) {
++            int2 q = clamp(p + taps[i], int2(0, 0), last);
++            float2 uv = (float2(q) + mv + 0.5) / float2(workW, workH);
++            float3 prior = previousColor.SampleLevel(linearClamp, uv, 0).rgb;
++            cost += dot(abs(colors[i] - prior), rgbWeights);
++        }
++    }
++    return cost / 9.0;
++}
++
++float spatialColorCost(float3 color, int2 gridCell) {
++    int2 last = int2(workW, workH) - 1;
++    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
++    int2 center = clamp(int2(floor((float2(gridCell) + 0.5) * float2(workW, workH) /
++                                  float2(gridW, gridH))), int2(0, 0), last);
++    float3 average = 0;
+     [unroll] for (int i = 0; i < 5; ++i) {
+-        int2 q = clamp(p + taps[i], int2(0, 0), int2(workW, workH) - 1);
+-        cost += abs(ys[i] - previousLuma(float2(q) + mv));
++        int2 q = clamp(center + taps[i], int2(0, 0), last);
++        average += currentColor.Load(int3(q, 0)).rgb;
+     }
+-    return cost / 5.0;
++    return dot(abs(color - average * 0.2), rgbWeights);
+ }
+ 
+ [numthreads(8, 8, 1)]
+@@ -64,34 +93,53 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+     if (!interior && hasColor != 0) {
+-        float ys[5];
+-        [unroll] for (int i = 0; i < 5; ++i) {
+-            int2 q = clamp(p + taps[i], int2(0, 0), int2(workW, workH) - 1);
+-            ys[i] = dot(currentColor.Load(int3(q, 0)).rgb, lumaWeights);
++        float3 colors[9];
++        [unroll] for (int tap = 0; tap < 9; ++tap) {
++            int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
++            colors[tap] = currentColor.Load(int3(q, 0)).rgb;
+         }
+-        float best = vote(p, geometric.xy, ys);
+-        [loop] for (int y = -1; y <= 1; ++y) {
+-            [loop] for (int x = -1; x <= 1; ++x) {
+-                if (x == 0 && y == 0) continue;
+-                float3 candidate = cell(center + int2(x, y));
+-                float cost = vote(p, candidate.xy, ys) + 0.02 * (abs(x) + abs(y));
+-                if (cost < best) {
+-                    best = cost;
+-                    selected = candidate;
+-                }
++        float temporal[9];
++        float bestT = 1.0;
++        [loop] for (int warp = 0; warp < 9; ++warp) {
++            float tCost = voteRgb(p, cell(center + cellOffsets[warp]).xy, colors);
++            temporal[warp] = tCost;
++            bestT = min(bestT, tCost);
++        }
++
++        // Within the visible temporal band, use the matching current colour
++        // to keep smooth silhouettes stable. When the warp is unreliable,
++        // pick the current surface with only a capped temporal contribution.
++        bool visible = bestT < 0.05;
++        float bestScore = 2.0;
++        float bestTemporalScore = 2.0;
++        int2 selectedCell = center;
++        [loop] for (int candidate = 0; candidate < 9; ++candidate) {
++            float tCost = temporal[candidate];
++            if (visible && tCost > bestT + 0.025) continue;
++            int2 offset = cellOffsets[candidate];
++            int2 gridCell = center + offset;
++            float dist = abs(offset.x) + abs(offset.y);
++            float sCost = spatialColorCost(colors[0], gridCell);
++            float score = visible ? sCost + 0.02 * dist
++                                  : sCost + 0.025 * dist + 0.25 * min(tCost, 0.20);
++            float temporalScore = tCost + 0.015 * dist;
++            if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
++                bestScore = score;
++                bestTemporalScore = temporalScore;
++                selectedCell = gridCell;
+             }
+         }
+-        // Flow/static have no depth sample of their own. Keep the native depth
+-        // selected for this silhouette even if one explains its color better.
+-        if (useFlow != 0) {
++        selected = cell(selectedCell);
++
++        // Optical flow has no depth sample. Rescue only when every native
++        // warp failed and flow gives a decisive match.
++        if (useFlow != 0 && !visible) {
+             float2 of = flow.Load(int3(p, 0));
+-            float cost = vote(p, of, ys);
+-            if (cost < best) {
+-                best = cost;
++            float flowTCost = voteRgb(p, of, colors);
++            if (flowTCost < 0.04 && flowTCost + 0.04 < bestT && flowTCost < 0.5 * bestT) {
+                 selected.xy = of;
+             }
+         }
+-        if (vote(p, float2(0, 0), ys) < best) selected.xy = 0;
+     }
+ #if AUX_NR
+     else if (hasColor == 0 && useFlow != 0) {
+@@ -125,8 +173,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     }
+ #endif
+ 
+-    // Use the geometric prediction even when the static vote has won. The
+-    // disagreement with geometry is what identifies a stationary overlay.
++    // The disagreement with geometric motion identifies a stationary overlay.
+     bool hud = false;
+     if (hasColor != 0) {
+         float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 7402c62..fcbaea1 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1084,6 +1084,65 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+     test("only hybrid can win with the NVOF silhouette candidate", current && dispatch(fusion,expected) &&
+          ((halfMotion(mv,30) == 8.f) == (expected == aux::Mode::Hybrid)));
+ 
++    if (expected != aux::Mode::Raw) {
++        const auto rgb10 = [](float r, float g, float b) {
++            return 0xc0000000u | uint32_t(std::lround(r*1023)) |
++                (uint32_t(std::lround(g*1023)) << 10) | (uint32_t(std::lround(b*1023)) << 20);
++        };
++        const auto setPair = [&](const auto& curr, const auto& prior) {
++            for (unsigned y = 0; y < h; ++y) {
++                for (unsigned x = 0; x < w; ++x) {
++                    next[y*w+x] = curr(x);
++                    prev[y*w+x] = prior(x);
++                }
++            }
++            current = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,next);
++            previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,prev);
++            fusion.current = current.Get();
++            fusion.previous = previous.Get();
++            (void)select(true);
++            return current && previous && dispatch(fusion,expected);
++        };
++        constexpr uint16_t nearDepth = 26214, farDepth = 3277;
++        const auto setLayers = [&](int16_t foregroundMv, int16_t backgroundMv) {
++            for (unsigned i = 0; i < cells.size(); ++i)
++                cells[i] = i%gw < 4 ? AuxCell{foregroundMv,0,nearDepth} : AuxCell{backgroundMv,0,farDepth};
++        };
++        const auto pairAt = [&](unsigned x, float motion, bool expectFar) {
++            const float depth = depthPixel(z,x);
++            return halfMotion(mv,x) == motion && (expectFar ? depth > .89f : depth < .21f);
++        };
++
++        const uint32_t white = rgb10(.9f,.9f,.9f), cloud = rgb10(.50f,.57f,.65f);
++        const uint32_t shiftedCloud = rgb10(.51f,.58f,.66f);
++        setLayers(0,16*16);
++        // A nearly flat background gives the static warp a slightly lower
++        // error despite a valid +16 px background vector in the silhouette rim.
++        test("smooth moving rim keeps +16 px and far depth",
++             setPair([&](unsigned x) { return x < 32 ? white : cloud; },
++                     [&](unsigned x) { return x < 32 ? white : x < 44 ? cloud : shiftedCloud; }) &&
++             pairAt(34,16.f,true) && pairAt(35,16.f,true));
++
++        const uint32_t background = rgb10(.2f,.3f,.4f), priorSurface = rgb10(.53f,.59f,.65f);
++        setLayers(0,-16*16);
++        // At x=31 the native centre cell is foreground. The true background
++        // warp reaches the previous white occluder and both temporal costs fail.
++        test("disoccluded rim keeps background -16 px paired with far depth",
++             setPair([&](unsigned x) { return x < 29 ? white : background; },
++                     [&](unsigned x) { return x < 25 ? white : priorSurface; }) &&
++             pairAt(31,-16.f,true));
++
++        const uint32_t foreground = rgb10(.68f,.74f,.79f);
++        const uint32_t shiftedForeground = rgb10(.69f,.75f,.80f);
++        setLayers(4*16,-4*16);
++        // Flow (+8) matches better by a few RGB levels at x=30. Native (+4)
++        // still explains the foreground cleanly and must keep its depth pair.
++        test("small NVOF cost advantage preserves valid native +4 px and near depth",
++             setPair([&](unsigned x) { return x < 33 ? foreground : background; },
++                     [&](unsigned x) { return x < 32 ? background : x < 36 ? shiftedForeground : foreground; }) &&
++             pairAt(30,4.f,false));
++    }
++
+     for (unsigned y = 0; y < h; ++y)
+         for (unsigned x = 0; x < w; ++x) prev[y*w+x] = ((x/4)%2) ? 0xffffffffu : 0xc0000000u;
+     previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,prev);
+-- 
+2.55.0.windows.5
+

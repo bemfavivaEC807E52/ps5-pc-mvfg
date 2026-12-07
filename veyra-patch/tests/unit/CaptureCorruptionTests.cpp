@@ -63,7 +63,7 @@ P010 testScene(bool wrapped) {
     return picture;
 }
 
-P010 edgeSeam(unsigned seamColumn, unsigned stepRow, unsigned quietSlopeTenths=40) {
+P010 edgeSeam(unsigned seamColumn, unsigned stepRow, unsigned quietSlopeTenths=120) {
     P010 sample(2*CaptureCorruptionGuard::columns,2*CaptureCorruptionGuard::rows);
     for (unsigned y=0;y<sample.height;++y) {
         auto* row=sample.y()+size_t(y)*sample.width;
@@ -72,7 +72,7 @@ P010 edgeSeam(unsigned seamColumn, unsigned stepRow, unsigned quietSlopeTenths=4
     for (unsigned y=0;y<sample.height/2;++y) {
         for (unsigned x=0;x<sample.width/2;++x) {
             auto* cell=sample.uv()+size_t(y)*sample.width+2*x;
-            const unsigned level=350+quietSlopeTenths*y/10+x%7;
+            const unsigned level=360+quietSlopeTenths*(y%18)/10+x%7;
             cell[0]=uint16_t(level<<6);
             cell[1]=uint16_t((level+(x<=seamColumn?78+3*y:0))<<6);
         }
@@ -148,6 +148,27 @@ void pixelTests(const P010& good, const P010& bad) {
     const auto lowSpread=edgeSeam(40,20,26);
     check(!CaptureCorruptionGuard{}.observe(lowSpread.view(),std::nullopt).drop,
           "08:12 low-chroma-spread seam lookalike passes with a strong luma edge");
+    const auto midSpread=edgeSeam(40,20,52);
+    check(!CaptureCorruptionGuard{}.observe(midSpread.view(),std::nullopt).drop,
+          "22:53 dark-plus-UI chromaStd~27 seam lookalike passes without phase jump");
+    const auto phaseCorroborated=edgeSeam(40,20,78);
+    check(!CaptureCorruptionGuard{}.observe(phaseCorroborated.view(),std::nullopt).drop,
+          "chromaStd~40 seam passes without phase corroboration");
+    {
+        CaptureCorruptionGuard phased;
+        P010 cleanA = good, cleanB = good;
+        for(size_t k=0;k<size_t(cleanB.width)*cleanB.height;++k)
+            cleanB.y()[k]=uint16_t(((cleanB.y()[k]>>6)+24)<<6);
+        for(unsigned w=0;w<3;++w){
+            for(unsigned i=0;i<24;++i){
+                const bool flip = ((i/3)&1)!=0;
+                (void)phased.observe((flip?cleanB:cleanA).view(),50'000);
+            }
+        }
+        const auto hit=phased.observe(phaseCorroborated.view(),80'000);
+        check(hit.drop&&hit.cause==CaptureCorruptionGuard::Cause::Chroma,
+              "chromaStd~40 seam triggers when corroborated by +2.5ms phase jump");
+    }
 }
 
 void noiseTests() {
@@ -269,6 +290,50 @@ void byteOffsetTests(const P010& clean) {
               lowBits==0x20?"neutral black frame with 0x20 CSC low bits passes":
               "dark gray frame with 0x3F low bits passes");
     }
+    // Pure maximum BT.2020 full-range green (R=0,G=1,B=0) has Y~694, U=143, V=42: must pass.
+    P010 greenTest(clean.width,clean.height);
+    greenTest.solid(694,143,42);
+    check(!CaptureCorruptionGuard{}.observe(greenTest.view(),std::nullopt).drop,
+          "pure full-range BT.2020 RGB green (U=143,V=42) passes");
+    // All-zero blank buffer (Y=0,U=0,V=0) must pass.
+    P010 blank(clean.width,clean.height);
+    std::fill(blank.words.begin(),blank.words.end(),uint16_t(0));
+    check(!CaptureCorruptionGuard{}.observe(blank.view(),std::nullopt).drop,
+          "all-zero blank frame (Y=0,U=0,V=0) passes");
+    // 05:08 solid neon-green zeroed-chroma DMA corruption (left 75% U=0,V=0 with visible luma, right 25% normal).
+    P010 neonCorrupt=clean;
+    for(unsigned y=0;y<neonCorrupt.height/2;++y){
+        for(unsigned x=0;x<neonCorrupt.width*3/8;++x){
+            auto* uv=neonCorrupt.uv()+size_t(y)*neonCorrupt.width+2*x;
+            uv[0]=0;
+            uv[1]=0;
+        }
+    }
+    const auto neonHit=CaptureCorruptionGuard{}.observe(neonCorrupt.view(),std::nullopt);
+    check(neonHit.drop&&neonHit.cause==CaptureCorruptionGuard::Cause::ChromaNoise,
+          "05:08 solid neon-green zeroed-chroma corruption is quarantined on frame 1");
+    // 08:38 right-half dark-luma-in-UV neon-green corruption (Y=180, U=180, V=180 on right 45%, normal dark scene on left).
+    P010 lumaSpillGreen=clean;
+    std::fill(lumaSpillGreen.y(),lumaSpillGreen.uv(),uint16_t(180<<6));
+    for(unsigned y=0;y<lumaSpillGreen.height/2;++y){
+        for(unsigned x=lumaSpillGreen.width*55/200;x<lumaSpillGreen.width/2;++x){
+            auto* uv=lumaSpillGreen.uv()+size_t(y)*lumaSpillGreen.width+2*x;
+            uv[0]=uint16_t(180<<6);
+            uv[1]=uint16_t(180<<6);
+        }
+    }
+    const auto darkGreenHit=CaptureCorruptionGuard{}.observe(lumaSpillGreen.view(),std::nullopt);
+    check(darkGreenHit.drop&&darkGreenHit.cause==CaptureCorruptionGuard::Cause::ChromaNoise,
+          "08:38 right-half dark-luma-in-UV neon-green corruption is quarantined on frame 1");
+    // Valid BT.709/BT.2020 green shades across G=0.3..1.0 must all pass.
+    bool validGreensPass=true;
+    for(const auto [yVal,uVal,vVal] : std::array<std::array<unsigned,3>,5>{{
+        {691,167,105}, {658,189,100}, {480,286,224}, {361,351,306}, {242,415,388}
+    }}){
+        greenTest.solid(yVal,uVal,vVal);
+        validGreensPass &= !CaptureCorruptionGuard{}.observe(greenTest.view(),std::nullopt).drop;
+    }
+    check(validGreensPass,"valid BT.709/BT.2020 green shades (G=0.3..1.0) all pass");
 }
 
 void cadenceTests() {
@@ -431,10 +496,26 @@ void cadenceTests() {
         check(suspect.drop&&first.drop&&second.drop&&!third.drop&&again.drop&&!again.reconnect,
               "confirmation keeps its first vote across at most two anomalous transitions");
     }
+    {
+        CaptureCorruptionGuard guard;
+        for(unsigned i=0;i<4;++i)check(!window(guard,0,50'000).drop,"static idle screen stays clean while learning phase baseline");
+        const auto firstSlip=window(guard,16,112'000);
+        const auto secondSlip=window(guard,16,112'000);
+        check(firstSlip.drop&&firstSlip.cause==CaptureCorruptionGuard::Cause::PhaseCadence&&!firstSlip.reconnect&&
+              secondSlip.drop&&secondSlip.reconnect,
+              "01:15 static idle screen catches +6.2ms 80fps slip without prior motion");
+    }
+    {
+        CaptureCorruptionGuard guard;
+        for(unsigned i=0;i<4;++i)(void)window(guard,0,50'000);
+        bool clean=true;
+        for(unsigned i=0;i<4;++i)clean&=!window(guard,12,55'000).drop;
+        check(clean,"static idle screen unpausing to normal 60fps without phase jump stays clean");
+    }
     veyra::source::CaptureCorruptionRetry retry;
     using namespace std::chrono;
     const auto t=steady_clock::time_point{};
-    check(retry.delay(t)==seconds(0)&&retry.delay(t+seconds(2))==seconds(5)&&
+    check(retry.delay(t)==seconds(0)&&retry.delay(t+seconds(2))==seconds(1)&&
         retry.delay(t+seconds(10))==seconds(30)&&retry.delay(t+seconds(71))==seconds(0),
         "rolling 60-second corruption reconnect cooldown");
 }

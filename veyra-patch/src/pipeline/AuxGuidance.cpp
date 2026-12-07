@@ -478,6 +478,7 @@ struct CleanSync {
                 if (phaseWins >= shiftWins) {
                     if (cutBefore(best->entry.frame)) return nullptr;
                     ++stats.slips;
+                    slipped = true;
                     accept(*best,current,SyncState::Locked,true,true);
                     return best;
                 }
@@ -817,6 +818,9 @@ struct Input::Impl {
     std::array<unsigned,5> warnedExtent{};
     Mode configured = readMode();
     float fgFovY = 0;
+    CameraMotion stagedCamera[2]{}, fgCamera;
+    std::array<uint8_t, maxPayload> markerCameraPayload;
+    bool loggedCameraMotion = false;
     unsigned descriptorSize = 0;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> root;
@@ -884,6 +888,11 @@ struct Input::Impl {
     void invalidateOutputs() {
         fg.ready = nr.ready = false;
         fg.hudReset = nr.hudReset = true;
+        clearCameraMotion();
+    }
+
+    void clearCameraMotion() {
+        stagedCamera[0] = stagedCamera[1] = fgCamera = {};
     }
 
     void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode, const FusionInputs& inputs);
@@ -996,8 +1005,10 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
 }
 
 Selection Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity,
-                        const LumaThumb* thumbnail) {
+                        const LumaThumb* thumbnail, bool estimateFgCameraMotion) {
     auto& p = *p_;
+    // The next FG record can only expose a solution for this fresh upload.
+    p.clearCameraMotion();
     const Marker previous = p.last;
     p.last = current;
     if (reset || (current && current.stream != p.meta.stream)) {
@@ -1027,14 +1038,24 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
         Selection result;
         const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
         if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
-            e.previous == previous.frame && !(e.flags & FLAG_CUT) &&
+            e.previous == previous.frame &&
             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
-            const auto* payload = base + sizeof(e);
-            const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
-            result = p.stage(e, payload, parity, bad);
+            if (e.flags & FLAG_CUT) {
+                p.mvHoldPairsRemaining = 0;
+                p.invalidateOutputs();
+                result.cut = true;
+            } else {
+                const auto* payload = base + sizeof(e);
+                const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
+                result = p.stage(e, payload, parity, bad);
+                if (estimateFgCameraMotion && result.mvValid)
+                    std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
+            }
         }
         ReleaseMutex(p.mutex);
         if (matchingMarker) p.warnExtent(e,width,height);
+        if (estimateFgCameraMotion && result.depthValid && result.mvValid)
+            p.stagedCamera[parity] = estimateCameraMotion(e,p.markerCameraPayload.data(),p.fg.width,p.fg.height);
         return result;
     }
 
@@ -1071,6 +1092,9 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
     if (p.sync.depthOnly) result.mvValid = false;
     if (!result.mvValid) ++p.sync.stats.mvFallback;
+    if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
+        !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
+        p.stagedCamera[parity] = estimateCameraMotion(p.meta,candidate->payload,p.fg.width,p.fg.height);
     return result;
 }
 
@@ -1133,6 +1157,13 @@ Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const Fusio
     p.dispatch(list,parity,p.fg,active,inputs);
     p.fgRecorded[parity] = true;
     p.fgFovY = p.meta.fovY;
+    p.fgCamera = p.stagedCamera[parity];
+    if (p.fgCamera.valid && !p.loggedCameraMotion) {
+        p.loggedCameraMotion = true;
+        log::info("aux-guidance",std::format("first DLSS-G camera fit stream={} frame={} medianErrorPx={:.4f} inlierRatio={:.3f} translationM=({:.5f},{:.5f},{:.5f})",
+            p.meta.stream,p.meta.frame,p.fgCamera.medianErrorPx,p.fgCamera.inlierRatio,
+            p.fgCamera.trans[0],p.fgCamera.trans[1],p.fgCamera.trans[2]));
+    }
     return active;
 }
 
@@ -1160,4 +1191,5 @@ ID3D12Resource* Input::nrDepth() const { return p_->nr.depth.Get(); }
 bool Input::fgDepthReady() const { return p_->fg.ready; }
 bool Input::nrDepthReady() const { return p_->nr.ready; }
 float Input::fovY() const { return p_->fgFovY; }
+CameraMotion Input::cameraMotion() const { return p_->fgCamera; }
 } // namespace veyra::pipeline::aux

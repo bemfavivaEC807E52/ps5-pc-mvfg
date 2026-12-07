@@ -1,0 +1,1392 @@
+From adec2b210435e8fba4a6d01cd6f4973b52ecee70 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:25:45 +0800
+Subject: [PATCH 14/15] Fix DLSS-G native MV scale, depth separation, and add
+ 6-DOF camera matrices
+
+Resolve three root causes verified against nvngx_dlssg.dll that degraded fast
+camera pans on native PS5 guidance:
+
+- Fix DLSS-G mvecScaleX/Y in EnhanceGraph to +1.0f, +1.0f (nvngx_dlssg divides
+  by the motion-vector buffer extent internally and expects +(prev - curr) in
+  working pixels; passing -1/width, -1/height previously shrank native MVs by
+  ~14.7M and inverted their sign). Retain VEYRA_DLSSG_MVEC_LEGACY=1 for A/B.
+- Explicitly set NVSDK_NGX_DLSSG_Opt_Eval_Params::minRelativeLinearDepthObjectSeparation
+  to NVIDIA's default 40.0f instead of zero-initializing it to 0.0f (which
+  clamped intermediate scatter radius to 2 on sloped surfaces). Retain
+  VEYRA_DLSSG_DEPTH_SEP override.
+- Add CPU 6-DOF rigid background camera estimation (AuxCameraMotion) using
+  multi-hypothesis consensus with strict >50% majority acceptance and Huber
+  refinement, feeding exact inverse row-major ClipToPrevClip / PrevClipToClip
+  matrices to DLSS-G (~0.16 ms median, zero per-frame heap allocations, safe
+  identity fallback on cuts/resets/heavy occlusion, VEYRA_DLSSG_CAMERA_MATRICES=0
+  switch) plus unit and lifecycle tests.
+---
+ CMakeLists.txt                              |  13 +
+ build-aux.ps1                               |   2 +-
+ include/veyra/ngx/DlssFgBackend.h           |   8 +-
+ include/veyra/pipeline/AuxCameraMotion.h    |  26 ++
+ include/veyra/pipeline/AuxGuidance.h        |   5 +-
+ src/ngx/DlssFgBackend.cpp                   |  47 ++-
+ src/pipeline/AuxCameraMotion.cpp            | 422 ++++++++++++++++++++
+ src/pipeline/AuxGuidance.cpp                |  42 +-
+ src/pipeline/EnhanceGraph.cpp               |  32 +-
+ tests/integration/GuidanceProviderTests.cpp |  57 ++-
+ tests/unit/DlssgCameraMotionTests.cpp       | 396 ++++++++++++++++++
+ 11 files changed, 1031 insertions(+), 19 deletions(-)
+ create mode 100644 include/veyra/pipeline/AuxCameraMotion.h
+ create mode 100644 src/pipeline/AuxCameraMotion.cpp
+ create mode 100644 tests/unit/DlssgCameraMotionTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 11e832b..53830fd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -139,6 +139,11 @@ add_executable(veyra_logger_tests tests/unit/LoggerTests.cpp)
+ target_compile_features(veyra_logger_tests PRIVATE cxx_std_20)
+ target_link_libraries(veyra_logger_tests PRIVATE veyra_base)
+ 
++add_library(veyra_aux_camera STATIC src/pipeline/AuxCameraMotion.cpp)
++veyra_apply_warnings(veyra_aux_camera)
++target_compile_features(veyra_aux_camera PUBLIC cxx_std_20)
++target_include_directories(veyra_aux_camera PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
++
+ # EDID peak luminance parsing. DXGI reports MaxLuminance as a full-scale fill while
+ # HDR is on, so the panel's own CTA-861 declaration is the only truthful source.
+ # Pure byte parsing: no Windows API, so the samples are real exported EDIDs.
+@@ -312,6 +317,7 @@ add_library(veyra_ngx STATIC
+   # NVIDIA ships the static core shim as MT-Release; the _dbg variants match
+   # the MDd debug runtime. Pick per configuration to avoid LNK2038.
+   target_link_libraries(veyra_ngx PRIVATE
++    veyra_aux_camera
+     "$<IF:$<CONFIG:Debug>,${VEYRA_DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib,${VEYRA_DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib>")
+   target_compile_definitions(veyra_ngx PUBLIC
+     VEYRA_EXPERIMENTAL_LOCAL_DLSSNR=1 VEYRA_HAS_NGX_CORE_CACHE=1 VEYRA_HAS_PAUSED_NR_RESIDUAL_REUSE=1)
+@@ -583,6 +589,12 @@ target_compile_definitions(veyra_guidance_tests PRIVATE
+   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+ target_include_directories(veyra_guidance_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ target_link_libraries(veyra_guidance_tests PRIVATE veyra_guidance)
++add_test(NAME veyra_guidance COMMAND veyra_guidance_tests)
++
++add_executable(veyra_dlssg_camera_tests tests/unit/DlssgCameraMotionTests.cpp)
++veyra_apply_warnings(veyra_dlssg_camera_tests)
++target_link_libraries(veyra_dlssg_camera_tests PRIVATE veyra_aux_camera)
++add_test(NAME veyra_dlssg_camera COMMAND veyra_dlssg_camera_tests)
+ 
+ # Pipeline product library (Playbook R2/R3): data contracts + reset coordinator.
+ # Grows in R3 as the real GPU graph migrates out of the probes.
+@@ -626,6 +638,7 @@ else()
+   message(STATUS "ONNX Runtime DirectML headers not found at ${VEYRA_ORT_DML_ROOT}; AMD VFG DirectML is unavailable in this build")
+ endif()
+ target_link_libraries(veyra_pipeline PUBLIC veyra_base veyra_gfx d3d12 dxgi dxguid d3dcompiler bcrypt)
++target_link_libraries(veyra_pipeline PRIVATE veyra_aux_camera)
+ add_dependencies(veyra_pipeline veyra_shader_rdna3_nr_decode)
+ 
+ # Optional independent RX7000 network worker. All third-party source and runtime
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index f87c49c..a26cb4b 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -203,7 +203,7 @@ try {
+     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
+         'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
+         'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests',
+-        'veyra_capture_corruption_tests')
++        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests')
+     if ($Stage) {
+         $targetList = & $ninja -C $BuildDir -t targets all
+         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }
+diff --git a/include/veyra/ngx/DlssFgBackend.h b/include/veyra/ngx/DlssFgBackend.h
+index 066195a..f340db1 100644
+--- a/include/veyra/ngx/DlssFgBackend.h
++++ b/include/veyra/ngx/DlssFgBackend.h
+@@ -77,13 +77,18 @@ public:
+         bool reset;
+         bool hdr=false;
+         uint64_t frameId;                        // monotonically increasing real-frame id
+-        float mvecScaleX;                        // convention under test (Playbook 14.2)
++        float mvecScaleX;                        // NGX normalizes these scales by the MV extent
+         float mvecScaleY;
+         uint32_t multiFrameCount=1,multiFrameIndex=1;
+         float externalFovY=0.0f;
+         bool motionVectorsDilated = false;
++        bool hasCameraMotion = false;
++        float cameraRot[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
++        float cameraTrans[3] = {0, 0, 0};
+     };
+ 
++    static bool cameraMatricesEnabled();
++
+     // Queries FrameGeneration capability through NVSDK_NGX_GetCapabilityParameters.
+     // The NGX core must be initialized. Every Get() result code is logged.
+     bool queryCapability(NgxCoreHost& coreHost, Capability& caps, Status& status);
+@@ -125,6 +130,7 @@ private:
+     // A provider-side access violation or failed Evaluate poisons the
+     // feature wrapper.  Never call the same handle again after that point.
+     bool fatal_ = false;
++    bool loggedAuxSettings_ = false;
+ };
+ 
+ } // namespace veyra::ngx
+diff --git a/include/veyra/pipeline/AuxCameraMotion.h b/include/veyra/pipeline/AuxCameraMotion.h
+new file mode 100644
+index 0000000..94fa0c3
+--- /dev/null
++++ b/include/veyra/pipeline/AuxCameraMotion.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <cstdint>
++
++namespace veyra::pipeline::aux {
++
++struct Entry;
++
++struct CameraMotion {
++    bool valid = false;
++    // Column-vector view transform: P_prev = rot * P_curr + trans.
++    float rot[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
++    float trans[3] = {0, 0, 0}; // metres
++    float medianErrorPx = 0;
++    float inlierRatio = 0;
++};
++
++CameraMotion estimateCameraMotion(const Entry& entry, const uint8_t* payload,
++                                  unsigned workW, unsigned workH);
++
++// NGX uses row vectors and row-major matrices. Invalid inputs yield two identities.
++void composeClipCameraMatrices(const float viewToClip[4][4], const float clipToView[4][4],
++                               const CameraMotion& motion,
++                               float clipToPrevClip[4][4], float prevClipToClip[4][4]);
++
++} // namespace veyra::pipeline::aux
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index 0ea8b35..bba1cca 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -4,6 +4,8 @@
+ #include <cstdint>
+ #include <memory>
+ 
++#include "veyra/pipeline/AuxCameraMotion.h"
++
+ struct ID3D12Device;
+ struct ID3D12Fence;
+ struct ID3D12GraphicsCommandList;
+@@ -102,7 +104,7 @@ public:
+     Input& operator=(const Input&) = delete;
+     bool initialize(ID3D12Device* device, unsigned workW, unsigned workH, unsigned nrW = 0, unsigned nrH = 0);
+     Selection select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity,
+-                     const LumaThumb* thumbnail = nullptr);
++                     const LumaThumb* thumbnail = nullptr, bool estimateFgCameraMotion = true);
+     Mode mode(const FusionInputs& inputs) const;
+     Mode configuredMode() const;
+     const SyncStats& syncStats() const;
+@@ -116,6 +118,7 @@ public:
+     bool fgDepthReady() const;
+     bool nrDepthReady() const;
+     float fovY() const;
++    CameraMotion cameraMotion() const;
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> p_;
+diff --git a/src/ngx/DlssFgBackend.cpp b/src/ngx/DlssFgBackend.cpp
+index 716c1a1..ff41576 100644
+--- a/src/ngx/DlssFgBackend.cpp
++++ b/src/ngx/DlssFgBackend.cpp
+@@ -29,6 +29,8 @@ NVSDK_NGX_Result DispatchFgEvaluate(ID3D12GraphicsCommandList* l,const NVSDK_NGX
+ 
+ #include <format>
+ #include <cmath>
++#include <cstring>
++#include <cwchar>
+ #include <filesystem>
+ 
+ #include "veyra/Log.h"
+@@ -36,11 +38,25 @@ NVSDK_NGX_Result DispatchFgEvaluate(ID3D12GraphicsCommandList* l,const NVSDK_NGX
+ #include "veyra/ngx/NgxCoreHost.h"
+ #include "veyra/ngx/FgCompatibilitySession.h"
+ #include "veyra/ngx/DlssgLite.h"
++#include "veyra/pipeline/AuxCameraMotion.h"
+ 
+ namespace veyra::ngx {
+ 
+ namespace {
+ 
++float dlssgDepthSeparation() {
++    static const float separation = [] {
++        constexpr float defaultSeparation = 40.0f;
++        wchar_t value[64]{};
++        const DWORD length = GetEnvironmentVariableW(L"VEYRA_DLSSG_DEPTH_SEP",value,64);
++        if (!length || length >= 64) return defaultSeparation;
++        wchar_t* end = nullptr;
++        const float parsed = std::wcstof(value,&end);
++        return end == value + length && std::isfinite(parsed) && parsed >= 0.0f ? parsed : defaultSeparation;
++    }();
++    return separation;
++}
++
+ int LogDlssgException(EXCEPTION_POINTERS* exception)
+ {
+     const auto* record = exception->ExceptionRecord;
+@@ -323,6 +339,14 @@ bool DlssFgBackend::release()
+     return ok;
+ }
+ 
++bool DlssFgBackend::cameraMatricesEnabled() {
++    static const bool enabled = [] {
++        wchar_t value[2]{};
++        return GetEnvironmentVariableW(L"VEYRA_DLSSG_CAMERA_MATRICES",value,2) != 1 || value[0] != L'0';
++    }();
++    return enabled;
++}
++
+ bool DlssFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
+                              NVSDK_NGX_Parameter* params,
+                              const EvalDesc& desc,
+@@ -368,8 +392,8 @@ bool DlssFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
+     // Count excludes the real frame; indices are one-based.
+     optParams.multiFrameCount = desc.multiFrameCount;
+     optParams.multiFrameIndex = desc.multiFrameIndex;
+-    // A stationary synthetic camera. All temporal motion is in the mvec
+-    // buffer, but projection/inverse and the camera basis must still agree.
++    // Identity is the temporal fallback. The forward and inverse projection
++    // still match the camera basis and the normal-Z depth texture.
+     for (int r = 0; r < 4; ++r) {
+         for (int c = 0; c < 4; ++c) {
+             const float v = (r == c) ? 1.0f : 0.0f;
+@@ -407,6 +431,25 @@ bool DlssFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
+     optParams.clipToCameraView[2][3] = 1.0f / projectionW;
+     optParams.clipToCameraView[3][2] = 1.0f;
+     optParams.clipToCameraView[3][3] = -projectionZ / projectionW;
++    if (!anr_) {
++        // The SDK writes this field even when zero-initialized.
++        optParams.minRelativeLinearDepthObjectSeparation = dlssgDepthSeparation();
++        const bool matricesEnabled = cameraMatricesEnabled();
++        if (desc.hasCameraMotion && !desc.reset && matricesEnabled) {
++            pipeline::aux::CameraMotion motion;
++            motion.valid = true;
++            std::memcpy(motion.rot,desc.cameraRot,sizeof(motion.rot));
++            std::memcpy(motion.trans,desc.cameraTrans,sizeof(motion.trans));
++            pipeline::aux::composeClipCameraMatrices(optParams.cameraViewToClip,optParams.clipToCameraView,
++                motion,optParams.clipToPrevClip,optParams.prevClipToClip);
++        }
++        if (desc.externalFovY > 0.0f && !loggedAuxSettings_) {
++            loggedAuxSettings_ = true;
++            log::info("ngx",std::format("DLSS-G Aux mvecScale=({:.6g},{:.6g}) depthSep={:.6g} cameraMatricesEnabled={}",
++                optParams.mvecScale[0],optParams.mvecScale[1],optParams.minRelativeLinearDepthObjectSeparation,
++                matricesEnabled));
++        }
++    }
+     optParams.colorBuffersHDR = desc.hdr ? 1u : 0u; // HDR10 / RGB10 contract
+     optParams.depthInverted = 0;
+     optParams.cameraMotionIncluded = 1;
+diff --git a/src/pipeline/AuxCameraMotion.cpp b/src/pipeline/AuxCameraMotion.cpp
+new file mode 100644
+index 0000000..532394d
+--- /dev/null
++++ b/src/pipeline/AuxCameraMotion.cpp
+@@ -0,0 +1,422 @@
++#include "veyra/pipeline/AuxGuidance.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <limits>
++
++namespace veyra::pipeline::aux {
++namespace {
++
++constexpr unsigned minSamples = 64;
++constexpr unsigned maxSamples = 1200;
++
++using Vector3 = std::array<double, 3>;
++using Matrix3 = std::array<Vector3, 3>;
++
++struct Sample {
++    double rayX, rayY, invZ;
++    double prevX, prevY;
++    bool stationary;
++};
++
++struct Fit {
++    Matrix3 rot{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
++    Vector3 trans{0, 0, 0};
++};
++
++struct Projection {
++    double scaleX, scaleY;
++
++    bool residual(const Sample& sample, const Fit& fit, Vector3& ray, Vector3& projected,
++                  double& rx, double& ry) const {
++        for (unsigned i = 0; i < 3; ++i) {
++            ray[i] = fit.rot[i][0]*sample.rayX + fit.rot[i][1]*sample.rayY + fit.rot[i][2];
++            projected[i] = ray[i] + sample.invZ*fit.trans[i];
++        }
++        if (!(projected[2] > 1e-3)) return false;
++        const double invW = 1.0 / projected[2];
++        rx = scaleX*projected[0]*invW - sample.prevX;
++        ry = scaleY*projected[1]*invW - sample.prevY;
++        return true;
++    }
++};
++
++// The damped normal matrix is symmetric positive definite. Factor its lower
++// triangle in place as LDL^T, then solve for the six parameter increments.
++bool solveNormal(double normal[6][6], double step[6]) {
++    for (unsigned i = 0; i < 6; ++i) {
++        normal[i][i] += i < 3 ? 1e-6 : 1e-3;
++        for (unsigned j = 0; j < i; ++j) {
++            double value = normal[i][j];
++            for (unsigned k = 0; k < j; ++k)
++                value -= normal[i][k]*normal[j][k]*normal[k][k];
++            normal[i][j] = value / normal[j][j];
++            normal[i][i] -= normal[i][j]*value;
++            step[i] -= normal[i][j]*step[j];
++        }
++        if (!(normal[i][i] > 0) || !std::isfinite(normal[i][i])) return false;
++    }
++    for (unsigned i = 0; i < 6; ++i) step[i] /= normal[i][i];
++    for (int i = 5; i >= 0; --i) {
++        for (int j = i + 1; j < 6; ++j) step[i] -= normal[j][i]*step[j];
++        if (!std::isfinite(step[i])) return false;
++    }
++    return true;
++}
++
++void applyStep(Fit& fit, const double step[6]) {
++    const double x = step[0], y = step[1], z = step[2];
++    const double angle = std::sqrt(x*x + y*y + z*z);
++    const double sinc = angle > 1e-6 ? std::sin(angle)/angle : 1.0;
++    const double halfSinc = angle > 1e-6 ? std::sin(angle*0.5)/(angle*0.5) : 1.0;
++    const double cosc = 0.5*halfSinc*halfSinc;
++    const Vector3 axis{x, y, z};
++    const Matrix3 skew{{{0, -z, y}, {z, 0, -x}, {-y, x, 0}}};
++    Matrix3 updated{};
++    for (unsigned r = 0; r < 3; ++r) {
++        for (unsigned k = 0; k < 3; ++k) {
++            // exp([dw]x) = I + sinc(angle)*[dw]x + cosc(angle)*[dw]x^2.
++            const double delta = (r == k ? 1.0 - cosc*angle*angle : 0.0)
++                + sinc*skew[r][k] + cosc*axis[r]*axis[k];
++            for (unsigned c = 0; c < 3; ++c) updated[r][c] += delta*fit.rot[k][c];
++        }
++        fit.trans[r] += step[r + 3];
++    }
++    fit.rot = updated;
++}
++
++enum class Weights { Uniform, Huber, Tukey };
++
++struct FitPass {
++    Weights weights;
++    double gate;
++    double huberDelta = 0;
++    double farInvZ = std::numeric_limits<double>::infinity();
++    unsigned stride = 1;
++    bool skipStationary = false;
++};
++
++bool fitStep(const Sample* samples, unsigned count, const Projection& projection,
++             FitPass pass, const Fit& fit, double step[6]) {
++    double normal[6][6]{};
++    unsigned support = 0;
++    const double gateSquared = pass.gate*pass.gate;
++    const double deltaSquared = pass.huberDelta*pass.huberDelta;
++    const double invGateSquared = 1.0/gateSquared;
++    for (unsigned i = 0; i < count; i += pass.stride) {
++        const auto& sample = samples[i];
++        if (sample.invZ > pass.farInvZ || (pass.skipStationary && sample.stationary)) continue;
++        Vector3 ray, projected;
++        double rx, ry;
++        if (!projection.residual(sample, fit, ray, projected, rx, ry)) continue;
++        const double errorSquared = rx*rx + ry*ry;
++        if (errorSquared >= gateSquared) continue;
++        double weight = 1.0;
++        if (pass.weights == Weights::Huber && errorSquared > deltaSquared)
++            weight = pass.huberDelta/std::sqrt(errorSquared);
++        if (pass.weights == Weights::Tukey) {
++            const double taper = 1.0 - errorSquared*invGateSquared;
++            weight = taper*taper;
++        }
++        ++support;
++
++        const double invW = 1.0/projected[2];
++        const double dx = projection.scaleX*invW, dy = projection.scaleY*invW;
++        const double dxz = -dx*projected[0]*invW, dyz = -dy*projected[1]*invW;
++        const auto [x, y, z] = ray; // Left rotation perturbation acts on R*d, not t.
++        const double jx[6]{dxz*y, dx*z - dxz*x, -dx*y, dx*sample.invZ, 0, dxz*sample.invZ};
++        const double jy[6]{dyz*y - dy*z, -dyz*x, dy*x, 0, dy*sample.invZ, dyz*sample.invZ};
++        for (unsigned r = 0; r < 6; ++r) {
++            const double wx = weight*jx[r], wy = weight*jy[r];
++            step[r] -= wx*rx + wy*ry;
++            for (unsigned c = 0; c <= r; ++c) normal[r][c] += wx*jx[c] + wy*jy[c];
++        }
++    }
++    return support >= 6 && solveNormal(normal, step);
++}
++
++double dot(const Vector3& a, const Vector3& b) {
++    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
++}
++
++Vector3 cross(const Vector3& a, const Vector3& b) {
++    return {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
++}
++
++bool rayBasis(Vector3 a, Vector3 b, Matrix3& basis) {
++    const double invLengthA = 1.0/std::sqrt(dot(a,a));
++    for (double& component : a) component *= invLengthA;
++    const double alongA = dot(a,b);
++    for (unsigned i = 0; i < 3; ++i) b[i] -= alongA*a[i];
++    const double lengthBSquared = dot(b,b);
++    if (lengthBSquared < 0.01) return false;
++    const double invLengthB = 1.0/std::sqrt(lengthBSquared);
++    for (double& component : b) component *= invLengthB;
++    basis = {a,b,cross(a,b)};
++    return true;
++}
++
++bool twoRayRotation(const Sample& a, const Sample& b, const Projection& p, Fit& fit) {
++    Matrix3 current, previous;
++    if (!rayBasis({a.rayX,a.rayY,1},{b.rayX,b.rayY,1},current) ||
++        !rayBasis({a.prevX/p.scaleX,a.prevY/p.scaleY,1},{b.prevX/p.scaleX,b.prevY/p.scaleY,1},previous))
++        return false;
++    for (unsigned r = 0; r < 3; ++r)
++        for (unsigned c = 0; c < 3; ++c)
++            fit.rot[r][c] = previous[0][r]*current[0][c] + previous[1][r]*current[1][c] +
++                            previous[2][r]*current[2][c];
++    return true;
++}
++
++Fit consensusSeed(const Sample* samples, unsigned count, const Projection& p,
++                  double tanX, double tanY, double medianMv, double gate, double* scratch) {
++    const unsigned stride = (count + 255)/256;
++    const double gateSquared = gate*gate;
++    Fit winner;
++    unsigned bestCount = 0;
++    double bestError = std::numeric_limits<double>::infinity();
++    const auto consider = [&](const Fit& candidate) {
++        unsigned inliers = 0;
++        double error = 0.0;
++        for (unsigned i = stride/2; i < count; i += stride) {
++            Vector3 ray, projected;
++            double rx, ry;
++            if (!p.residual(samples[i],candidate,ray,projected,rx,ry)) continue;
++            const double squared = rx*rx + ry*ry;
++            if (squared > gateSquared) continue;
++            ++inliers;
++            error += squared;
++        }
++        if (inliers > bestCount || (inliers == bestCount && error < bestError)) {
++            winner = candidate;
++            bestCount = inliers;
++            bestError = error;
++        }
++    };
++    consider(Fit{});
++
++    // The component medians give a coarse pitch/yaw in camera coordinates.
++    const auto medComponent = [&](bool horizontal) {
++        const double invScale = 1.0/(horizontal ? p.scaleX : p.scaleY);
++        for (unsigned i = 0; i < count; ++i) {
++            const auto& s = samples[i];
++            scratch[i] = horizontal ? s.prevX*invScale - s.rayX : s.prevY*invScale - s.rayY;
++        }
++        std::nth_element(scratch,scratch + count/2,scratch + count);
++        return std::atan(scratch[count/2]);
++    };
++    const double turn[6]{-medComponent(false),medComponent(true),0,0,0,0};
++    Fit median;
++    applyStep(median,turn);
++    consider(median);
++
++    // Unweighted linearization to cover translation as well as rotation.
++    for (unsigned i = 0; i < count; ++i) scratch[i] = samples[i].invZ;
++    const unsigned farIndex = count*7/10;
++    std::nth_element(scratch,scratch + farIndex,scratch + count);
++    const bool skipStationary = medianMv > 4.0;
++    const FitPass linear{Weights::Uniform,std::numeric_limits<double>::infinity(),0,
++                         scratch[farIndex],stride,skipStationary};
++    Fit leastSquares;
++    double step[6]{};
++    if (fitStep(samples,count,p,linear,leastSquares,step)) {
++        applyStep(leastSquares,step);
++        consider(leastSquares);
++    }
++
++    // Pick observed rays around the centres of a 4x4 image partition.
++    // Rays from the outer and opposite regions give long baselines and
++    // avoid relying on a character-free patch in any one part of the frame.
++    struct Anchor {
++        const Sample* sample = nullptr;
++        double distanceSquared = std::numeric_limits<double>::infinity();
++    };
++    Anchor anchors[16];
++    const double rayToColumn = 2.0/tanX, rayToRow = 2.0/tanY;
++    for (unsigned i = 0; i < count; ++i) {
++        const auto& s = samples[i];
++        if (skipStationary && s.stationary) continue;
++        const double x = 2.0 + s.rayX*rayToColumn;
++        const double y = 2.0 - s.rayY*rayToRow;
++        const unsigned col = static_cast<unsigned>(x), row = static_cast<unsigned>(y);
++        const double dx = x - col - (col == 0 ? 0.70 : col == 3 ? 0.30 : 0.50);
++        const double dy = y - row - 0.50;
++        const double distanceSquared = dx*dx + dy*dy;
++        auto& anchor = anchors[row*4 + col];
++        if (distanceSquared < anchor.distanceSquared) anchor = {&s,distanceSquared};
++    }
++    constexpr unsigned pairs[][2]{{0,3},{1,2},{0,1},{2,3},{0,15},{3,12},
++                                  {3,15},{0,12},{4,11},{7,8},{2,14},{7,15}};
++    for (const auto& [a,b] : pairs) {
++        if (!anchors[a].sample || !anchors[b].sample) continue;
++        Fit rotation;
++        if (twoRayRotation(*anchors[a].sample,*anchors[b].sample,p,rotation)) consider(rotation);
++    }
++    return winner;
++}
++
++bool plausible(const Fit& fit) {
++    const auto& r = fit.rot;
++    const auto& t = fit.trans;
++    const double determinant =
++        r[0][0]*(r[1][1]*r[2][2] - r[1][2]*r[2][1]) -
++        r[0][1]*(r[1][0]*r[2][2] - r[1][2]*r[2][0]) +
++        r[0][2]*(r[1][0]*r[2][1] - r[1][1]*r[2][0]);
++    for (const auto& row : r)
++        for (double value : row)
++            if (!std::isfinite(value)) return false;
++    return std::abs(determinant - 1.0) < 1e-3 &&
++        r[0][0] + r[1][1] + r[2][2] > 2.0 && // angle < 60 degrees
++        t[0]*t[0] + t[1]*t[1] + t[2]*t[2] < 50.0*50.0;
++}
++
++void setIdentity(float matrix[4][4]) {
++    for (unsigned r = 0; r < 4; ++r)
++        for (unsigned c = 0; c < 4; ++c) matrix[r][c] = r == c ? 1.0f : 0.0f;
++}
++
++template <typename Left, typename Right, typename Output>
++void multiply4x4(const Left left[4][4], const Right right[4][4], Output product[4][4]) {
++    for (unsigned r = 0; r < 4; ++r) {
++        for (unsigned c = 0; c < 4; ++c) {
++            double value = 0;
++            for (unsigned k = 0; k < 4; ++k) value += double(left[r][k])*right[k][c];
++            product[r][c] = static_cast<Output>(value);
++        }
++    }
++}
++
++} // namespace
++
++CameraMotion estimateCameraMotion(const Entry& e, const uint8_t* payload,
++                                  unsigned workW, unsigned workH) {
++    if (!payload || !workW || !workH || !e.renderW || !e.renderH || !e.displayW || !e.displayH ||
++        !e.gridW || !e.gridH || e.gridW > maxGridW || e.gridH > maxGridH ||
++        e.bytes != unsigned(e.gridW)*e.gridH*6 || (e.flags & (FLAG_CUT | FLAG_MV_INVALID)) ||
++        !(e.nearM >= .001f && e.nearM <= 10.0f && e.fovY >= .1f && e.fovY <= 3.1f)) return {};
++
++    unsigned stride = 1;
++    while (((e.gridW + stride - 1)/stride)*((e.gridH + stride - 1)/stride) > maxSamples) ++stride;
++    const double aspect = double(e.displayW)/e.displayH;
++    const double tanY = std::tan(double(e.fovY)*0.5);
++    const double tanX = tanY*aspect;
++    const double halfW = 0.5*workW, halfH = 0.5*workH;
++    const Projection projection{halfW/tanX, -halfH/tanY};
++    const double mvToU = 1.0/(16.0*e.renderW), mvToV = 1.0/(16.0*e.renderH);
++    const double scaleX = double(workW)/e.renderW, scaleY = double(workH)/e.renderH;
++    const bool uniformScale = uint64_t(workW)*e.renderH == uint64_t(workH)*e.renderW;
++    const double invDepthUnit = 1.0/(65535.0*e.nearM);
++
++    Sample samples[maxSamples];
++    double scratch[maxSamples];
++    double workMotionSquared[maxSamples];
++    unsigned count = 0;
++    for (unsigned gy = stride/2; gy < e.gridH; gy += stride) {
++        const double v = (gy + 0.5)/e.gridH;
++        for (unsigned gx = stride/2; gx < e.gridW; gx += stride) {
++            const double u = (gx + 0.5)/e.gridW;
++            const auto* cell = payload + (gy*e.gridW + gx)*6;
++            int16_t mv[2];
++            uint16_t depth;
++            std::memcpy(mv, cell, sizeof(mv));
++            std::memcpy(&depth, cell + sizeof(mv), sizeof(depth));
++            if (depth == 65535 || std::abs(int(mv[0])) >= 32767 || std::abs(int(mv[1])) >= 32767) continue;
++            const double prevU = u + mv[0]*mvToU, prevV = v + mv[1]*mvToV;
++            if (prevU < -0.5 || prevU > 1.5 || prevV < -0.5 || prevV > 1.5) continue;
++            samples[count] = {(2*u - 1)*tanX, (1 - 2*v)*tanY, depth*invDepthUnit,
++                              (2*prevU - 1)*halfW, (2*prevV - 1)*halfH, mv[0] == 0 && mv[1] == 0};
++            const double x = mv[0]/16.0, y = mv[1]/16.0;
++            scratch[count] = x*x + y*y;
++            if (!uniformScale) workMotionSquared[count] = (x*scaleX)*(x*scaleX) + (y*scaleY)*(y*scaleY);
++            ++count;
++        }
++    }
++    if (count < minSamples) return {};
++    std::nth_element(scratch, scratch + count/2, scratch + count);
++    const double medianRenderMv = std::sqrt(scratch[count/2]);
++    if (medianRenderMv < 0.25) {
++        CameraMotion still;
++        still.valid = true;
++        still.inlierRatio = 1.0f;
++        return still;
++    }
++    double medianMv = medianRenderMv*scaleX;
++    if (!uniformScale) {
++        std::nth_element(workMotionSquared, workMotionSquared + count/2, workMotionSquared + count);
++        medianMv = std::sqrt(workMotionSquared[count/2]);
++    }
++
++    const double seedGate = std::max(8.0,0.08*medianMv);
++    Fit fit = consensusSeed(samples,count,projection,tanX,tanY,medianMv,seedGate,scratch);
++    for (unsigned iteration = 0; iteration < 6; ++iteration) {
++        // Reject large foreground residuals before their inverse-depth
++        // Jacobians enter the first normal equations.
++        const FitPass pass = iteration < 2 ? FitPass{Weights::Huber,seedGate,seedGate*0.5}
++            : FitPass{Weights::Tukey,iteration == 2 ? std::max(4.0,0.03*medianMv) : 2.0};
++        double step[6]{};
++        if (!fitStep(samples,count,projection,pass,fit,step)) return {};
++        applyStep(fit, step);
++        const auto converged = [](double value) { return std::abs(value) < 1e-7; };
++        if (iteration >= 3 && std::all_of(step,step + 6,converged)) break;
++    }
++    if (!plausible(fit)) return {};
++
++    const double inlierGate = std::max(3.0, 0.03*medianMv);
++    unsigned inliers = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        Vector3 ray, projected;
++        double rx, ry;
++        if (!projection.residual(samples[i], fit, ray, projected, rx, ry)) continue;
++        const double errorSquared = rx*rx + ry*ry;
++        if (errorSquared <= inlierGate*inlierGate) scratch[inliers++] = errorSquared;
++    }
++    const double inlierRatio = double(inliers)/count;
++    if (inliers < minSamples || 2*inliers < count) return {};
++    std::nth_element(scratch, scratch + inliers/2, scratch + inliers);
++    const double medianError = std::sqrt(scratch[inliers/2]);
++    if (medianError > std::max(2.5, 0.025*medianMv)) return {};
++
++    CameraMotion result;
++    result.valid = true;
++    result.medianErrorPx = static_cast<float>(medianError);
++    result.inlierRatio = static_cast<float>(inlierRatio);
++    for (unsigned r = 0; r < 3; ++r) {
++        result.trans[r] = static_cast<float>(fit.trans[r]);
++        for (unsigned c = 0; c < 3; ++c) result.rot[r][c] = static_cast<float>(fit.rot[r][c]);
++    }
++    return result;
++}
++
++void composeClipCameraMatrices(const float viewToClip[4][4], const float clipToView[4][4],
++                               const CameraMotion& motion,
++                               float clipToPrevClip[4][4], float prevClipToClip[4][4]) {
++    setIdentity(clipToPrevClip);
++    setIdentity(prevClipToClip);
++    if (!motion.valid) return;
++
++    double viewCurrToPrev[4][4]{}, viewPrevToCurr[4][4]{};
++    viewCurrToPrev[3][3] = viewPrevToCurr[3][3] = 1.0;
++    for (unsigned r = 0; r < 3; ++r) {
++        viewCurrToPrev[3][r] = motion.trans[r];
++        for (unsigned c = 0; c < 3; ++c) {
++            viewCurrToPrev[r][c] = motion.rot[c][r];
++            viewPrevToCurr[r][c] = motion.rot[r][c];
++            viewPrevToCurr[3][r] -= double(motion.rot[c][r])*motion.trans[c];
++        }
++    }
++    double intermediate[4][4];
++    float forward[4][4], backward[4][4];
++    multiply4x4(clipToView, viewCurrToPrev, intermediate);
++    multiply4x4(intermediate, viewToClip, forward);
++    multiply4x4(clipToView, viewPrevToCurr, intermediate);
++    multiply4x4(intermediate, viewToClip, backward);
++    for (unsigned r = 0; r < 4; ++r)
++        for (unsigned c = 0; c < 4; ++c)
++            if (!std::isfinite(forward[r][c]) || !std::isfinite(backward[r][c])) return;
++    std::memcpy(clipToPrevClip, forward, sizeof(forward));
++    std::memcpy(prevClipToClip, backward, sizeof(backward));
++}
++
++} // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index c368d77..3a5550a 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -478,6 +478,7 @@ struct CleanSync {
+                 if (phaseWins >= shiftWins) {
+                     if (cutBefore(best->entry.frame)) return nullptr;
+                     ++stats.slips;
++                    slipped = true;
+                     accept(*best,current,SyncState::Locked,true,true);
+                     return best;
+                 }
+@@ -817,6 +818,9 @@ struct Input::Impl {
+     std::array<unsigned,5> warnedExtent{};
+     Mode configured = readMode();
+     float fgFovY = 0;
++    CameraMotion stagedCamera[2]{}, fgCamera;
++    std::array<uint8_t, maxPayload> markerCameraPayload;
++    bool loggedCameraMotion = false;
+     unsigned descriptorSize = 0;
+     ComPtr<ID3D12Device> device;
+     ComPtr<ID3D12RootSignature> root;
+@@ -884,6 +888,11 @@ struct Input::Impl {
+     void invalidateOutputs() {
+         fg.ready = nr.ready = false;
+         fg.hudReset = nr.hudReset = true;
++        clearCameraMotion();
++    }
++
++    void clearCameraMotion() {
++        stagedCamera[0] = stagedCamera[1] = fgCamera = {};
+     }
+ 
+     void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode, const FusionInputs& inputs);
+@@ -996,8 +1005,10 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+ }
+ 
+ Selection Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity,
+-                        const LumaThumb* thumbnail) {
++                        const LumaThumb* thumbnail, bool estimateFgCameraMotion) {
+     auto& p = *p_;
++    // The next FG record can only expose a solution for this fresh upload.
++    p.clearCameraMotion();
+     const Marker previous = p.last;
+     p.last = current;
+     if (reset || (current && current.stream != p.meta.stream)) {
+@@ -1027,14 +1038,24 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+         Selection result;
+         const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
+         if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
+-            e.previous == previous.frame && !(e.flags & FLAG_CUT) &&
++            e.previous == previous.frame &&
+             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
+-            const auto* payload = base + sizeof(e);
+-            const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
+-            result = p.stage(e, payload, parity, bad);
++            if (e.flags & FLAG_CUT) {
++                p.mvHoldPairsRemaining = 0;
++                p.invalidateOutputs();
++                result.cut = true;
++            } else {
++                const auto* payload = base + sizeof(e);
++                const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
++                result = p.stage(e, payload, parity, bad);
++                if (estimateFgCameraMotion && result.mvValid)
++                    std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
++            }
+         }
+         ReleaseMutex(p.mutex);
+         if (matchingMarker) p.warnExtent(e,width,height);
++        if (estimateFgCameraMotion && result.depthValid && result.mvValid)
++            p.stagedCamera[parity] = estimateCameraMotion(e,p.markerCameraPayload.data(),p.fg.width,p.fg.height);
+         return result;
+     }
+ 
+@@ -1071,6 +1092,9 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
+     if (p.sync.depthOnly) result.mvValid = false;
+     if (!result.mvValid) ++p.sync.stats.mvFallback;
++    if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
++        !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
++        p.stagedCamera[parity] = estimateCameraMotion(p.meta,candidate->payload,p.fg.width,p.fg.height);
+     return result;
+ }
+ 
+@@ -1133,6 +1157,13 @@ Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const Fusio
+     p.dispatch(list,parity,p.fg,active,inputs);
+     p.fgRecorded[parity] = true;
+     p.fgFovY = p.meta.fovY;
++    p.fgCamera = p.stagedCamera[parity];
++    if (p.fgCamera.valid && !p.loggedCameraMotion) {
++        p.loggedCameraMotion = true;
++        log::info("aux-guidance",std::format("first DLSS-G camera fit stream={} frame={} medianErrorPx={:.4f} inlierRatio={:.3f} translationM=({:.5f},{:.5f},{:.5f})",
++            p.meta.stream,p.meta.frame,p.fgCamera.medianErrorPx,p.fgCamera.inlierRatio,
++            p.fgCamera.trans[0],p.fgCamera.trans[1],p.fgCamera.trans[2]));
++    }
+     return active;
+ }
+ 
+@@ -1160,4 +1191,5 @@ ID3D12Resource* Input::nrDepth() const { return p_->nr.depth.Get(); }
+ bool Input::fgDepthReady() const { return p_->fg.ready; }
+ bool Input::nrDepthReady() const { return p_->nr.ready; }
+ float Input::fovY() const { return p_->fgFovY; }
++CameraMotion Input::cameraMotion() const { return p_->fgCamera; }
+ } // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 614c346..cbb9aca 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -5738,8 +5738,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         log::info("paused-nr-cache",std::format("event=reuse source={} revision={} count={}",sourceFrameId,desc_.settingsRevision,metrics_.pausedNrResidualReuses));
+     }
+     aux::Selection auxSel;
+-    if (auxInput_)
+-        auxSel = auxInput_->select(captureMarker,srcW_,srcH_,reset || !prevValid_,parity,captureThumb);
++    if (auxInput_) {
++        const bool estimateFgCamera = fgEnabled_ && fgBackend_ && !desc_.fgMotionProbe && desc_.fgUsesFlow() &&
++            desc_.frameGenerationBackend == engine::FrameGenerationBackend::Dlss && ngx::DlssFgBackend::cameraMatricesEnabled();
++        auxSel = auxInput_->select(captureMarker,srcW_,srcH_,reset || !prevValid_,parity,captureThumb,estimateFgCamera);
++    }
+     const bool nrAuxActive = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && auxInput_ && auxInput_->nrDepth() &&
+         !reusePausedNr && !nrReuseActive() && !nrReuseFrame && !nrAfterReuse;
+     const bool nrAuxDepth = nrAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->nrDepthReady());
+@@ -6389,6 +6392,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+ 
+     // FG reads enhanced SDR color, not the pre-NR guidance input.
+     if (runFg && fgCreated()) {
++      aux::CameraMotion pairCamera;
+       for(uint32_t sub=1;sub<=fgCalls;++sub){
+         const uint32_t generatedSlot=parity+(sub-1)*2;
+         const bool useNewerHud=!resetFg&&sub*2>outputMultiplier;
+@@ -6577,6 +6581,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                 tracker_.flushBarriers(flist);
+             }
+             auxReadParity_ = parity;
++            if (useExternalMv && !resetFg && !desc_.fgMotionProbe)
++                pairCamera = auxInput_->cameraMotion();
+         }
+         auto* motion = useExternalMv ? auxInput_->motion() : fgMotion;
+         auto* depth = useExternalDepth ? auxInput_->depth() : depthTex_.Get();
+@@ -6603,11 +6609,23 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         fe.outputDisableInterpolation=fgDisable_[parity].Get();
+         fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
+         fe.frameId=realFrameIndex_+1;
+-        // ANR consumes current->previous pixel motion directly. NVIDIA DLSSG
+-        // consumes normalized reverse motion. Verified against exact translated
+-        // image truth; keep this conversion at the consumer, not in shared flow.
+-        fe.mvecScaleX=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
+-        fe.mvecScaleY=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
++        // DLSS-G divides the scale by the motion texture extent itself.
++        // Aux and NVOF both supply current-to-previous displacement in work pixels.
++        static const bool legacyMvScale = [] {
++            wchar_t value[2]{};
++            return GetEnvironmentVariableW(L"VEYRA_DLSSG_MVEC_LEGACY",value,2) == 1 && value[0] == L'1';
++        }();
++        fe.mvecScaleX = fe.mvecScaleY = 1.0f;
++        if (legacyMvScale && desc_.frameGenerationBackend != engine::FrameGenerationBackend::Anr &&
++            (useExternalMv || haveFlow || desc_.fgMotionProbe)) {
++            fe.mvecScaleX = -1.0f/static_cast<float>(workW_);
++            fe.mvecScaleY = -1.0f/static_cast<float>(workH_);
++        }
++        if (pairCamera.valid) {
++            fe.hasCameraMotion = true;
++            std::memcpy(fe.cameraRot,pairCamera.rot,sizeof(fe.cameraRot));
++            std::memcpy(fe.cameraTrans,pairCamera.trans,sizeof(fe.cameraTrans));
++        }
+         const auto timingStage=static_cast<GpuStage>(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage);
+         cpuTrace.mark("fgPrepare");
+         if(previewCheckpoint&&!reset)previewCheckpoint();
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 181af4f..7402c62 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -392,11 +392,13 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+         return s.depthValid && !s.mvValid && s.reusePreviousDepth && !s.mvHoldActive;
+     };
+     check("aux-sync: GPU depth becomes holdable after submission",submitAuxDepth(ctx,input,frame%2) && input.fgDepthReady());
++    check("aux-sync: stationary camera fit becomes active after FG recording",input.cameraMotion().valid);
+     std::vector<uint8_t> depthBefore, depthAfter;
+     const bool readBefore = readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthBefore,D3D12_RESOURCE_STATE_COMMON);
+     const auto beforeHitch = input.syncStats().match.frame;
+     bool hitchHold = true;
+-    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
++    for (unsigned i = 0; i < 4; ++i)
++        hitchHold &= held(sample(0)) && !input.cameraMotion().valid && input.syncStats().match.frame == beforeHitch;
+     publish(17,0,captureUs-40'000);
+     for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
+     check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame",hitchHold &&
+@@ -610,7 +612,7 @@ struct TimedSyncFixture {
+     }
+ 
+     void publish(unsigned frame, int16_t q4, uint32_t flags = 0, uint64_t timingUs = leadUs) {
+-        box.publish(320,180,320,180,8,4,stream,frame,flags,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),
++        box.publish(320,180,320,180,16,8,stream,frame,flags,std::vector<AuxCell>(128,AuxCell{q4,0,16384}),
+                     baseUs+frame*periodUs-timingUs);
+     }
+ 
+@@ -655,6 +657,7 @@ void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
+         if (!ready) continue;
+         const auto& stats = f.input.syncStats();
+         const auto checkedBefore = stats.checked;
++        const bool hadCameraFit = f.input.cameraMotion().valid;
+         bool correct = true;
+         unsigned published = 4;
+         for (unsigned sequence = 5; sequence <= 7; ++sequence) {
+@@ -675,6 +678,8 @@ void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
+                     static_cast<unsigned long long>(stats.slips));
+         check("aux-lag: three same-direction wins are required to shift phase",correct && votes == 3 &&
+               stats.checked == checkedBefore+3 && stats.clear == 3 && stats.own == 1);
++        check("aux-lag: phase-change pair records depth without a camera fit",
++              hadCameraFit && submitAuxDepth(ctx,f.input,1) && !f.input.cameraMotion().valid);
+     }
+ 
+     TimedSyncFixture f(L"lag-switch");
+@@ -913,6 +918,53 @@ void testAuxNrExtentsAndFence(gfx::D3D12DeviceContext& ctx) {
+         halfMotion(nrMotion,nrW/2) == 4.f && halfMotion(fgMotion,workW/2) == 6.f);
+ }
+ 
++void testAuxCameraLifecycle(gfx::D3D12DeviceContext& ctx) {
++    constexpr uint16_t w = 320, h = 180, gw = 16, gh = 8;
++    AuxMailbox box(L"camera");
++    aux::Input input(box.channel.c_str());
++    const bool ready = box.view && input.initialize(ctx.device(),w,h);
++    check("aux-camera: isolated mailbox and GPU upload",ready);
++    if (!ready) return;
++
++    const std::vector<AuxCell> cells(gw*gh);
++    const auto select = [&](unsigned stream, unsigned frame, unsigned parity, uint32_t flags = 0, bool reset = false) {
++        box.publish(w,h,w,h,gw,gh,stream,frame,flags,cells);
++        return input.select({stream,frame},w,h,reset,parity);
++    };
++    (void)select(1,1,1,0,true);
++    check("aux-camera: fresh selection stays staged until FG record",
++          select(1,2,0).mvValid && !input.cameraMotion().valid &&
++          submitAuxDepth(ctx,input,0) && input.cameraMotion().valid);
++    check("aux-camera: recording the other parity cannot expose a stale camera fit",
++          select(1,3,1).mvValid && submitAuxDepth(ctx,input,0) && !input.cameraMotion().valid &&
++          submitAuxDepth(ctx,input,1) && input.cameraMotion().valid);
++
++    gfx::ComPtr<ID3D12Fence> gate;
++    if (SUCCEEDED(ctx.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)))) {
++        input.submitted(1,gate.Get(),1);
++        check("aux-camera: busy upload clears the preceding fit",
++              !select(1,4,1).depthValid && !input.cameraMotion().valid);
++        gate->Signal(1);
++    } else {
++        check("aux-camera: busy upload clears the preceding fit",false);
++        (void)select(1,4,1);
++    }
++
++    const auto flagged = select(1,5,0,aux::FLAG_MV_INVALID);
++    check("aux-camera: invalid motion keeps depth and records no fit",
++          flagged.depthValid && !flagged.mvValid && submitAuxDepth(ctx,input,0) && !input.cameraMotion().valid);
++    const auto cut = select(1,6,1,aux::FLAG_CUT);
++    check("aux-camera: marked cut invalidates the active fit and held depth",
++          cut.cut && !cut.depthValid && !input.fgDepthReady() && !input.cameraMotion().valid);
++    check("aux-camera: new fit after cut is confined to the new pair",
++          select(1,7,1).mvValid && submitAuxDepth(ctx,input,1) && input.cameraMotion().valid);
++    check("aux-camera: reset clears camera and depth readiness",
++          !select(1,8,0,0,true).depthValid && !input.fgDepthReady() && !input.cameraMotion().valid);
++    check("aux-camera: stream change waits for its own pair",
++          !select(2,1,1).mvValid && !input.cameraMotion().valid && select(2,2,0).mvValid &&
++          submitAuxDepth(ctx,input,0) && input.cameraMotion().valid);
++}
++
+ void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
+     constexpr unsigned w=64,h=32;
+     AuxMailbox box(L"nr-hud");
+@@ -1161,6 +1213,7 @@ int wmain(int argc, wchar_t** argv) {
+     testLagHysteresis(ctx);
+     testLeadPriorAndReplay(ctx);
+     testAuxNrExtentsAndFence(ctx);
++    testAuxCameraLifecycle(ctx);
+     testAuxNrHud(ctx);
+     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
+     testAuxFuse(ctx,L"native",aux::Mode::Native);
+diff --git a/tests/unit/DlssgCameraMotionTests.cpp b/tests/unit/DlssgCameraMotionTests.cpp
+new file mode 100644
+index 0000000..4692800
+--- /dev/null
++++ b/tests/unit/DlssgCameraMotionTests.cpp
+@@ -0,0 +1,396 @@
++#include "veyra/pipeline/AuxGuidance.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include <numbers>
++#include <random>
++#include <vector>
++
++namespace {
++
++namespace aux = veyra::pipeline::aux;
++using Vec3 = std::array<double, 3>;
++using Mat3 = std::array<Vec3, 3>;
++
++constexpr unsigned width = 3840, height = 2160, gridW = 320, gridH = 180;
++constexpr float fgNear = 0.1f, fgFar = 1000.0f;
++
++int checks = 0, failures = 0;
++
++void check(const char* name, bool result) {
++    ++checks;
++    failures += !result;
++    std::printf("  [%s] %s\n",result ? "PASS" : "FAIL",name);
++}
++
++struct Cell {
++    int16_t x, y;
++    uint16_t z;
++};
++static_assert(sizeof(Cell) == 6);
++
++struct Motion {
++    Mat3 rotation;
++    Vec3 translation;
++};
++
++// Ground truth uses independent Euler rotations (Rz * Ry * Rx).
++Motion pose(double yaw, double pitch, double roll, Vec3 translation = {}) {
++    const double cy = std::cos(yaw), sy = std::sin(yaw);
++    const double cp = std::cos(pitch), sp = std::sin(pitch);
++    const double cr = std::cos(roll), sr = std::sin(roll);
++    const Mat3 rotation{{
++        {cr*cy, cr*sy*sp - sr*cp, cr*sy*cp + sr*sp},
++        {sr*cy, sr*sy*sp + cr*cp, sr*sy*cp - cr*sp},
++        {-sy, cy*sp, cy*cp}}};
++    return {rotation, translation};
++}
++
++struct Fixture {
++    aux::Entry entry{{'V','G','M','2'}, 1, 2, 1, 1000, 1984, 1116, width, height,
++                     gridW, gridH, 0.05f, 0.8858f, 1000, 0, gridW*gridH*6, 0};
++    double projY = 1.0/std::tan(double(entry.fovY)*0.5);
++    double projX = projY*height/width;
++    std::vector<Cell> cells = std::vector<Cell>(gridW*gridH);
++
++    static double ndcX(unsigned x) { return 2.0*(x + 0.5)/gridW - 1.0; }
++    static double ndcY(unsigned y) { return 1.0 - 2.0*(y + 0.5)/gridH; }
++
++    std::array<double, 2> projectMv(const Motion& motion, double x, double y, double invZ,
++                                    unsigned pixelW, unsigned pixelH) const {
++        const Vec3 direction{x/projX, y/projY, 1};
++        Vec3 transformed{};
++        for (unsigned r = 0; r < 3; ++r) {
++            transformed[r] = invZ*motion.translation[r];
++            for (unsigned c = 0; c < 3; ++c) transformed[r] += motion.rotation[r][c]*direction[c];
++        }
++        return {(projX*transformed[0]/transformed[2] - x)*0.5*pixelW,
++                (y - projY*transformed[1]/transformed[2])*0.5*pixelH};
++    }
++
++    static bool gun(unsigned x, unsigned y) {
++        return y >= 78 && y < 82 && x >= 210 && x < 260;
++    }
++    static bool character(unsigned x, unsigned y) {
++        return x >= 86 && x < 234 && y >= 46 && y < 144;
++    }
++    static bool hud(unsigned x, unsigned y) {
++        return y < 23 && (x < 42 || x >= 278);
++    }
++    static bool wall(unsigned x, unsigned y, unsigned wallWidth) {
++        return x < wallWidth && y >= 18;
++    }
++
++    void fill(const Motion& motion, bool mixedDepth, bool outliers = false, bool skyOnly = false,
++              double noise = 0.0, unsigned wallWidth = 0) {
++        std::mt19937 random(643179);
++        std::uniform_real_distribution<double> jitter(-noise,noise);
++        for (unsigned y = 0; y < gridH; ++y) {
++            for (unsigned x = 0; x < gridW; ++x) {
++                double invZ = 1.0/(4.0 + (x + y)%11);
++                if (mixedDepth) {
++                    if (y < 36) invZ = 0.0;
++                    else if (y > 130) invZ = 1.0/(1.2 + double(x%23)/30);
++                    else if (x > 230) invZ = 1.0/(40.0 + x%23);
++                }
++                if (skyOnly) invZ = 0;
++                const auto mv = projectMv(motion,ndcX(x),ndcY(y),invZ,entry.renderW,entry.renderH);
++                const auto q4 = [&](double component) {
++                    // Encode the same reserved/saturated values as the Aux producer.
++                    return static_cast<int16_t>(std::clamp(std::lround(16*component),-32768L,32767L));
++                };
++                auto& cell = cells[y*gridW + x];
++                cell = {q4(mv[0] + (noise ? jitter(random) : 0.0)),
++                        q4(mv[1] + (noise ? jitter(random) : 0.0)),
++                        static_cast<uint16_t>(std::lround(invZ*entry.nearM*65535.0))};
++                if (wall(x,y,wallWidth)) {
++                    const double meters = 0.8 + 0.4*double((x + y)%29)/28.0;
++                    cell = {0, 0, static_cast<uint16_t>(std::lround(entry.nearM*65535.0/meters))};
++                }
++                if (outliers && (character(x,y) || gun(x,y))) {
++                    const double meters = 0.6 + 1.4*double((x + y)%23)/22.0;
++                    cell = {-7*16, -6*16, static_cast<uint16_t>(std::lround(entry.nearM*65535.0/meters))};
++                }
++                if (outliers && hud(x,y)) cell = {0, 0, y < 12 ? uint16_t(65535) : uint16_t(0)};
++            }
++        }
++    }
++
++    aux::CameraMotion solve() const {
++        return aux::estimateCameraMotion(entry,reinterpret_cast<const uint8_t*>(cells.data()),width,height);
++    }
++};
++
++struct ClipMatrices {
++    float toPrev[4][4], fromPrev[4][4];
++};
++
++ClipMatrices matrices(const Fixture& sample, const aux::CameraMotion& motion, bool badProjection = false) {
++    const float py = 1.f/std::tan(sample.entry.fovY*0.5f);
++    const float px = py/(float(width)/height);
++    const float z = fgFar/(fgFar - fgNear);
++    const float w = -fgNear*z;
++    const float toView[4][4] = {{1/px, 0, 0, 0}, {0, 1/py, 0, 0}, {0, 0, 0, 1/w}, {0, 0, 1, -z/w}};
++    const float toClip[4][4] = {{badProjection ? std::numeric_limits<float>::infinity() : px, 0, 0, 0},
++                              {0, py, 0, 0}, {0, 0, z, 1}, {0, 0, w, 0}};
++    ClipMatrices result;
++    aux::composeClipCameraMatrices(toClip,toView,motion,result.toPrev,result.fromPrev);
++    return result;
++}
++
++std::array<float, 2> ptxCameraMv(float x, float y, float d, const float matrix[4][4]) {
++    // EstimatePrev2CurrScatter uses columns 0, 1 and 3 of the row-major
++    // matrix. PTX adds the translation row after the multiply and two FMAs.
++    const auto transform = [&](unsigned col) {
++        return matrix[3][col] + std::fma(d,matrix[2][col],std::fma(y,matrix[1][col],x*matrix[0][col]));
++    };
++    const float w = transform(3);
++    if (!(w > 0)) return {INFINITY, INFINITY};
++    return {(x - transform(0)/w)*(-0.5f*width), (y - transform(1)/w)*(0.5f*height)};
++}
++
++double inverseError(const float a[4][4], const float b[4][4]) {
++    double maxError = 0;
++    for (unsigned r = 0; r < 4; ++r) {
++        for (unsigned c = 0; c < 4; ++c) {
++            double value = 0;
++            for (unsigned k = 0; k < 4; ++k) value += double(a[r][k])*b[k][c];
++            maxError = std::max(maxError,std::abs(value - (r == c ? 1 : 0)));
++        }
++    }
++    return maxError;
++}
++
++bool isIdentity(const float a[4][4]) {
++    for (unsigned r = 0; r < 4; ++r)
++        for (unsigned c = 0; c < 4; ++c)
++            if (a[r][c] != (r == c ? 1.f : 0.f)) return false;
++    return true;
++}
++
++bool isIdentity(const ClipMatrices& pair) {
++    return isIdentity(pair.toPrev) && isIdentity(pair.fromPrev);
++}
++
++Motion solvedPose(const aux::CameraMotion& camera) {
++    Motion result{};
++    for (unsigned r = 0; r < 3; ++r) {
++        result.translation[r] = camera.trans[r];
++        for (unsigned c = 0; c < 3; ++c) result.rotation[r][c] = camera.rot[r][c];
++    }
++    return result;
++}
++
++struct Reprojection {
++    double poseError = 0, ptxError = 0;
++    double minGunSeparation = std::numeric_limits<double>::infinity();
++};
++
++Reprojection reprojection(const Fixture& sample, const Motion& truth, const aux::CameraMotion& camera,
++                          bool outliers = false, unsigned wallWidth = 0,
++                          std::vector<double>* poseErrors = nullptr) {
++    const auto transform = matrices(sample,camera);
++    const auto solved = solvedPose(camera);
++    Reprojection result;
++    for (unsigned y = 0; y < gridH; ++y) {
++        for (unsigned x = 0; x < gridW; ++x) {
++            const auto& cell = sample.cells[y*gridW + x];
++            const double nx = sample.ndcX(x), ny = sample.ndcY(y);
++            const double invZ = cell.z/(65535.0*sample.entry.nearM);
++            const double d = std::clamp((fgFar/(double(fgFar) - fgNear))*(1.0 - fgNear*invZ),0.0,1.0);
++            const auto ptx = ptxCameraMv(float(nx),float(ny),float(d),transform.toPrev);
++            if (outliers && sample.gun(x,y)) {
++                const double rawX = cell.x*double(width)/(16*sample.entry.renderW);
++                const double rawY = cell.y*double(height)/(16*sample.entry.renderH);
++                result.minGunSeparation = std::min(result.minGunSeparation,std::hypot(ptx[0] - rawX,ptx[1] - rawY));
++            }
++            if ((outliers && (sample.character(x,y) || sample.gun(x,y) || sample.hud(x,y))) ||
++                sample.wall(x,y,wallWidth)) continue;
++            const auto expected = sample.projectMv(truth,nx,ny,invZ,width,height);
++            const auto actual = sample.projectMv(solved,nx,ny,invZ,width,height);
++            const double error = std::hypot(actual[0] - expected[0],actual[1] - expected[1]);
++            result.poseError = std::max(result.poseError,error);
++            if (poseErrors) poseErrors->push_back(error);
++            result.ptxError = std::max(result.ptxError,std::hypot(ptx[0] - expected[0],ptx[1] - expected[1]));
++        }
++    }
++    return result;
++}
++
++constexpr Vec3 stressTranslation{0.070,-0.035,0.10};
++
++void testConsensusStress(Fixture& sample) {
++    unsigned cases = 0, accepted = 0, required = 0, converged = 0, wrong = 0;
++    unsigned acceptedCover = 0;
++    std::vector<double> poseErrors;
++    poseErrors.reserve(gridW*gridH);
++    for (unsigned wallWidth : {0u,72u,100u}) {
++        const char* scene = wallWidth == 0 ? "mixed" : wallWidth == 72 ? "cover" : "cover-heavy";
++        for (int degrees : {1,2,3,4,5,6,8,10,12,15,20,25}) {
++            const double yaw = degrees*std::numbers::pi/180.0;
++            const double panPx = sample.projX*width*0.5*std::tan(yaw);
++            for (bool translation : {false,true}) {
++                const auto truth = pose(yaw,-0.006,0.012,translation ? stressTranslation : Vec3{});
++                for (double noise : {0.0,0.25,0.50}) {
++                    sample.fill(truth,true,true,false,noise,wallWidth);
++                    const auto fit = sample.solve();
++                    poseErrors.clear();
++                    const auto errors = reprojection(sample,truth,fit,true,wallWidth,&poseErrors);
++                    const auto middle = poseErrors.begin() + poseErrors.size()/2;
++                    std::nth_element(poseErrors.begin(),middle,poseErrors.end());
++                    const double median = *middle;
++                    const bool mustConverge = wallWidth == 0 && panPx <= 250;
++                    const bool safe = !fit.valid || errors.poseError < 2.0;
++                    const bool accurate = fit.valid && median < 1.5 && errors.poseError < 1.5 &&
++                        errors.minGunSeparation > 20.0;
++                    ++cases;
++                    accepted += fit.valid;
++                    acceptedCover += wallWidth == 72 && fit.valid;
++                    wrong += !safe;
++                    required += mustConverge;
++                    converged += mustConverge && accurate;
++                    std::printf("stress scene=%s yaw=%2d center=%7.2f motion=%s noise=%.2f valid=%d support=%.3f bgMedian=%7.3f bgMax=%7.3f gunMin=%7.3f [%s]\n",
++                                scene,degrees,panPx,translation ? "6dof" : "spin",noise,
++                                fit.valid,fit.inlierRatio,median,errors.poseError,errors.minGunSeparation,
++                                safe && (!mustConverge || accurate) ? "PASS" : "FAIL");
++                    check("consensus fail-safe on every accepted fit",safe);
++                    if (mustConverge) check("mixed-depth foreground spin recovers rigid background and separates gun",accurate);
++                }
++            }
++        }
++    }
++    check("cover-wall scene can retain a valid background majority",acceptedCover > 0);
++    std::printf("stress summary: cases=%u accepted=%u wrongValid=%u required=%u converged=%u\n",
++                cases,accepted,wrong,required,converged);
++}
++
++void testGeometry(Fixture& sample, const Motion& spin) {
++    sample.fill(spin,false);
++    const auto camera = sample.solve();
++    const auto pure = reprojection(sample,spin,camera);
++    const auto centerMv = sample.projectMv(spin,0,0,0,width,height);
++    std::printf("spin: centerX=%.3f px poseMax=%.4f px ptxMax=%.4f px\n",centerMv[0],pure.poseError,pure.ptxError);
++    check("4K pure rotation at 187 px/frame, including pitch and roll",
++          camera.valid && std::abs(centerMv[0] - 187) < 0.5 && pure.poseError < 0.5);
++    check("PTX current-to-previous displacement sign and magnitude",camera.valid && pure.ptxError < 0.5);
++
++    const auto sixDof = pose(0.061,-0.029,0.016,{0.075,-0.036,0.11});
++    sample.fill(sixDof,true);
++    const auto combined = sample.solve();
++    const auto result = reprojection(sample,sixDof,combined);
++    const double deltaT = std::hypot(combined.trans[0] - sixDof.translation[0],
++                                    combined.trans[1] - sixDof.translation[1],
++                                    combined.trans[2] - sixDof.translation[2]);
++    const auto transform = matrices(sample,combined);
++    const double matrixError = std::max(inverseError(transform.toPrev,transform.fromPrev),
++                                        inverseError(transform.fromPrev,transform.toPrev));
++    std::printf("6-DOF: poseMax=%.4f px ptxMax=%.4f px translationError=%.7f m inverseMax=%.8f\n",
++                result.poseError,result.ptxError,deltaT,matrixError);
++    check("6-DOF recovery with mixed finite depth and sky",combined.valid && result.poseError < 1.0 && deltaT < 0.002);
++    check("PTX projection with translation and normal-Z depth",combined.valid && result.ptxError < 0.5);
++    check("ClipToPrevClip and PrevClipToClip are mutual inverses",combined.valid && matrixError < 1e-4);
++
++    const auto translation = pose(0,0,0,{0.045,-0.022,0.08});
++    sample.fill(translation,true);
++    const auto translationFit = sample.solve();
++    check("pure translation recovers across sky and finite depth",
++          translationFit.valid && reprojection(sample,translation,translationFit).poseError < 0.5);
++
++    sample.fill(spin,false,true);
++    const auto robust = sample.solve();
++    const auto outliers = reprojection(sample,spin,robust,true);
++    std::printf("foreground: poseMax=%.4f px ptxMax=%.4f px gunMin=%.3f px inliers=%.3f\n",
++                outliers.poseError,outliers.ptxError,outliers.minGunSeparation,robust.inlierRatio);
++    check("near character and static HUD do not steer the rigid background fit",
++          robust.valid && outliers.poseError < 0.5 && robust.inlierRatio > 0.65f && robust.inlierRatio < 0.8f);
++    check("PTX prediction preserves the thin gun as non-rigid motion",
++          robust.valid && outliers.ptxError < 0.5 && outliers.minGunSeparation > 150.0);
++}
++
++void testFallbacks(Fixture& sample, const Motion& spin) {
++    sample.fill(pose(0,0,0),false);
++    const auto still = sample.solve();
++    const auto stationary = solvedPose(still);
++    check("stationary input is valid identity with full support",
++          still.valid && still.inlierRatio == 1.0f && still.medianErrorPx == 0.0f &&
++          stationary.rotation == pose(0,0,0).rotation && stationary.translation == Vec3{});
++
++    sample.fill(spin,false,false,true);
++    const auto sky = sample.solve();
++    const double skyTranslation = std::hypot(sky.trans[0],sky.trans[1],sky.trans[2]);
++    check("pure sky recovers rotation with unobservable translation held at zero",
++          sky.valid && skyTranslation < 1e-6 && reprojection(sample,spin,sky).poseError < 0.5);
++    auto corruptMotion = sky;
++    corruptMotion.trans[2] = std::numeric_limits<float>::quiet_NaN();
++    check("non-finite motion or projection produces two exact identities",
++          isIdentity(matrices(sample,corruptMotion)) && isIdentity(matrices(sample,sky,true)));
++
++    const auto invalidIdentity = [&] {
++        const auto fit = sample.solve();
++        return !fit.valid && isIdentity(matrices(sample,fit));
++    };
++    sample.entry.flags = aux::FLAG_CUT;
++    check("explicit cut selects identity even when the underlying flow is coherent",invalidIdentity());
++    sample.entry.flags = aux::FLAG_MV_INVALID;
++    check("invalid motion flag selects identity",invalidIdentity());
++    sample.entry.flags = 0;
++    sample.entry.fovY = std::numeric_limits<float>::quiet_NaN();
++    const bool badFov = invalidIdentity();
++    sample.entry.fovY = 0.8858f;
++    sample.entry.nearM = 0;
++    check("invalid FOV and near plane select identity",badFov && invalidIdentity());
++    sample.entry.nearM = 0.05f;
++
++    std::mt19937 random(1657);
++    std::uniform_int_distribution<int> mv(-7800,7800), depth(256,8192);
++    for (auto& cell : sample.cells)
++        cell = {static_cast<int16_t>(mv(random)),static_cast<int16_t>(mv(random)),static_cast<uint16_t>(depth(random))};
++    check("incoherent scene-cut vectors select identity",invalidIdentity());
++    std::fill(sample.cells.begin(),sample.cells.end(),Cell{0,0,65535});
++    check("HUD-only zeros lack valid geometry and select identity",invalidIdentity());
++    std::fill(sample.cells.begin(),sample.cells.end(),Cell{-32768,32767,200});
++    check("saturated Q4 vectors select identity",invalidIdentity());
++    std::fill(sample.cells.begin(),sample.cells.end(),Cell{0,15000,250});
++    const auto originalRenderH = sample.entry.renderH;
++    sample.entry.renderH = 16;
++    check("out-of-bounds reprojections select identity",invalidIdentity());
++    sample.entry.renderH = originalRenderH;
++}
++
++void benchmark(Fixture& sample, const Motion& spin) {
++    sample.fill({spin.rotation,stressTranslation},true,true,false,0.50);
++    using Clock = std::chrono::steady_clock;
++    std::array<double, 101> times{};
++    bool valid = sample.solve().valid; // Warm the solver before timing individual frames.
++    for (auto& elapsed : times) {
++        const auto start = Clock::now();
++        const auto camera = sample.solve();
++        elapsed = std::chrono::duration<double,std::micro>(Clock::now() - start).count();
++        valid &= camera.valid;
++    }
++    std::sort(times.begin(),times.end());
++    std::printf("6-DOF 320x180 solve (%zu runs): median=%.1f us p95=%.1f us max=%.1f us\n",
++                times.size(),times[50],times[95],times.back());
++#ifdef NDEBUG
++    check("Release mixed-depth solve p95 below 250 us",valid && times[95] < 250.0);
++#else
++    check("Debug benchmark solves every frame",valid);
++#endif
++}
++
++} // namespace
++
++int main() {
++    Fixture sample;
++    const auto spin = pose(std::atan(187.0/(sample.projX*width*0.5)), -0.012, 0.016);
++    testGeometry(sample,spin);
++    testConsensusStress(sample);
++    testFallbacks(sample,spin);
++    benchmark(sample,spin);
++    std::printf("dlssg-camera: %d checks, %d failures\n",checks,failures);
++    return failures == 0 ? 0 : 1;
++}
+-- 
+2.55.0.windows.5
+

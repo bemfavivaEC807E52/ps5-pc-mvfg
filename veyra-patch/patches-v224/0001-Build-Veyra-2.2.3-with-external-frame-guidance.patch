@@ -1,7 +1,7 @@
 From c89e90aa37da5eddef389be960f2e38b7fc09745 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 00:31:22 +0800
-Subject: [PATCH 01/12] Build Veyra 2.2.3 with external frame guidance
+Subject: [PATCH 01/15] Build Veyra 2.2.3 with external frame guidance
 
 (cherry picked from commit 82f47f0eb1835b66bfa9b7d742ebe085a1a59481)
 ---

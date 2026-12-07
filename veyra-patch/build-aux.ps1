@@ -203,7 +203,7 @@ try {
     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
         'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
         'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests',
-        'veyra_capture_corruption_tests')
+        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests')
     if ($Stage) {
         $targetList = & $ninja -C $BuildDir -t targets all
         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }

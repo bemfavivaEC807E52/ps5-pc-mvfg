@@ -63,7 +63,7 @@ public:
                 const auto difference = int(v) - int(u);
                 const auto mean = (u+v)/2;
                 grid_[y*columns+x] = {classify(difference), uint16_t(mean), int16_t(difference), uint16_t(l)};
-                leftChroma = noise.observe(u, v, mean, x, y, leftChroma, uWord | vWord);
+                leftChroma = noise.observe(l, u, v, mean, x, y, leftChroma, uWord | vWord);
                 if (y % 3 == 1 && x % 4 == 1) {
                     const auto previous = previous_[index];
                     changed += std::abs(int(l)-int(previous & 1023)) >= 8 ||
@@ -75,8 +75,11 @@ public:
         }
         const bool novel = !previousValid_ || changed >= 12;
         previousValid_ = true;
+        const int64_t refPhase = (stableWindows_ && phaseBaseline_ > 0) ? phaseBaseline_ :
+            (staticWindows_ >= 3 && staticPhaseBaseline_ > 0) ? staticPhaseBaseline_ : 0;
+        const bool phaseRaised = refPhase > 0 && phase100ns && (*phase100ns - refPhase) >= 25'000;
         if (noise.matches(result)) result.cause = Cause::ChromaNoise;
-        else if (findSeam(grid_, result)) result.cause = Cause::Chroma;
+        else if (findSeam(grid_, result, phaseRaised)) result.cause = Cause::Chroma;
         if (result.cause != Cause::None) {
             chromaRun_ += novel;
             ++chromaSamples_;
@@ -98,18 +101,29 @@ private:
         std::array<uint32_t, columns> above;
         uint64_t sum = 0, squares = 0;
         unsigned green = 0, magenta = 0, saturated = 0, flipsX = 0, flipsY = 0;
-        unsigned byteOffset = 0;
+        unsigned byteOffset = 0, zeroChroma = 0;
 
         static bool largeJump(uint32_t previous, int u, int v) {
             return std::abs(u-int(previous&1023)) + std::abs(v-int(previous>>10)) >= 512;
         }
 
-        uint32_t observe(unsigned u, unsigned v, unsigned mean, unsigned x, unsigned y, uint32_t left,
+        uint32_t observe(unsigned l, unsigned u, unsigned v, unsigned mean, unsigned x, unsigned y, uint32_t left,
                          unsigned wordBits) {
             // Check for both green and magenta without excluding cyan, yellow
             // and other neighboring colors in the full-screen noise.
             green += mean <= 352 && std::max(u,v) <= 416;
             magenta += mean >= 672 && std::min(u,v) >= 608;
+            // Out-of-gamut neon green from zeroed or dark-luma-spilled P010 UV
+            // planes: across all valid RGB in [0,1]^3 (BT.709/BT.2020, limited
+            // and full range), pure green has U >= 117..189 and satisfies
+            // (1024 - U - V) <= 1.35 * Y. Adding a +120 margin on 1.5 * Y gives
+            // zero false positives on valid video while catching both zeroed
+            // chroma (U,V <= 112) and dark-scene luma-in-UV (e.g. Y=U=V=180).
+            const bool outOfGamutGreen = l >= 64 && (
+                (u <= 112 && v <= 112) ||
+                (u <= 320 && v <= 320 && std::abs(int(u) - int(v)) <= 32 &&
+                 (1024 - int(u) - int(v)) > int(l) * 3 / 2 + 120));
+            zeroChroma += outOfGamutGreen;
             const bool extreme = std::max(std::abs(int(u)-512),std::abs(int(v)-512)) >= 248;
             saturated += extreme;
             flipsX += x && largeJump(left,int(u),int(v));
@@ -135,7 +149,8 @@ private:
             const bool shiftedBytes = byteOffset*100 >= 35*points &&
                 flipsX*100 >= 12*edgesX && flipsY*100 >= 12*edgesY &&
                 spread >= 120*120*pointSquares;
-            if (!shiftedBytes && (saturated*100 < 45*points ||
+            const bool zeroedChromaGreen = zeroChroma*100 >= 15*points;
+            if (!zeroedChromaGreen && !shiftedBytes && (saturated*100 < 45*points ||
                 green*100 < 12*points || magenta*100 < 5*points ||
                 flipsX*100 < 30*edgesX || flipsY*100 < 30*edgesY ||
                 spread < 195*195*pointSquares)) return false;
@@ -161,7 +176,7 @@ private:
         std::memcpy(&value, pixel, sizeof(value));
         return value;
     }
-    static bool findSeam(const std::array<Chroma, columns*rows>& grid, Decision& result) {
+    static bool findSeam(const std::array<Chroma, columns*rows>& grid, Decision& result, bool phaseRaised) {
         constexpr unsigned bandHeight = 18, stripWidth = 12;
         std::array<int, columns> lumaSteps;
         lumaSteps.fill(-1);
@@ -250,7 +265,8 @@ private:
                         (double(quietCount)*quietCount);
                     const auto chromaVariance = (chromaSquareSum*chromaCount-chromaSum*chromaSum) /
                         (double(chromaCount)*chromaCount);
-                    if (variance < 16*16 || chromaVariance < 144) continue;
+                    const double minVariance = phaseRaised ? 35.0*35.0 : 55.0*55.0;
+                    if (variance < minVariance || chromaVariance < 144) continue;
                     result.seamRows = votes[mode];
                     result.quietPercent = quiet*100/quietCount;
                     result.chromaPercent = chroma*100/chromaCount;
@@ -267,7 +283,8 @@ private:
         if (!phase) {
             phaseCount_ = novelCount_ = stableWindows_ = baseNovel_ = phaseWindows_ = 0;
             phaseTransitionWindows_ = cadenceChangeWindows_ = phaseOnlyWindows_ = 0;
-            phaseBaseline_ = 0;
+            staticWindows_ = staticPhaseOnlyWindows_ = 0;
+            phaseBaseline_ = staticPhaseBaseline_ = 0;
             return;
         }
         // Keep discarding while the second timing window is being verified.
@@ -278,10 +295,15 @@ private:
         auto midpoint = phases_.begin() + phases_.size()/2;
         std::nth_element(phases_.begin(), midpoint, phases_.end());
         const auto current = *midpoint;
-        result.baselinePhase100ns = phaseBaseline_;
+        const bool usingStaticBaseline = !baseNovel_ && staticWindows_ >= 3;
+        result.baselinePhase100ns = usingStaticBaseline ? staticPhaseBaseline_ : phaseBaseline_;
         result.phase100ns = current;
         result.novel = novelCount_;
 
+        if (staticWindows_ && (current - staticPhaseBaseline_ > 250'000 || current - staticPhaseBaseline_ < -250'000)) {
+            staticWindows_ = staticPhaseOnlyWindows_ = 0;
+            staticPhaseBaseline_ = 0;
+        }
         const auto shift = current-phaseBaseline_;
         if (stableWindows_ && (shift > 250'000 || shift < -250'000)) {
             // Start the new phase baseline with this window after a PTS jump.
@@ -291,7 +313,8 @@ private:
         const bool raisedPhase = shift >= 8'000;
         const bool fast = novelCount_ >= std::max(baseNovel_+5, (baseNovel_*7+3)/4);
         const bool accelerated = novelCount_ >= std::max(baseNovel_+4, (baseNovel_*3+1)/2);
-        if (baseNovel_ && ((raisedPhase && fast) || (shift >= 25'000 && accelerated))) {
+        const bool staticSlip = usingStaticBaseline && (current - staticPhaseBaseline_) >= 25'000 && novelCount_ >= 12;
+        if ((baseNovel_ && ((raisedPhase && fast) || (shift >= 25'000 && accelerated))) || staticSlip) {
             ++phaseWindows_;
             phaseTransitionWindows_ = cadenceChangeWindows_ = phaseOnlyWindows_ = 0;
             result.cause = Cause::PhaseCadence;
@@ -299,14 +322,19 @@ private:
             const auto [low, high] = std::minmax({cadence_[1],cadence_[2],novelCount_});
             const bool changedCadence = novelCount_ >= baseNovel_+3 || novelCount_+2 < baseNovel_ ||
                 high-low > 2;
-            if (phaseWindows_ && (!raisedPhase || novelCount_ <= baseNovel_ || ++phaseTransitionWindows_ > 2)) {
+            const bool stillRaised = usingStaticBaseline ? (current - staticPhaseBaseline_) >= 25'000 : raisedPhase;
+            const bool stillElevatedNovel = usingStaticBaseline ? novelCount_ >= 12 : novelCount_ > baseNovel_;
+            if (phaseWindows_ && (!stillRaised || !stillElevatedNovel || ++phaseTransitionWindows_ > 2)) {
                 phaseWindows_ = phaseTransitionWindows_ = 0;
             }
             if (!phaseWindows_) result.cause = Cause::None;
             if (baseNovel_ && changedCadence) {
                 phaseOnlyWindows_ = 0;
-                if (++cadenceChangeWindows_ >= 8) {
-                    stableWindows_ = baseNovel_ = cadenceChangeWindows_ = 0;
+                // Never wipe a clean baseline into a +2.5 ms accelerated slip.
+                if (shift < 25'000 || novelCount_ <= baseNovel_) {
+                    if (++cadenceChangeWindows_ >= 8) {
+                        stableWindows_ = baseNovel_ = cadenceChangeWindows_ = 0;
+                    }
                 }
             } else {
                 cadenceChangeWindows_ = 0;
@@ -317,6 +345,18 @@ private:
             }
             if (!baseNovel_ || (!changedCadence && (!raisedPhase || phaseOnlyWindows_ == 6))) {
                 learnCadence(current);
+            }
+            if (novelCount_ <= 2) {
+                const bool staticRaised = staticWindows_ >= 3 && (current - staticPhaseBaseline_) >= 8'000;
+                if (!staticRaised) staticPhaseOnlyWindows_ = 0;
+                else if (staticPhaseOnlyWindows_ < 6) ++staticPhaseOnlyWindows_;
+                if (!staticRaised || staticPhaseOnlyWindows_ == 6) {
+                    staticPhaseBaseline_ = staticWindows_ ? staticPhaseBaseline_ + (current - staticPhaseBaseline_)/4 : current;
+                    if (staticWindows_ < 3) ++staticWindows_;
+                }
+            } else {
+                staticWindows_ = staticPhaseOnlyWindows_ = 0;
+                staticPhaseBaseline_ = 0;
             }
         }
         phaseCount_ = novelCount_ = 0;
@@ -340,9 +380,10 @@ private:
     std::array<uint32_t, (rows/3)*(columns/4)> previous_{};
     std::array<int64_t, 24> phases_{};
     std::array<unsigned, 3> cadence_{};
-    int64_t phaseBaseline_ = 0;
+    int64_t phaseBaseline_ = 0, staticPhaseBaseline_ = 0;
     unsigned phaseCount_ = 0, novelCount_ = 0, stableWindows_ = 0, baseNovel_ = 0, phaseWindows_ = 0;
     unsigned phaseTransitionWindows_ = 0, cadenceChangeWindows_ = 0, phaseOnlyWindows_ = 0;
+    unsigned staticWindows_ = 0, staticPhaseOnlyWindows_ = 0;
     unsigned chromaRun_ = 0, chromaSamples_ = 0;
     bool previousValid_ = false, dropping_ = false;
     Cause confirmed_ = Cause::None;
@@ -357,7 +398,7 @@ public:
         const bool burst = earlier_ && now-*earlier_ < seconds(60);
         earlier_ = last_;
         last_ = now;
-        return burst ? seconds(30) : repeat ? seconds(5) : seconds(0);
+        return burst ? seconds(30) : repeat ? seconds(1) : seconds(0);
     }
 
 private:

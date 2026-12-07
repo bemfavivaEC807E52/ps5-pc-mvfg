@@ -392,11 +392,13 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
         return s.depthValid && !s.mvValid && s.reusePreviousDepth && !s.mvHoldActive;
     };
     check("aux-sync: GPU depth becomes holdable after submission",submitAuxDepth(ctx,input,frame%2) && input.fgDepthReady());
+    check("aux-sync: stationary camera fit becomes active after FG recording",input.cameraMotion().valid);
     std::vector<uint8_t> depthBefore, depthAfter;
     const bool readBefore = readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthBefore,D3D12_RESOURCE_STATE_COMMON);
     const auto beforeHitch = input.syncStats().match.frame;
     bool hitchHold = true;
-    for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
+    for (unsigned i = 0; i < 4; ++i)
+        hitchHold &= held(sample(0)) && !input.cameraMotion().valid && input.syncStats().match.frame == beforeHitch;
     publish(17,0,captureUs-40'000);
     for (unsigned i = 0; i < 4; ++i) hitchHold &= held(sample(0)) && input.syncStats().match.frame == beforeHitch;
     check("aux-sync: identical hitch refreshes retain depth without consuming the expected frame",hitchHold &&
@@ -610,7 +612,7 @@ struct TimedSyncFixture {
     }
 
     void publish(unsigned frame, int16_t q4, uint32_t flags = 0, uint64_t timingUs = leadUs) {
-        box.publish(320,180,320,180,8,4,stream,frame,flags,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),
+        box.publish(320,180,320,180,16,8,stream,frame,flags,std::vector<AuxCell>(128,AuxCell{q4,0,16384}),
                     baseUs+frame*periodUs-timingUs);
     }
 
@@ -655,6 +657,7 @@ void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
         if (!ready) continue;
         const auto& stats = f.input.syncStats();
         const auto checkedBefore = stats.checked;
+        const bool hadCameraFit = f.input.cameraMotion().valid;
         bool correct = true;
         unsigned published = 4;
         for (unsigned sequence = 5; sequence <= 7; ++sequence) {
@@ -675,6 +678,8 @@ void testLagHysteresis(gfx::D3D12DeviceContext& ctx) {
                     static_cast<unsigned long long>(stats.slips));
         check("aux-lag: three same-direction wins are required to shift phase",correct && votes == 3 &&
               stats.checked == checkedBefore+3 && stats.clear == 3 && stats.own == 1);
+        check("aux-lag: phase-change pair records depth without a camera fit",
+              hadCameraFit && submitAuxDepth(ctx,f.input,1) && !f.input.cameraMotion().valid);
     }
 
     TimedSyncFixture f(L"lag-switch");
@@ -913,6 +918,53 @@ void testAuxNrExtentsAndFence(gfx::D3D12DeviceContext& ctx) {
         halfMotion(nrMotion,nrW/2) == 4.f && halfMotion(fgMotion,workW/2) == 6.f);
 }
 
+void testAuxCameraLifecycle(gfx::D3D12DeviceContext& ctx) {
+    constexpr uint16_t w = 320, h = 180, gw = 16, gh = 8;
+    AuxMailbox box(L"camera");
+    aux::Input input(box.channel.c_str());
+    const bool ready = box.view && input.initialize(ctx.device(),w,h);
+    check("aux-camera: isolated mailbox and GPU upload",ready);
+    if (!ready) return;
+
+    const std::vector<AuxCell> cells(gw*gh);
+    const auto select = [&](unsigned stream, unsigned frame, unsigned parity, uint32_t flags = 0, bool reset = false) {
+        box.publish(w,h,w,h,gw,gh,stream,frame,flags,cells);
+        return input.select({stream,frame},w,h,reset,parity);
+    };
+    (void)select(1,1,1,0,true);
+    check("aux-camera: fresh selection stays staged until FG record",
+          select(1,2,0).mvValid && !input.cameraMotion().valid &&
+          submitAuxDepth(ctx,input,0) && input.cameraMotion().valid);
+    check("aux-camera: recording the other parity cannot expose a stale camera fit",
+          select(1,3,1).mvValid && submitAuxDepth(ctx,input,0) && !input.cameraMotion().valid &&
+          submitAuxDepth(ctx,input,1) && input.cameraMotion().valid);
+
+    gfx::ComPtr<ID3D12Fence> gate;
+    if (SUCCEEDED(ctx.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)))) {
+        input.submitted(1,gate.Get(),1);
+        check("aux-camera: busy upload clears the preceding fit",
+              !select(1,4,1).depthValid && !input.cameraMotion().valid);
+        gate->Signal(1);
+    } else {
+        check("aux-camera: busy upload clears the preceding fit",false);
+        (void)select(1,4,1);
+    }
+
+    const auto flagged = select(1,5,0,aux::FLAG_MV_INVALID);
+    check("aux-camera: invalid motion keeps depth and records no fit",
+          flagged.depthValid && !flagged.mvValid && submitAuxDepth(ctx,input,0) && !input.cameraMotion().valid);
+    const auto cut = select(1,6,1,aux::FLAG_CUT);
+    check("aux-camera: marked cut invalidates the active fit and held depth",
+          cut.cut && !cut.depthValid && !input.fgDepthReady() && !input.cameraMotion().valid);
+    check("aux-camera: new fit after cut is confined to the new pair",
+          select(1,7,1).mvValid && submitAuxDepth(ctx,input,1) && input.cameraMotion().valid);
+    check("aux-camera: reset clears camera and depth readiness",
+          !select(1,8,0,0,true).depthValid && !input.fgDepthReady() && !input.cameraMotion().valid);
+    check("aux-camera: stream change waits for its own pair",
+          !select(2,1,1).mvValid && !input.cameraMotion().valid && select(2,2,0).mvValid &&
+          submitAuxDepth(ctx,input,0) && input.cameraMotion().valid);
+}
+
 void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
     constexpr unsigned w=64,h=32;
     AuxMailbox box(L"nr-hud");
@@ -1031,6 +1083,65 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
     fusion.current = current.Get();
     test("only hybrid can win with the NVOF silhouette candidate", current && dispatch(fusion,expected) &&
          ((halfMotion(mv,30) == 8.f) == (expected == aux::Mode::Hybrid)));
+
+    if (expected != aux::Mode::Raw) {
+        const auto rgb10 = [](float r, float g, float b) {
+            return 0xc0000000u | uint32_t(std::lround(r*1023)) |
+                (uint32_t(std::lround(g*1023)) << 10) | (uint32_t(std::lround(b*1023)) << 20);
+        };
+        const auto setPair = [&](const auto& curr, const auto& prior) {
+            for (unsigned y = 0; y < h; ++y) {
+                for (unsigned x = 0; x < w; ++x) {
+                    next[y*w+x] = curr(x);
+                    prev[y*w+x] = prior(x);
+                }
+            }
+            current = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,next);
+            previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,prev);
+            fusion.current = current.Get();
+            fusion.previous = previous.Get();
+            (void)select(true);
+            return current && previous && dispatch(fusion,expected);
+        };
+        constexpr uint16_t nearDepth = 26214, farDepth = 3277;
+        const auto setLayers = [&](int16_t foregroundMv, int16_t backgroundMv) {
+            for (unsigned i = 0; i < cells.size(); ++i)
+                cells[i] = i%gw < 4 ? AuxCell{foregroundMv,0,nearDepth} : AuxCell{backgroundMv,0,farDepth};
+        };
+        const auto pairAt = [&](unsigned x, float motion, bool expectFar) {
+            const float depth = depthPixel(z,x);
+            return halfMotion(mv,x) == motion && (expectFar ? depth > .89f : depth < .21f);
+        };
+
+        const uint32_t white = rgb10(.9f,.9f,.9f), cloud = rgb10(.50f,.57f,.65f);
+        const uint32_t shiftedCloud = rgb10(.51f,.58f,.66f);
+        setLayers(0,16*16);
+        // A nearly flat background gives the static warp a slightly lower
+        // error despite a valid +16 px background vector in the silhouette rim.
+        test("smooth moving rim keeps +16 px and far depth",
+             setPair([&](unsigned x) { return x < 32 ? white : cloud; },
+                     [&](unsigned x) { return x < 32 ? white : x < 44 ? cloud : shiftedCloud; }) &&
+             pairAt(34,16.f,true) && pairAt(35,16.f,true));
+
+        const uint32_t background = rgb10(.2f,.3f,.4f), priorSurface = rgb10(.53f,.59f,.65f);
+        setLayers(0,-16*16);
+        // At x=31 the native centre cell is foreground. The true background
+        // warp reaches the previous white occluder and both temporal costs fail.
+        test("disoccluded rim keeps background -16 px paired with far depth",
+             setPair([&](unsigned x) { return x < 29 ? white : background; },
+                     [&](unsigned x) { return x < 25 ? white : priorSurface; }) &&
+             pairAt(31,-16.f,true));
+
+        const uint32_t foreground = rgb10(.68f,.74f,.79f);
+        const uint32_t shiftedForeground = rgb10(.69f,.75f,.80f);
+        setLayers(4*16,-4*16);
+        // Flow (+8) matches better by a few RGB levels at x=30. Native (+4)
+        // still explains the foreground cleanly and must keep its depth pair.
+        test("small NVOF cost advantage preserves valid native +4 px and near depth",
+             setPair([&](unsigned x) { return x < 33 ? foreground : background; },
+                     [&](unsigned x) { return x < 32 ? background : x < 36 ? shiftedForeground : foreground; }) &&
+             pairAt(30,4.f,false));
+    }
 
     for (unsigned y = 0; y < h; ++y)
         for (unsigned x = 0; x < w; ++x) prev[y*w+x] = ((x/4)%2) ? 0xffffffffu : 0xc0000000u;
@@ -1161,6 +1272,7 @@ int wmain(int argc, wchar_t** argv) {
     testLagHysteresis(ctx);
     testLeadPriorAndReplay(ctx);
     testAuxNrExtentsAndFence(ctx);
+    testAuxCameraLifecycle(ctx);
     testAuxNrHud(ctx);
     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
     testAuxFuse(ctx,L"native",aux::Mode::Native);

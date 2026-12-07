@@ -1,7 +1,7 @@
 From 40f8f2e5431f03dda279ebe62b0bece53480dda3 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local.invalid>
 Date: Sat, 5 Dec 2026 23:02:05 +0800
-Subject: [PATCH 08/12] Keep auxiliary sync through low-motion noise and packet
+Subject: [PATCH 08/15] Keep auxiliary sync through low-motion noise and packet
  gaps
 
 (cherry picked from commit 445f45e63642b5ff86ec764d0c79358435bd197b)

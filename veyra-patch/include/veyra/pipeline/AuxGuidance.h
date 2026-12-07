@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "veyra/pipeline/AuxCameraMotion.h"
+
 struct ID3D12Device;
 struct ID3D12Fence;
 struct ID3D12GraphicsCommandList;
@@ -102,7 +104,7 @@ public:
     Input& operator=(const Input&) = delete;
     bool initialize(ID3D12Device* device, unsigned workW, unsigned workH, unsigned nrW = 0, unsigned nrH = 0);
     Selection select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity,
-                     const LumaThumb* thumbnail = nullptr);
+                     const LumaThumb* thumbnail = nullptr, bool estimateFgCameraMotion = true);
     Mode mode(const FusionInputs& inputs) const;
     Mode configuredMode() const;
     const SyncStats& syncStats() const;
@@ -116,6 +118,7 @@ public:
     bool fgDepthReady() const;
     bool nrDepthReady() const;
     float fovY() const;
+    CameraMotion cameraMotion() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;

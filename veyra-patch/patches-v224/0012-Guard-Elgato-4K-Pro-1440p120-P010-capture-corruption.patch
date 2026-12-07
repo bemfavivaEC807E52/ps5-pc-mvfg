@@ -1,7 +1,7 @@
 From 81a59d30b89aabd22267a070e7be3be160b3a6d2 Mon Sep 17 00:00:00 2001
 From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 20:10:57 +0800
-Subject: [PATCH 12/12] Guard Elgato 4K Pro 1440p120 P010 capture corruption
+Subject: [PATCH 12/15] Guard Elgato 4K Pro 1440p120 P010 capture corruption
  with silent reconnect
 
 Detect P010 wrap-seam and odd-byte-shift chroma-noise corruption on Elgato 4K

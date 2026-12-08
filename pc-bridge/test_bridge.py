@@ -386,5 +386,35 @@ class VGA2Tests(unittest.TestCase):
                   f"p95={p95:.3f} ms wire={len(wire)} B", flush=True)
 
 
+class VGA3Tests(unittest.TestCase):
+    def test_vga3_assembly_and_sidecars(self):
+        fingerprint = bytes((i * 13) & 255 for i in range(bridge.FP_BYTES))
+        sparse = ((0, -32768, 32767, 0, 1), (100, 8, -11, 9000, 5))
+        flags = bridge.FLAG_HAS_LUMA_FP | bridge.FLAG_HAS_SPARSE_BG | bridge.FLAG_MV_INVALID
+        frame = replace(F, version=3, flags=flags, luma_fp=fingerprint, sparse=sparse)
+        data = b"".join(CELL.pack(32766 if i & 1 else -32767, i - 64, i * 173)
+                        for i in range(F.grid_w * F.grid_h))
+        fragments = list(packets(frame, data))
+        assembler = Assembler()
+        result = None
+        for packet in reversed(fragments):
+            result = assembler.ingest(packet, 1) or result
+        received, decoded = result
+        self.assertEqual(received.metadata(), frame.metadata(received.wire_size))
+        self.assertEqual(decoded, data)
+        self.assertEqual((received.luma_fp, received.sparse), (fingerprint, sparse))
+        self.assertEqual((assembler.vga1, assembler.vga2, assembler.vga3), (0, 0, 1))
+
+    def test_vga3_rejects_invalid_sections_and_keeps_legacy_flag_validation(self):
+        wire = bridge.encode_vga3(DATA, F.grid_w, F.grid_h, sparse=((1, 0, 0, 2, 4),))
+        for bad in (wire[:-1], wire + b"\0", bytes(wire[:-1]) + b"\x80"):
+            with self.assertRaises(ValueError):
+                bridge.decode_vga3(bad, F.grid_w, F.grid_h, bridge.FLAG_HAS_SPARSE_BG)
+        with self.assertRaises(ValueError):
+            bridge.decode_vga3(wire, F.grid_w, F.grid_h, 0)
+        self.assertFalse(replace(F, flags=bridge.FLAG_HAS_SPARSE_BG).valid())
+        self.assertFalse(replace(F, flags=bridge.FLAG_HAS_LUMA_FP, version=2).valid())
+
+
 if __name__=="__main__":
     unittest.main()

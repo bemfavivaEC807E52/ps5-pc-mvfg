@@ -10,14 +10,14 @@
  *   - Polls GPU completion marker, flushes CPU cache on the ring slot, computes live bad-vector stats.
  *   - Logs telemetry every 120 frames to /data/ps5-framegen-logs/ps5-mvexport.txt.
  *   - On /data/ps5-mv-capture: saves 5 binary snapshots (/data/ps5-mvexport-00-<seq>.bin .. 04-<seq>.bin).
- *   - On /data/ps5-mv-udp.txt ("<ip> <port> <vga2|vga1|raw160>"): streams live UDP packets to PC.
+ *   - On /data/ps5-mv-udp.txt ("<ip> <port> <vga3|vga2|vga1|raw160>"): streams live UDP packets to PC.
  *   - On /data/ps5-mvexport-stop: restores both hooks cleanly and exits.
  */
 #include "GS/Renderers/Vulkan/VKLoader.h"
 #include "vk_mem_alloc.h"
 #include "alloc_shared.h"
 #include "mvexport_spv.h"
-#include "lz4.h"
+#include "vga3_codec.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -80,10 +80,10 @@ uint32_t *sceAgcCbNop(void *cb, uint32_t dwords) __attribute__((weak));
 #define MV_APPLY_SLOT      (MV_VT_FALLBACK + 13ull * 8ull)
 #define MV_APPLY_ORIG      (GAME_BASE + 0x62eae60ull)
 
-#define GRID_W 320u
-#define GRID_H 180u
-#define GRID_CELLS (GRID_W * GRID_H)
-#define SLOT_BYTES ((size_t)GRID_CELLS * 8u)
+static constexpr uint32_t GRID_W = vga3::max_width;
+static constexpr uint32_t GRID_H = vga3::max_height;
+static constexpr uint32_t GRID_CELLS = GRID_W * GRID_H;
+static constexpr size_t SLOT_BYTES = GRID_CELLS * sizeof(vga3::Cell);
 #define RING_N 8u
 #define INLINED_Q_SIZE 32u
 #define INLINE_MAX_WORDS 4096u
@@ -170,6 +170,7 @@ static uint64_t g_mv_seq = 0;
 static uint64_t g_mv_revision = 0;
 static uint64_t g_mv_words[3][4];
 static uint64_t g_mv_projection = 0;
+static uint32_t g_mv_cut = 0;
 static bool g_mv_valid = false;
 static bool g_stop = false;
 
@@ -198,8 +199,9 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
             }
             changed |= valid != __atomic_load_n(&g_mv_valid, __ATOMIC_RELAXED);
             __atomic_store_n(&g_mv_valid, valid, __ATOMIC_RELAXED);
-            const uint64_t projection = ((uint64_t)(uint32_t)q[9] << 32) | (((q[7] >> 40) & 0xffu) != 0);
+            const uint64_t projection = (uint64_t(uint32_t(q[9])) << 32) | uint32_t(q[8]);
             __atomic_store_n(&g_mv_projection, projection, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_mv_cut, uint32_t(((q[7] >> 40) & 0xffu) != 0), __ATOMIC_RELAXED);
             if (changed)
                 __atomic_add_fetch(&g_mv_revision, 1, __ATOMIC_RELAXED);
             __atomic_store_n(&g_mv_seq, s + 2, __ATOMIC_RELEASE);
@@ -302,7 +304,7 @@ struct inline_slot
     uint32_t words;
     uint32_t rw, rh;
     uint32_t cut;
-    float fov;
+    float fov, near_m;
     uint32_t buf[INLINE_MAX_WORDS];
 };
 
@@ -316,7 +318,7 @@ static VkPipeline g_pipe = VK_NULL_HANDLE;
 static VkImageView g_views[3] = {};
 static VkDescriptorSet g_sets[RING_N] = {};
 static VkBuffer g_ring_bufs[RING_N] = {};
-static uint32_t *g_ring_mapped[RING_N] = {};
+static vga3::Cell *g_ring_mapped[RING_N] = {};
 static volatile uint32_t *g_marker = nullptr;
 
 static uint64_t g_orig_setflip = 0;
@@ -361,6 +363,7 @@ static void inline_export_into(void *cb, uint64_t prev)
     const uint64_t mv_seq = __atomic_load_n(&g_mv_seq, __ATOMIC_ACQUIRE);
     const uint64_t revision = __atomic_load_n(&g_mv_revision, __ATOMIC_RELAXED);
     const uint64_t projection = __atomic_load_n(&g_mv_projection, __ATOMIC_RELAXED);
+    const uint32_t cut = __atomic_load_n(&g_mv_cut, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (mv_seq == g_last_flip_mv_seq)
     {
@@ -377,9 +380,11 @@ static void inline_export_into(void *cb, uint64_t prev)
         __atomic_store_n(&s.state, SLOT_FREE, __ATOMIC_RELEASE);
         return;
     }
-    s.cut = (uint32_t)projection;
+    s.cut = cut;
     const uint32_t fbits = (uint32_t)(projection >> 32);
+    const uint32_t nbits = (uint32_t)projection;
     memcpy(&s.fov, &fbits, sizeof(fbits));
+    memcpy(&s.near_m, &nbits, sizeof(nbits));
 
     agc_cb_head *const c = (agc_cb_head *)cb;
     if (c->bottom > c->up || c->up > c->down)
@@ -470,7 +475,7 @@ static bool parse_ipv4(const char *s, uint32_t *out_net)
     return true;
 }
 
-enum UdpMode { UDP_OFF = 0, UDP_VGA2 = 1, UDP_VGA1_320 = 2, UDP_VGA1_160 = 3 };
+enum UdpMode { UDP_OFF = 0, UDP_VGA2 = 1, UDP_VGA1_320 = 2, UDP_VGA1_160 = 3, UDP_VGA3 = 4 };
 static int g_udp_fd = -1;
 static struct sockaddr_in g_udp_dst = {};
 static UdpMode g_udp_mode = UDP_OFF;
@@ -500,7 +505,9 @@ static void poll_udp_cfg(void)
     UdpMode m = UDP_VGA2;
     if (got >= 3)
     {
-        if (strcmp(mode_str, "vga1") == 0 || strcmp(mode_str, "raw320") == 0)
+        if (strcmp(mode_str, "vga3") == 0)
+            m = UDP_VGA3;
+        else if (strcmp(mode_str, "vga1") == 0 || strcmp(mode_str, "raw320") == 0)
             m = UDP_VGA1_320;
         else if (strcmp(mode_str, "raw160") == 0)
             m = UDP_VGA1_160;
@@ -538,73 +545,17 @@ static void poll_udp_cfg(void)
     g_udp_mode = m;
 }
 
-/* Strip-based Q4_XOR_LZ4 encoder (32 rows per strip, 6 byte planes: mx_lo, mx_hi, my_lo, my_hi, d_lo, d_hi) */
 static uint8_t g_raw_payload[GRID_CELLS * 6u];
-static uint8_t g_comp_payload[GRID_CELLS * 6u + 4096u];
-static uint8_t g_plane_buf[32u * GRID_W * 6u];
+static uint8_t g_comp_payload[vga3::max_payload];
+static vga3::Workspace g_codec_workspace;
 
-static size_t encode_vga2_strips(const uint32_t *cells, uint32_t gw, uint32_t gh, uint8_t *out)
+static bool valid_fov(float fov)
 {
-    size_t pos = 0;
-    for (uint32_t y0 = 0; y0 < gh; y0 += 32u)
-    {
-        const uint32_t rows = (y0 + 32u <= gh) ? 32u : (gh - y0);
-        const uint32_t n = rows * gw;
-        uint8_t *p0 = g_plane_buf;
-        uint8_t *p1 = p0 + n;
-        uint8_t *p2 = p1 + n;
-        uint8_t *p3 = p2 + n;
-        uint8_t *p4 = p3 + n;
-        uint8_t *p5 = p4 + n;
-
-        for (uint32_t r = 0; r < rows; r++)
-        {
-            uint16_t pmx = 0, pmy = 0, pd = 0;
-            const uint32_t row_off = (y0 + r) * gw;
-            for (uint32_t x = 0; x < gw; x++)
-            {
-                const uint32_t idx = row_off + x;
-                const uint32_t w0 = cells[idx * 2u];
-                const uint32_t w1 = cells[idx * 2u + 1u];
-                const uint16_t mx = (uint16_t)(w0 & 0xffffu);
-                const uint16_t my = (uint16_t)(w0 >> 16);
-                const uint16_t dd = (uint16_t)(w1 & 0xffffu);
-                const uint16_t xmx = (uint16_t)(mx ^ pmx);
-                const uint16_t xmy = (uint16_t)(my ^ pmy);
-                const uint16_t xdd = (uint16_t)(dd ^ pd);
-                pmx = mx; pmy = my; pd = dd;
-                const uint32_t o = r * gw + x;
-                p0[o] = (uint8_t)(xmx & 0xffu);
-                p1[o] = (uint8_t)(xmx >> 8);
-                p2[o] = (uint8_t)(xmy & 0xffu);
-                p3[o] = (uint8_t)(xmy >> 8);
-                p4[o] = (uint8_t)(xdd & 0xffu);
-                p5[o] = (uint8_t)(xdd >> 8);
-            }
-        }
-        const int raw_len = (int)(n * 6u);
-        const int max_dst = LZ4_compressBound(raw_len);
-        int comp_len = LZ4_compress_default((const char *)g_plane_buf, (char *)(out + pos + 8), raw_len, max_dst);
-        if (comp_len <= 0 || comp_len >= raw_len)
-        {
-            /* Store uncompressed strip if incompressible */
-            memcpy(out + pos + 8, g_plane_buf, (size_t)raw_len);
-            put_be32(out + pos, (uint32_t)raw_len);
-            put_be32(out + pos + 4, 0u); /* comp_len == 0 means raw plane bytes */
-            pos += 8u + (size_t)raw_len;
-        }
-        else
-        {
-            put_be32(out + pos, (uint32_t)raw_len);
-            put_be32(out + pos + 4, (uint32_t)comp_len);
-            pos += 8u + (size_t)comp_len;
-        }
-    }
-    return pos;
+    return fov >= 0.1f && fov <= 3.1f;
 }
 
-static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw, uint32_t rh, uint32_t flags,
-                           float fov_y, uint64_t src_us)
+static void send_udp_frame(const vga3::Cell *cells, uint64_t frame_b, uint32_t rw, uint32_t rh, uint32_t flags,
+                           float camera_near, float fov_y, uint64_t src_us)
 {
     if (g_udp_mode == UDP_OFF || g_udp_fd < 0)
         return;
@@ -616,11 +567,22 @@ static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw,
     const char *magic = "VGA1";
     uint8_t ver = 1;
 
-    if (g_udp_mode == UDP_VGA2)
+    if (g_udp_mode == UDP_VGA3)
+    {
+        magic = "VGA3";
+        ver = 3;
+        const vga3::Payload encoded = vga3::encode_vga3_payload(cells, GRID_W, GRID_H, g_comp_payload,
+                                                               sizeof(g_comp_payload), g_codec_workspace);
+        payload_len = encoded.bytes;
+        flags |= encoded.flags;
+        payload = g_comp_payload;
+    }
+    else if (g_udp_mode == UDP_VGA2)
     {
         magic = "VGA2";
         ver = 2;
-        payload_len = encode_vga2_strips(cells, GRID_W, GRID_H, g_comp_payload);
+        payload_len = vga3::encode_primary_strips<false>(cells, GRID_W, GRID_H, g_comp_payload,
+                                                         sizeof(g_comp_payload), g_codec_workspace);
         payload = g_comp_payload;
     }
     else if (g_udp_mode == UDP_VGA1_160)
@@ -632,8 +594,8 @@ static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw,
             for (uint32_t x = 0; x < 160; x++)
             {
                 const uint32_t idx = (y * 2u) * GRID_W + (x * 2u);
-                const uint32_t w0 = cells[idx * 2u];
-                const uint32_t w1 = cells[idx * 2u + 1u];
+                const uint32_t w0 = cells[idx].w0;
+                const uint32_t w1 = cells[idx].w1;
                 dst[0] = (uint8_t)(w0 & 0xffu);
                 dst[1] = (uint8_t)((w0 >> 8) & 0xffu);
                 dst[2] = (uint8_t)((w0 >> 16) & 0xffu);
@@ -651,8 +613,8 @@ static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw,
         uint8_t *dst = g_raw_payload;
         for (uint32_t i = 0; i < GRID_CELLS; i++)
         {
-            const uint32_t w0 = cells[i * 2u];
-            const uint32_t w1 = cells[i * 2u + 1u];
+            const uint32_t w0 = cells[i].w0;
+            const uint32_t w1 = cells[i].w1;
             dst[0] = (uint8_t)(w0 & 0xffu);
             dst[1] = (uint8_t)((w0 >> 8) & 0xffu);
             dst[2] = (uint8_t)((w0 >> 16) & 0xffu);
@@ -663,6 +625,11 @@ static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw,
         }
         payload = g_raw_payload;
         payload_len = GRID_CELLS * 6u;
+    }
+    if (!payload_len)
+    {
+        ++g_udp_err;
+        return;
     }
     const uint64_t t1 = tsc();
 
@@ -682,8 +649,8 @@ static void send_udp_frame(const uint32_t *cells, uint64_t frame_b, uint32_t rw,
     put_be16(hdr + 36, gw);
     put_be16(hdr + 38, gh);
     uint32_t near_bits = 0, fov_bits = 0;
-    float near_m = 0.05f;
-    float fov_use = (fov_y >= 0.1f && fov_y <= 3.1f) ? fov_y : 1.05f;
+    const float near_m = (camera_near >= 0.001f && camera_near <= 10.0f) ? camera_near : 0.05f;
+    const float fov_use = valid_fov(fov_y) ? fov_y : 1.05f;
     memcpy(&near_bits, &near_m, 4);
     memcpy(&fov_bits, &fov_use, 4);
     put_be32(hdr + 40, near_bits);
@@ -739,7 +706,7 @@ struct snap_hdr
     float fov_y, max_mv_px, min_d, max_d;
 };
 
-static void save_snapshot(const char *tag, int idx, const inline_slot &s, const uint32_t *cells,
+static void save_snapshot(const char *tag, int idx, const inline_slot &s, const vga3::Cell *cells,
                           uint32_t bad, uint32_t sent, uint32_t valid, float max_mv, float min_d, float max_d)
 {
     char path[128];
@@ -763,9 +730,25 @@ static void save_snapshot(const char *tag, int idx, const inline_slot &s, const 
     h.max_mv_px = max_mv;
     h.min_d = min_d;
     h.max_d = max_d;
-    (void)!write(fd, &h, sizeof(h));
-    (void)!write(fd, cells, SLOT_BYTES);
+    // MVEX v1 remains two words per cell for the existing offline readers.
+    uint32_t row[GRID_W * 2];
+    bool saved = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h);
+    for (uint32_t y = 0; saved && y < GRID_H; ++y)
+    {
+        for (uint32_t x = 0; x < GRID_W; ++x)
+        {
+            const vga3::Cell &cell = cells[y * GRID_W + x];
+            row[2 * x] = cell.w0;
+            row[2 * x + 1] = cell.w1;
+        }
+        saved = write(fd, row, sizeof(row)) == (ssize_t)sizeof(row);
+    }
     close(fd);
+    if (!saved)
+    {
+        flog(EXP_LOG, "snapshot #%d incomplete: %s\n", idx, path);
+        return;
+    }
     flog(EXP_LOG, "snapshot #%d saved: %s (%ux%u bad=%u sent=%u valid=%u max_mv=%.1f d=[%.4f..%.4f])\n",
          idx, path, s.rw, s.rh, bad, sent, valid, (double)max_mv, (double)min_d, (double)max_d);
 }
@@ -873,6 +856,7 @@ static void *send_worker(void *)
     int burst_cap_left = 0, burst_cap_idx = 0;
     uint64_t burst_cap_next_seq = 0;
     bool burst_cap_armed = false;
+    float previous_fov = 0.0f;
 
     while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE))
     {
@@ -931,8 +915,14 @@ static void *send_worker(void *)
         inline_slot &s = g_slots[si];
         __atomic_store_n(&s.state, SLOT_CONSUMING, __ATOMIC_RELAXED);
         __atomic_store_n(&g_q_read, read + 1, __ATOMIC_RELEASE);
-        uint32_t *cells = g_ring_mapped[si];
+        const vga3::Cell *cells = g_ring_mapped[si];
         ps5vk_flush_cpu_cache(cells, SLOT_BYTES);
+        if (valid_fov(s.fov))
+        {
+            if (valid_fov(previous_fov) && __builtin_fabsf(s.fov - previous_fov) > 0.08f)
+                s.cut = 1;
+            previous_fov = s.fov;
+        }
 
         uint32_t bad = 0, sent = 0, valid = 0;
         int max_q4 = 0;
@@ -940,8 +930,8 @@ static void *send_worker(void *)
         uint32_t min_l14 = 16383u, max_l14 = 0u;
         for (uint32_t i = 0; i < GRID_CELLS; i++)
         {
-            const uint32_t w0 = cells[i * 2u];
-            const uint32_t w1 = cells[i * 2u + 1u];
+            const uint32_t w0 = cells[i].w0;
+            const uint32_t w1 = cells[i].w1;
             const int16_t mx = (int16_t)(w0 & 0xffffu);
             const int16_t my = (int16_t)(w0 >> 16);
             const uint16_t d16 = (uint16_t)(w1 & 0xffffu);
@@ -1018,7 +1008,7 @@ static void *send_worker(void *)
 
         uint32_t vflags = (s.cut ? 1u : 0u) | (mv_invalid ? 2u : 0u);
         const uint64_t flip_us = (s.flip_tsc >= g_boot_tsc) ? (tsc_to_us(s.flip_tsc - g_boot_tsc) + 1ull) : 1ull;
-        send_udp_frame(cells, target, s.rw, s.rh, vflags, s.fov, flip_us);
+        send_udp_frame(cells, target, s.rw, s.rh, vflags, s.near_m, s.fov, flip_us);
 
         if (frames_done % 120u == 0)
         {
@@ -1303,7 +1293,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         VmaAllocationInfo info = {};
         if (vmaCreateBuffer(g_allocator, &bci, &aci, &g_ring_bufs[i], &va, &info) != VK_SUCCESS || !info.pMappedData)
             return 13;
-        g_ring_mapped[i] = (uint32_t *)info.pMappedData;
+        g_ring_mapped[i] = static_cast<vga3::Cell *>(info.pMappedData);
         /* Clean any dirty CPU cache lines ONCE before GPU writes here */
         ps5vk_flush_cpu_cache(g_ring_mapped[i], SLOT_BYTES);
 

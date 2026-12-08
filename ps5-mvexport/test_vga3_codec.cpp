@@ -1,0 +1,344 @@
+#include "vga3_codec.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t width = vga3::max_width;
+constexpr uint32_t height = vga3::max_height;
+constexpr uint32_t cell_count = width * height;
+using Cells = std::vector<vga3::Cell>;
+using Bytes = std::vector<uint8_t>;
+
+void require(bool ok, const char* message)
+{
+    if (!ok)
+        throw std::runtime_error(message);
+}
+
+uint16_t get_be16(const uint8_t* p)
+{
+    return uint16_t(uint16_t(p[0]) << 8 | p[1]);
+}
+
+uint32_t get_be32(const uint8_t* p)
+{
+    return uint32_t(get_be16(p)) << 16 | get_be16(p + 2);
+}
+
+uint32_t get_le32(const uint8_t* p)
+{
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+
+uint16_t restore_delta(uint16_t encoded, uint16_t previous)
+{
+    const int magnitude = encoded / 2;
+    const int signed_delta = (encoded & 1) ? -magnitude - 1 : magnitude;
+    return uint16_t(previous + signed_delta);
+}
+
+void append16(Bytes& out, uint16_t value)
+{
+    out.push_back(uint8_t(value));
+    out.push_back(uint8_t(value >> 8));
+}
+
+void test_zigzag()
+{
+    for (uint32_t d = 0; d <= 65535; ++d)
+    {
+        const int magnitude = d < 32768 ? int(d) : int(d) - 65536;
+        const uint16_t expected = uint16_t(magnitude >= 0 ? 2 * magnitude : -2 * magnitude - 1);
+        const uint16_t previous = uint16_t(d * 40503u + 47323u);
+        const uint16_t current = uint16_t(previous + d);
+        const uint16_t code = vga3::zigzag_delta(current, previous);
+        require(code == expected && restore_delta(code, previous) == current &&
+                restore_delta(vga3::zigzag_delta(uint16_t(d), 0), 0) == d,
+                "ZigZag must be lossless over every signed delta and uint16 value");
+    }
+    require(vga3::zigzag_delta(0, 65535) == 2 && vga3::zigzag_delta(65535, 0) == 1,
+            "ZigZag wraparound");
+    std::puts("ZigZag exhaustive deltas=65536 unsignedValues=65536 failures=0");
+}
+
+Cells gradient_scene()
+{
+    Cells scene(cell_count);
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            auto& cell = scene[y * width + x];
+            cell.w0 = uint16_t((int(x) - 160) * 9 + int(y)) +
+                      (uint32_t(uint16_t((int(y) - 90) * 13 - int(x))) << 16);
+            cell.w1 = (1100 + 97 * x + 31 * y) | ((2000 + 29 * x + 17 * y) << 16);
+        }
+    return scene;
+}
+
+struct MotionDepth {
+    uint32_t mv;
+    uint16_t depth;
+};
+
+MotionDepth project(uint32_t x, uint32_t y, double metres, bool foreground)
+{
+    constexpr double rw = 1920.0, rh = 1080.0;
+    const double focal = 0.5 * rh / std::tan(1.05 / 2);
+    const double px = (x + .5) * rw / width - rw / 2;
+    const double py = (y + .5) * rh / height - rh / 2;
+    const double cx = px / focal * metres;
+    const double cy = py / focal * metres;
+    const double yaw = 0.021, roll = -0.014;
+    const double vx = std::cos(yaw) * cx + std::sin(yaw) * metres;
+    const double vz = -std::sin(yaw) * cx + std::cos(yaw) * metres + 0.065;
+    const double rx = std::cos(roll) * vx - std::sin(roll) * cy + (foreground ? 0.038 : -0.025);
+    const double ry = std::sin(roll) * vx + std::cos(roll) * cy + 0.017;
+    const uint16_t mx = uint16_t(int(std::lround((focal * rx / vz - px) * 16)));
+    const uint16_t my = uint16_t(int(std::lround((focal * ry / vz - py) * 16)));
+    return {uint32_t(mx) | (uint32_t(my) << 16), uint16_t(std::lround(.05 / metres * 65535))};
+}
+
+Cells projection_scene()
+{
+    Cells scene(cell_count);
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const auto far = project(x, y, 5.0 + 0.015 * x + 0.04 * y, false);
+            const auto near = project(x, y, 1.3 + 0.003 * x + 0.002 * y, true);
+            const double ellipse = std::pow((double(x) - 159) / 55, 2) + std::pow((double(y) - 88) / 62, 2);
+            const auto closest = ellipse < 1.0 ? near : far;
+            const auto light = uint32_t((0.5 + 0.2 * std::sin(x / 17.0) + 0.21 * std::cos(y / 11.0)) * 16383);
+            scene[y * width + x] = {closest.mv, uint32_t(closest.depth) | (light << 16), far.mv, far.depth};
+        }
+    return scene;
+}
+
+Cells read_mvex(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    std::array<uint8_t, 64> header{};
+    require(bool(file.read(reinterpret_cast<char*>(header.data()), std::streamsize(header.size()))) &&
+            std::memcmp(header.data(), "MVEX", 4) == 0 && get_le32(header.data() + 4) == 1 &&
+            get_le32(header.data() + 24) == width && get_le32(header.data() + 28) == height,
+            "expected a 320x180 MVEX v1 snapshot");
+    Bytes raw(size_t(cell_count) * 8);
+    require(bool(file.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()))) &&
+            file.peek() == std::ifstream::traits_type::eof(), "MVEX snapshot data size");
+    Cells scene(cell_count);
+    for (uint32_t i = 0; i < cell_count; ++i)
+    {
+        scene[i].w0 = get_le32(raw.data() + size_t(i) * 8);
+        scene[i].w1 = get_le32(raw.data() + size_t(i) * 8 + 4);
+    }
+    return scene;
+}
+
+Bytes read_block(const uint8_t*& pos, const uint8_t* limit, size_t expected)
+{
+    require(limit - pos >= 8, "block header extent");
+    const size_t raw = get_be32(pos);
+    const size_t packed = get_be32(pos + 4);
+    pos += 8;
+    require(raw == expected && packed < raw && size_t(limit - pos) >= (packed ? packed : raw), "block size");
+    Bytes bytes(raw);
+    if (!packed)
+        std::copy_n(pos, raw, bytes.begin());
+    else
+        require(LZ4_decompress_safe(reinterpret_cast<const char*>(pos), reinterpret_cast<char*>(bytes.data()),
+                                    int(packed), int(raw)) == int(raw), "LZ4 block round trip");
+    pos += packed ? packed : raw;
+    return bytes;
+}
+
+Bytes decode_primary(const uint8_t* pos, const uint8_t* limit, bool zigzag)
+{
+    Bytes output;
+    output.reserve(cell_count * 6);
+    for (uint32_t y = 0; y < height; y += vga3::strip_rows)
+    {
+        const uint32_t count = width * std::min(vga3::strip_rows, height - y);
+        const Bytes planes = read_block(pos, limit, count * 6);
+        std::array<uint16_t, 3> previous{};
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (i % width == 0)
+                previous.fill(0);
+            for (uint32_t c = 0; c < previous.size(); ++c)
+            {
+                const uint16_t word = uint16_t(planes[2 * c * count + i] |
+                    (uint16_t(planes[(2 * c + 1) * count + i]) << 8));
+                const uint16_t value = zigzag ? restore_delta(word, previous[c]) : uint16_t(word ^ previous[c]);
+                append16(output, value);
+                previous[c] = value;
+            }
+        }
+    }
+    require(pos == limit, "primary block exact length");
+    return output;
+}
+
+Bytes expected_primary(const Cells& cells)
+{
+    Bytes raw;
+    raw.reserve(cells.size() * 6);
+    for (const auto& cell : cells)
+    {
+        append16(raw, uint16_t(cell.w0));
+        append16(raw, uint16_t(cell.w0 >> 16));
+        append16(raw, uint16_t(cell.w1));
+    }
+    return raw;
+}
+
+void write_bytes(const std::filesystem::path& path, const uint8_t* data, size_t size)
+{
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+    require(bool(file), "write fixture");
+}
+
+void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path* directory)
+{
+    std::vector<uint32_t> eligible;
+    for (uint32_t i = 0; i < qualifying; ++i)
+    {
+        const uint32_t idx = i * 7u;
+        // Distinct far values, including signed Q4 motion and zero / infinite Z.
+        cells[idx].w2 = uint32_t(uint16_t(61 - int(i % 352))) | (uint32_t(uint16_t(int(i % 250) - 130)) << 16);
+        cells[idx].w3 = (cells[idx].w3 & 0xfff0ffffu) | ((i % 15u + 1u) << 16) | vga3::cell_has_sparse_bg;
+        if (i % 3 == 0)
+            cells[idx].w3 &= ~0xffffu;
+        eligible.push_back(idx);
+    }
+
+    vga3::Workspace workspace{};
+    Bytes wire(vga3::max_payload + 1, 0x96u);
+    const auto payload = vga3::encode_vga3_payload(cells.data(), width, height, wire.data(),
+                                                  wire.size() - 1, workspace);
+    const uint16_t wanted_count = uint16_t(std::min(qualifying, vga3::sparse_limit));
+    require(payload.bytes && wire.back() == 0x96u && payload.flags == (wanted_count ? 0x0c : 0x04),
+            "VGA3 output size / flags / capacity");
+    require(get_be16(wire.data()) == (wanted_count ? 7 : 3) &&
+            get_be16(wire.data() + 2) == wanted_count, "VGA3 subheader");
+    const auto* fp = wire.data() + 8;
+    for (uint32_t y = 0; y < 9; ++y)
+        for (uint32_t x = 0; x < 16; ++x)
+        {
+            double mean = 0;
+            for (uint32_t fy = 0; fy < 20; ++fy)
+                for (uint32_t fx = 0; fx < 20; ++fx)
+                    mean += (cells[(20 * y + fy) * width + 20 * x + fx].w1 >> 16) & 16383u;
+            require(fp[y * 16 + x] == uint8_t(std::lround(mean * 255.0 / (400.0 * 16383))),
+                    "VGA3 fingerprint matches the rounded block mean");
+        }
+
+    const auto* primary = fp + vga3::fingerprint_bytes;
+    const auto* sparse = primary + get_be32(wire.data() + 4);
+    const auto* end = wire.data() + payload.bytes;
+    require(sparse <= end, "primary length is bounded");
+    const Bytes raw = expected_primary(cells);
+    require(decode_primary(primary, sparse, true) == raw, "lossless VGA3 primary round trip");
+
+    Bytes sparse_reference;
+    if (wanted_count)
+    {
+        const auto planes = read_block(sparse, end, 9u * wanted_count);
+        uint32_t index = 0;
+        const auto plane16 = [&](uint32_t plane, uint32_t i) {
+            return uint16_t(planes[plane * wanted_count + i] |
+                            (uint16_t(planes[(plane + 1) * wanted_count + i]) << 8));
+        };
+        for (uint32_t i = 0; i < wanted_count; ++i)
+        {
+            index += plane16(0, i);
+            const uint32_t selected = ((i + 1) * qualifying + wanted_count - 1) / wanted_count - 1;
+            require(index == eligible[selected], "bounded sorted sparse sampling");
+            const auto& cell = cells[index];
+            require(plane16(2, i) == uint16_t(cell.w2) && plane16(4, i) == uint16_t(cell.w2 >> 16) &&
+                    plane16(6, i) == uint16_t(cell.w3) && planes[8 * wanted_count + i] == ((cell.w3 >> 16) & 15),
+                    "paired far motion, depth and quadrant round trip");
+            append16(sparse_reference, uint16_t(index));
+            append16(sparse_reference, uint16_t(index >> 16));
+            append16(sparse_reference, uint16_t(cell.w2));
+            append16(sparse_reference, uint16_t(cell.w2 >> 16));
+            append16(sparse_reference, uint16_t(cell.w3));
+            append16(sparse_reference, uint16_t((cell.w3 >> 16) & 15));
+        }
+    }
+    require(sparse == end, "VGA3 payload exact length");
+    std::printf("VGA3 grid=%ux%u sparseCandidates=%u sparseEmitted=%u payloadBytes=%zu\n",
+                width, height, qualifying, wanted_count, payload.bytes);
+
+    if (directory)
+    {
+        write_bytes(*directory / "vga3-payload.bin", wire.data(), payload.bytes);
+        write_bytes(*directory / "vga3-primary.bin", raw.data(), raw.size());
+        write_bytes(*directory / "vga3-fingerprint.bin", fp, vga3::fingerprint_bytes);
+        write_bytes(*directory / "vga3-sparse.bin", sparse_reference.data(), sparse_reference.size());
+    }
+}
+
+void benchmark(const char* name, const Cells& cells)
+{
+    constexpr unsigned samples = 180;
+    vga3::Workspace workspace{};
+    Bytes xor_wire(vga3::max_primary_bytes), zz_wire(vga3::max_primary_bytes);
+    const auto begin = std::chrono::steady_clock::now();
+    size_t xor_bytes = 0;
+    for (unsigned i = 0; i < samples; ++i)
+        xor_bytes = vga3::encode_primary_strips<false>(cells.data(), width, height, xor_wire.data(),
+                                                       xor_wire.size(), workspace);
+    const auto mid = std::chrono::steady_clock::now();
+    size_t zz_bytes = 0;
+    for (unsigned i = 0; i < samples; ++i)
+        zz_bytes = vga3::encode_primary_strips<true>(cells.data(), width, height, zz_wire.data(),
+                                                     zz_wire.size(), workspace);
+    const auto end = std::chrono::steady_clock::now();
+    const Bytes raw = expected_primary(cells);
+    require(xor_bytes && zz_bytes, "benchmark output");
+    require(decode_primary(xor_wire.data(), xor_wire.data() + xor_bytes, false) == raw &&
+            decode_primary(zz_wire.data(), zz_wire.data() + zz_bytes, true) == raw, "benchmark predictor parity");
+    using Micros = std::chrono::duration<double, std::micro>;
+    std::printf("BENCH scene=%s grid=%ux%u n=%u xorBytes=%zu zigzagBytes=%zu savingsPercent=%.2f "
+                "xorUs=%.1f zigzagUs=%.1f\n", name, width, height, samples, xor_bytes, zz_bytes,
+                100.0 * (1.0 - double(zz_bytes) / double(xor_bytes)), Micros(mid - begin).count() / samples,
+                Micros(end - mid).count() / samples);
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try
+    {
+        test_zigzag();
+        const auto projection = projection_scene();
+        benchmark("gradient", gradient_scene());
+        benchmark("perspective_rotation_and_translation", projection);
+        for (uint32_t count : {0u, 1u, 512u, 4096u})
+            test_payload(projection, count, nullptr);
+        const std::filesystem::path directory = argc > 1 ? argv[1] : "";
+        test_payload(projection, 7000, argc > 1 ? &directory : nullptr);
+        for (int i = 2; i < argc; ++i)
+        {
+            const std::filesystem::path capture = argv[i];
+            benchmark(capture.filename().string().c_str(), read_mvex(capture));
+        }
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "FAIL: %s\n", error.what());
+        return 1;
+    }
+}

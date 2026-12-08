@@ -1,4 +1,4 @@
-"""Veyra VGA1/VGA2 auxiliary frames. Python 3.10+, optional native VGA2 codec."""
+"""Veyra VGA1/VGA2/VGA3 auxiliary frames. Python 3.10+, optional native VGA2 codec."""
 import argparse
 import binascii
 import ctypes
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 META = struct.Struct("!4sBBHIIIQ6HffI")
 PART = struct.Struct("!IHH")
@@ -30,15 +30,33 @@ CHANNEL = r"Local\VeyraAuxV1"
 FLAG_CUT = 0x01
 FLAG_MV_INVALID = 0x02  # Motion only. Forward the depth and original flags.
 KNOWN_FLAGS = FLAG_CUT | FLAG_MV_INVALID
-WIRE_MAGIC = {1: b"VGA1", 2: b"VGA2"}
+FLAG_HAS_LUMA_FP = 0x04
+FLAG_HAS_SPARSE_BG = 0x08
+VGA3_FLAGS = KNOWN_FLAGS | FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG
+WIRE_MAGIC = {1: b"VGA1", 2: b"VGA2", 3: b"VGA3"}
 STRIP = struct.Struct("!II")
 STRIP_ROWS = 32
+VGA3 = struct.Struct("!HHI")
+FP_BYTES, MAX_SPARSE, SPARSE_CELL_BYTES = 16 * 9, 4096, 9
 MVEX = struct.Struct("<4sIQ8I4f")
 assert HEADER == 60 and ENTRY.size == 64
 
 
 def max_vga2_payload(gw, gh):
     return gw * gh * CELL.size + STRIP.size * ((gh + STRIP_ROWS - 1) // STRIP_ROWS)
+
+
+def _lz4_bound(size):
+    return size + size // 255 + 16
+
+
+def max_vga3_payload(gw, gh, flags):
+    size = VGA3.size + max_vga2_payload(gw, gh)
+    if flags & FLAG_HAS_LUMA_FP:
+        size += FP_BYTES
+    if flags & FLAG_HAS_SPARSE_BG:
+        size += STRIP.size + _lz4_bound(min(gw * gh, MAX_SPARSE) * SPARSE_CELL_BYTES)
+    return size
 
 
 def _load_vga2():
@@ -119,7 +137,7 @@ def _lz4_block(src, expected):
     raise ValueError("LZ4 output length mismatch")
 
 
-def decode_vga2_python(src, gw, gh):
+def decode_vga2_python(src, gw, gh, *, zigzag=False):
     out = bytearray(_vga2_grid_size(gw, gh))
     src = memoryview(src)
     pos = 0
@@ -135,16 +153,29 @@ def decode_vga2_python(src, gw, gh):
         block = src[pos:pos + (comp or raw)]
         planes = _lz4_block(block, raw) if comp else block
         pos += comp or raw
-        for b in range(CELL.size):
-            plane = planes[b*cells:(b+1)*cells]
-            for row in range(rows):
-                start = row * gw
-                dst = ((y + row) * gw) * CELL.size + b
-                value = 0
-                for delta in plane[start:start + gw]:
-                    value ^= delta
-                    out[dst] = value
-                    dst += CELL.size
+        if zigzag:
+            for b in range(0, CELL.size, 2):
+                lo = planes[b*cells:(b+1)*cells]
+                hi = planes[(b+1)*cells:(b+2)*cells]
+                for row in range(rows):
+                    dst = ((y + row) * gw) * CELL.size + b
+                    value = 0
+                    for i in range(row * gw, (row + 1) * gw):
+                        code = lo[i] | hi[i] << 8
+                        value = (value + ((code >> 1) ^ -(code & 1))) & 0xffff
+                        out[dst:dst+2] = value.to_bytes(2, "little")
+                        dst += CELL.size
+        else:
+            for b in range(CELL.size):
+                plane = planes[b*cells:(b+1)*cells]
+                for row in range(rows):
+                    start = row * gw
+                    dst = ((y + row) * gw) * CELL.size + b
+                    value = 0
+                    for delta in plane[start:start + gw]:
+                        value ^= delta
+                        out[dst] = value
+                        dst += CELL.size
     if pos != len(src):
         raise ValueError("Trailing bytes after VGA2 strips")
     return out
@@ -196,6 +227,93 @@ def encode_vga2(src, gw, gh):
     return wire
 
 
+def decode_vga3(src, gw, gh, flags):
+    _vga2_grid_size(gw, gh)
+    src = memoryview(src)
+    if len(src) < VGA3.size or flags & ~VGA3_FLAGS:
+        raise ValueError("Invalid VGA3 header")
+    sub, count, primary_bytes = VGA3.unpack_from(src)
+    fp_bytes = FP_BYTES if flags & FLAG_HAS_LUMA_FP else 0
+    has_sparse = bool(flags & FLAG_HAS_SPARSE_BG)
+    if (sub != (1 | (2 if fp_bytes else 0) | (4 if has_sparse else 0))
+            or count > min(MAX_SPARSE, gw * gh) or bool(count) != has_sparse):
+        raise ValueError("Inconsistent VGA3 sections")
+    start = VGA3.size + fp_bytes
+    end = start + primary_bytes
+    if end > len(src) or primary_bytes > max_vga2_payload(gw, gh):
+        raise ValueError("Truncated VGA3 primary grid")
+    fp = bytes(src[VGA3.size:start]) if fp_bytes else None
+    primary = decode_vga2_python(src[start:end], gw, gh, zigzag=True)
+    if not count:
+        if end != len(src):
+            raise ValueError("Trailing VGA3 data")
+        return primary, fp, ()
+    if len(src) - end < STRIP.size:
+        raise ValueError("Truncated VGA3 sparse header")
+    raw, comp = STRIP.unpack_from(src, end)
+    block = src[end + STRIP.size:]
+    if raw != count * SPARSE_CELL_BYTES or comp > _lz4_bound(raw) or len(block) != (comp or raw):
+        raise ValueError("Invalid VGA3 sparse length")
+    planes = _lz4_block(block, raw) if comp else block
+    index, sparse = 0, []
+    for i in range(count):
+        fields = tuple(planes[p*count + i] | planes[(p+1)*count + i] << 8 for p in range(0, 8, 2))
+        delta, x, y, depth = fields
+        index += delta
+        mask = planes[8*count + i]
+        if (i and not delta) or index >= gw * gh or mask & 0xf0:
+            raise ValueError("Invalid VGA3 sparse index or mask")
+        sparse.append((index, x if x < 32768 else x - 65536, y if y < 32768 else y - 65536, depth, mask))
+    return primary, fp, tuple(sparse)
+
+
+def encode_vga3(src, gw, gh, fp=None, sparse=()):
+    if len(src) != _vga2_grid_size(gw, gh) or (fp is not None and len(fp) != FP_BYTES):
+        raise ValueError("Invalid VGA3 primary or fingerprint length")
+    if len(sparse) > min(MAX_SPARSE, gw * gh):
+        raise ValueError("Too many VGA3 sparse entries")
+    primary = bytearray()
+    words = struct.Struct("<3H")
+    for y in range(0, gh, STRIP_ROWS):
+        rows = min(STRIP_ROWS, gh - y)
+        cells = rows * gw
+        planes = bytearray(cells * CELL.size)
+        for row in range(rows):
+            previous = [0, 0, 0]
+            for x in range(gw):
+                current = words.unpack_from(src, ((y+row)*gw+x)*CELL.size)
+                i = row*gw+x
+                for ch in range(3):
+                    delta = (current[ch]-previous[ch]+32768) % 65536 - 32768
+                    code = ((delta << 1) ^ (delta >> 15)) & 0xffff
+                    planes[2*ch*cells+i] = code & 255
+                    planes[(2*ch+1)*cells+i] = code >> 8
+                previous = current
+        primary.extend(STRIP.pack(len(planes), 0))
+        primary.extend(planes)
+
+    sub = 1 | (2 if fp is not None else 0) | (4 if sparse else 0)
+    wire = bytearray(VGA3.pack(sub, len(sparse), len(primary)))
+    wire.extend(fp or b"")
+    wire.extend(primary)
+    if sparse:
+        n = len(sparse)
+        planes = bytearray(n * SPARSE_CELL_BYTES)
+        previous = 0
+        for i, (index, x, y, depth, mask) in enumerate(sparse):
+            if not ((previous + bool(i)) <= index < gw * gh and -32768 <= x <= 32767
+                    and -32768 <= y <= 32767 and 0 <= depth <= 65535 and 0 <= mask <= 15):
+                raise ValueError("Invalid VGA3 sparse entry")
+            for ch, code in enumerate((index - previous, x & 0xffff, y & 0xffff, depth)):
+                planes[2*ch*n+i] = code & 255
+                planes[(2*ch+1)*n+i] = code >> 8
+            planes[8*n+i] = mask
+            previous = index
+        wire.extend(STRIP.pack(len(planes), 0))
+        wire.extend(planes)
+    return wire
+
+
 @dataclass(frozen=True)
 class Frame:
     stream: int
@@ -213,6 +331,8 @@ class Frame:
     flags: int = 0
     version: int = 1
     wire_size: int | None = field(default=None, compare=False)
+    luma_fp: bytes | None = field(default=None, compare=False)
+    sparse: tuple = field(default=(), compare=False)
 
     @property
     def size(self):
@@ -221,7 +341,8 @@ class Frame:
     def valid(self):
         return (0 < self.stream <= 0xffffffff and 0 < self.frame <= 0xffffffff
                 and self.previous == self.frame-1 and 0 < self.source_us < 2**64
-                and self.flags in range(KNOWN_FLAGS + 1) and self.version in WIRE_MAGIC
+                and self.flags in range((VGA3_FLAGS if self.version == 3 else KNOWN_FLAGS) + 1)
+                and self.version in WIRE_MAGIC
                 and 0 < self.grid_w <= min(self.render_w, MAX_W)
                 and 0 < self.grid_h <= min(self.render_h, MAX_H)
                 and max(self.render_w, self.render_h, self.display_w, self.display_h) <= 8192
@@ -232,6 +353,8 @@ class Frame:
     def valid_wire_size(self, size):
         if self.version == 1:
             return size == self.size
+        if self.version == 3:
+            return size is not None and VGA3.size <= size <= max_vga3_payload(self.grid_w, self.grid_h, self.flags)
         return size is not None and 0 < size <= max_vga2_payload(self.grid_w, self.grid_h)
 
     def metadata(self, wire_size=None):
@@ -251,7 +374,7 @@ class Frame:
         magic, version, flags, header, *values, size = META.unpack_from(data)
         if header != HEADER or WIRE_MAGIC.get(version) != magic:
             raise ValueError("Unknown wire layout")
-        frame = cls(*values, flags, version, size if version == 2 else None)
+        frame = cls(*values, flags, version, size if version != 1 else None)
         if not frame.valid() or not frame.valid_wire_size(size):
             raise ValueError("Inconsistent metadata")
         return frame
@@ -262,6 +385,11 @@ def packets(frame, payload):
         raise ValueError("Grid length mismatch")
     if frame.version == 2:
         payload = encode_vga2(payload, frame.grid_w, frame.grid_h)
+    elif frame.version == 3:
+        if (bool(frame.flags & FLAG_HAS_LUMA_FP) != (frame.luma_fp is not None)
+                or bool(frame.flags & FLAG_HAS_SPARSE_BG) != bool(frame.sparse)):
+            raise ValueError("VGA3 flags do not match side data")
+        payload = encode_vga3(payload, frame.grid_w, frame.grid_h, frame.luma_fp, frame.sparse)
     meta = frame.metadata(len(payload))
     crc = zlib.crc32(payload, zlib.crc32(meta))
     count = (len(payload) + CHUNK-1)//CHUNK
@@ -275,7 +403,7 @@ class Assembler:
         self.finished = {}
         self.rejected = 0
         self.expired = 0
-        self.vga1 = self.vga2 = self.wire_bytes = self.decode_ns = 0
+        self.vga1 = self.vga2 = self.vga3 = self.wire_bytes = self.decode_ns = 0
 
     def retire(self, key, now):
         self.finished[key] = now
@@ -337,15 +465,22 @@ class Assembler:
         if zlib.crc32(buf,zlib.crc32(meta)) != crc:
             self.rejected += 1
             return None
-        if frame.version == 2:
+        if frame.version != 1:
             started = time.perf_counter_ns()
             try:
-                buf = decode_vga2(buf, frame.grid_w, frame.grid_h)
+                if frame.version == 2:
+                    buf = decode_vga2(buf, frame.grid_w, frame.grid_h)
+                else:
+                    buf, fp, sparse = decode_vga3(buf, frame.grid_w, frame.grid_h, frame.flags)
+                    frame = replace(frame, luma_fp=fp, sparse=sparse)
             except ValueError:
                 self.rejected += 1
                 return None
             self.decode_ns += time.perf_counter_ns() - started
-            self.vga2 += 1
+            if frame.version == 2:
+                self.vga2 += 1
+            else:
+                self.vga3 += 1
         else:
             self.vga1 += 1
         self.wire_bytes += wire_size + count * HEADER
@@ -393,7 +528,7 @@ class Mailbox:
         now = self.qpc_us()
         entry = ENTRY.pack(MAILBOX_MAGIC, f.stream, f.frame, f.previous, f.source_us,
                            f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
-                           f.near_m,f.fov_y,now,f.flags,len(data),0)
+                           f.near_m,f.fov_y,now,f.flags & KNOWN_FLAGS,len(data),0)
         lockstate = self.win.WaitForSingleObject(self.lock, 5)
         if lockstate not in (0,0x80):
             self.busy += 1
@@ -437,6 +572,9 @@ def read_record(path):
             raise ValueError("Offline record length mismatch")
         if frame.version == 2:
             data = decode_vga2(data, frame.grid_w, frame.grid_h)
+        elif frame.version == 3:
+            data, fp, sparse = decode_vga3(data, frame.grid_w, frame.grid_h, frame.flags)
+            frame = replace(frame, luma_fp=fp, sparse=sparse)
         return frame,data
 
 
@@ -547,17 +685,18 @@ def receive(args):
                     assembler.expire(time.monotonic())
                 now = time.monotonic()
                 if interval and now-last >= interval:
-                    frames = assembler.vga1 + assembler.vga2
+                    compressed = assembler.vga2 + assembler.vga3
+                    frames = assembler.vga1 + compressed
                     n = frames - last_frames
-                    n2 = assembler.vga2 - last_vga2
+                    n2 = compressed - last_vga2
                     avg_wire = (assembler.wire_bytes - last_bytes) / n if n else 0
                     decode_ms = (assembler.decode_ns - last_decode) / n2 / 1e6 if n2 else 0
                     print(f"rx_fps={n/(now-last):.2f} published={box.published} "
-                          f"vga1={assembler.vga1} vga2={assembler.vga2} avg_wire={avg_wire:.0f}B "
+                          f"vga1={assembler.vga1} vga2={assembler.vga2} vga3={assembler.vga3} avg_wire={avg_wire:.0f}B "
                           f"decode_ms={decode_ms:.3f} busy={box.busy} expired={assembler.expired} "
                           f"rejected={assembler.rejected} decoder={DECODER}", flush=True)
                     last = now
-                    last_frames, last_vga2 = frames, assembler.vga2
+                    last_frames, last_vga2 = frames, compressed
                     last_bytes, last_decode = assembler.wire_bytes, assembler.decode_ns
     except KeyboardInterrupt:
         pass

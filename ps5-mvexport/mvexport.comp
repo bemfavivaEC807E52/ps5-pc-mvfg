@@ -2,20 +2,23 @@
 // mvexport.comp - Pure PS5 native MV + Depth + Luma downsampler for PC Veyra external guidance.
 // Reads the game's compressed render targets through raw descriptors (ps5vk_ps5_set_raw_view):
 //   binding 0: motion_tex (RG16F, render-pixel displacement B->A, +X right, +Y down)
-//   binding 1: depth_tex  (R32F, reversed-Z, 0 = infinity, near = 0.05m)
+//   binding 1: depth_tex  (R32F, reversed-Z, 0 = infinity)
 //   binding 2: colour_tex (RGBA16F, pre-upscale linear scene colour)
-//   binding 3: Out SSBO   (grid_w * grid_h * 2 uint32 = 8 bytes/cell)
-// Cell packing (8 bytes):
+//   binding 3: Out SSBO   (grid_w * grid_h * 4 uint32 = 16 bytes/cell)
+// Cell packing:
 //   w0: low 16 = int16 mvx_q4, high 16 = int16 mvy_q4 (render pixels * 16)
 //   w1: low 16 = uint16 depth_u16 (reversed-Z * 65535),
 //       high 16 = (bad_flag << 15) | (sentinel_flag << 14) | luma_14bit
+//   w2: farthest valid mvx_q4 and mvy_q4 packed like w0
+//   w3: low 16 = farthest depth_u16, bits 16..19 = TL/TR/BL/BR closest mask,
+//       bit 31 = sparse moving boundary
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D motion_tex;
 layout(set = 0, binding = 1) uniform texture2D depth_tex;
 layout(set = 0, binding = 2) uniform texture2D colour_tex;
-layout(std430, set = 0, binding = 3) writeonly buffer Out { uvec2 cells[]; } outb;
+layout(std430, set = 0, binding = 3) writeonly buffer Out { uvec4 cells[]; } outb;
 
 layout(push_constant) uniform PC {
     uint rw;
@@ -44,6 +47,8 @@ void main()
     bool have_valid = false;
     float best_d = -1.0;
     vec2 best_mv = vec2(0.0);
+    float far_d = 2.0;
+    vec2 far_mv = vec2(0.0);
     vec2 min_mv = vec2(0.0);
     vec2 max_mv = vec2(0.0);
     float best_luma = 0.0;
@@ -99,6 +104,11 @@ void main()
                     best_luma = lum;
                     have_valid = true;
                 }
+                if (d_raw >= 0.0 && d_raw <= 1.0 && d < far_d)
+                {
+                    far_d = d;
+                    far_mv = mv;
+                }
             }
         }
     }
@@ -133,5 +143,29 @@ void main()
     const uint l_u14 = uint(clamp(round(out_luma * 16383.0), 0.0, 16383.0));
     const uint w0 = (uint(mx_q4) & 0xffffu) | ((uint(my_q4) & 0xffffu) << 16u);
     const uint w1 = (d_u16 & 0xffffu) | ((flags | l_u14) << 16u);
-    outb.cells[gy * pc.grid_w + gx] = uvec2(w0, w1);
+
+    const bool have_far = far_d <= 1.0;
+    const ivec2 far_q4 = clamp(ivec2(round(far_mv * 16.0)), ivec2(-32767), ivec2(32767));
+    const uint w2 = (uint(far_q4.x) & 0xffffu) | ((uint(far_q4.y) & 0xffffu) << 16u);
+    const uint far_u16 = have_far ? uint(round(far_d * 65535.0)) : 0u;
+    const vec2 mv_span = best_mv - far_mv;
+    const bool sparse = have_valid && have_far && !cell_bad &&
+        best_d - far_d > max(best_d * 0.15, 0.002) && dot(mv_span, mv_span) > 2.25;
+    uint quad_mask = 0u;
+    if (sparse)
+    {
+        const float midpoint = 0.5 * (best_d + far_d);
+        // Sample the centre of each quadrant only on qualifying cells.
+        for (uint q = 0u; q < 4u; ++q)
+        {
+            const uint x = x0 + (2u * (q & 1u) + 1u) * (x1 - x0) / 4u;
+            const uint y = y0 + (2u * (q >> 1u) + 1u) * (y1 - y0) / 4u;
+            const float qd = texelFetch(depth_tex, ivec2(int(x), int(y)), 0).x;
+            const bool valid = qd >= 0.0 && qd <= 1.0;
+            if (!valid || qd >= midpoint)
+                quad_mask |= 1u << q;
+        }
+    }
+    const uint w3 = far_u16 | (quad_mask << 16u) | (sparse ? 0x80000000u : 0u);
+    outb.cells[gy * pc.grid_w + gx] = uvec4(w0, w1, w2, w3);
 }

@@ -8,6 +8,7 @@ TC="$REPO/toolchain"
 . "$TC/env.sh"
 
 SCRATCH="${MVEXPORT_BUILD_DIR:-$(dirname "$EXP")/build}"
+ELF="${MVEXPORT_BUILD_DIR:-$EXP}/ps5-mvexport.elf"
 mkdir -p "$SCRATCH"
 O="$(mktemp -d "$SCRATCH/mvexport-build.XXXXXXXX")"
 mkdir "$O/driver"
@@ -36,7 +37,7 @@ M2="$REPO/native/m2r"
 M3B2="$REPO/native/m3b2"
 
 CFLAGS="-std=c++20 -O2 -march=znver2 -msse4.1 -mavx2 -mno-vzeroupper -fno-exceptions -fPIC -fvisibility=hidden \
-  -ffunction-sections -fdata-sections -DORBIS_VULKAN -I$VULKAN_INC -I$M3/vkloader -I$M3B2 -I$O -I$EXP"
+  -ffunction-sections -fdata-sections -DORBIS_VULKAN -isystem $VULKAN_INC -I$M3/vkloader -I$M3B2 -I$O -I$EXP"
 
 echo "=== 2. Compile in-game pure-export module ==="
 sh "$CC" -O2 -march=znver2 -msse4.1 -mavx2 -mno-vzeroupper -fPIC -fvisibility=hidden -c "$EXP/lz4.c" -o "$O/lz4.o"
@@ -82,8 +83,8 @@ echo "=== 4. Embed vk.bin and compile ps5-mvexport.elf ==="
 SDK50="$TC/ps5-payload-sdk"
 export LLVM_CONFIG=/clang64/bin/llvm-config
 "$SDK50/bin/prospero-clang" -O2 -Wall -Wno-unused-function \
-  -I"$M3B2" -I"$M2" -I"$REPO/native/one" \
+  -I"$M3B2" -I"$M2" -I"$REPO/native/one" -I"$REPO" \
   "$EXP/mvexport_loader.c" "$O/vk_blob.o" \
-  -o "$EXP/ps5-mvexport.elf"
+  -o "$ELF"
 
-ls -lh "$O/vk.bin" "$EXP/ps5-mvexport.elf"
+ls -lh "$O/vk.bin" "$ELF"

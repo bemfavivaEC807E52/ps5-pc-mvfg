@@ -1,0 +1,208 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "lz4.h"
+
+namespace vga3 {
+
+constexpr uint32_t max_width = 320;
+constexpr uint32_t max_height = 180;
+constexpr uint32_t strip_rows = 32;
+constexpr uint32_t sparse_limit = 4096;
+constexpr uint32_t fingerprint_width = 16;
+constexpr uint32_t fingerprint_height = 9;
+constexpr size_t fingerprint_bytes = fingerprint_width * fingerprint_height;
+constexpr size_t max_primary_bytes = max_width * max_height * 6 +
+    ((max_height + strip_rows - 1) / strip_rows) * 8;
+constexpr size_t max_payload = 8 + fingerprint_bytes + max_primary_bytes + 8 + sparse_limit * 9;
+
+constexpr uint8_t has_luma_fp = 0x04;
+constexpr uint8_t has_sparse_bg = 0x08;
+constexpr uint32_t cell_has_sparse_bg = 0x80000000u;
+
+struct Cell {
+    uint32_t w0, w1, w2, w3;
+};
+static_assert(sizeof(Cell) == 16);
+
+struct Workspace {
+    uint8_t planes[strip_rows * max_width * 6];
+};
+static_assert(sparse_limit * 9 <= sizeof(Workspace::planes));
+
+struct Payload {
+    size_t bytes;
+    uint8_t flags;
+};
+
+inline void store_be16(uint8_t* out, uint16_t value)
+{
+    out[0] = uint8_t(value >> 8);
+    out[1] = uint8_t(value);
+}
+
+inline void store_be32(uint8_t* out, uint32_t value)
+{
+    store_be16(out, uint16_t(value >> 16));
+    store_be16(out + 2, uint16_t(value));
+}
+
+constexpr uint16_t zigzag_delta(uint16_t current, uint16_t previous)
+{
+    // The sign bit belongs to the 16-bit wrapping difference. Use unsigned
+    // arithmetic for both shifts and for the sign mask.
+    const uint32_t delta = uint16_t(current - previous);
+    return uint16_t((delta << 1) ^ (0u - (delta >> 15)));
+}
+
+inline size_t encode_block(const uint8_t* planes, uint32_t raw_size, uint8_t* output, size_t capacity)
+{
+    if (capacity < size_t(raw_size) + 8)
+        return 0;
+    // Keep the original VGA2 compressor mode when its full bound fits.
+    const int bound = LZ4_compressBound(int(raw_size));
+    const int destination = capacity - 8 >= size_t(bound) ? bound : int(raw_size);
+    const int compressed = LZ4_compress_default(reinterpret_cast<const char*>(planes),
+        reinterpret_cast<char*>(output + 8), int(raw_size), destination);
+    const bool use_compressed = compressed > 0 && uint32_t(compressed) < raw_size;
+    store_be32(output, raw_size);
+    store_be32(output + 4, use_compressed ? uint32_t(compressed) : 0u);
+    if (use_compressed)
+        return size_t(compressed) + 8;
+    memcpy(output + 8, planes, raw_size);
+    return size_t(raw_size) + 8;
+}
+
+template<bool ZigZag>
+inline size_t encode_primary_strips(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
+                                    size_t capacity, Workspace& workspace)
+{
+    if (!cells || !output || !gw || gw > max_width || !gh || gh > max_height)
+        return 0;
+
+    size_t position = 0;
+    for (uint32_t y = 0; y < gh; y += strip_rows)
+    {
+        const uint32_t rows = gh - y < strip_rows ? gh - y : strip_rows;
+        const uint32_t count = rows * gw;
+        uint8_t* const p0 = workspace.planes;
+        uint8_t* const p1 = p0 + count;
+        uint8_t* const p2 = p1 + count;
+        uint8_t* const p3 = p2 + count;
+        uint8_t* const p4 = p3 + count;
+        uint8_t* const p5 = p4 + count;
+        for (uint32_t row = 0; row < rows; ++row)
+        {
+            uint16_t previous_x = 0, previous_y = 0, previous_depth = 0;
+            for (uint32_t x = 0; x < gw; ++x)
+            {
+                const Cell& cell = cells[(y + row) * gw + x];
+                const uint16_t mx = uint16_t(cell.w0);
+                const uint16_t my = uint16_t(cell.w0 >> 16);
+                const uint16_t depth = uint16_t(cell.w1);
+                const uint16_t dx = ZigZag ? zigzag_delta(mx, previous_x) : uint16_t(mx ^ previous_x);
+                const uint16_t dy = ZigZag ? zigzag_delta(my, previous_y) : uint16_t(my ^ previous_y);
+                const uint16_t dd = ZigZag ? zigzag_delta(depth, previous_depth) : uint16_t(depth ^ previous_depth);
+                const uint32_t offset = row * gw + x;
+                p0[offset] = uint8_t(dx);
+                p1[offset] = uint8_t(dx >> 8);
+                p2[offset] = uint8_t(dy);
+                p3[offset] = uint8_t(dy >> 8);
+                p4[offset] = uint8_t(dd);
+                p5[offset] = uint8_t(dd >> 8);
+                previous_x = mx;
+                previous_y = my;
+                previous_depth = depth;
+            }
+        }
+        const size_t bytes = encode_block(workspace.planes, count * 6, output + position, capacity - position);
+        if (!bytes)
+            return 0;
+        position += bytes;
+    }
+    return position;
+}
+
+inline void make_fingerprint(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output)
+{
+    for (uint32_t fy = 0; fy < fingerprint_height; ++fy)
+    {
+        const uint32_t y0 = fy * gh / fingerprint_height;
+        uint32_t y1 = (fy + 1) * gh / fingerprint_height;
+        if (y1 == y0)
+            ++y1;
+        for (uint32_t fx = 0; fx < fingerprint_width; ++fx)
+        {
+            const uint32_t x0 = fx * gw / fingerprint_width;
+            uint32_t x1 = (fx + 1) * gw / fingerprint_width;
+            if (x1 == x0)
+                ++x1;
+            uint32_t sum = 0;
+            for (uint32_t y = y0; y < y1; ++y)
+                for (uint32_t x = x0; x < x1; ++x)
+                    sum += (cells[y * gw + x].w1 >> 16) & 0x3fffu;
+            const uint32_t denominator = (y1 - y0) * (x1 - x0) * 16383u;
+            output[fy * fingerprint_width + fx] = uint8_t((sum * 255u + denominator / 2) / denominator);
+        }
+    }
+}
+
+inline Payload encode_vga3_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
+                                   size_t capacity, Workspace& workspace)
+{
+    constexpr size_t primary_offset = 8 + fingerprint_bytes;
+    if (capacity <= primary_offset || !cells || !output || !gw || gw > max_width || !gh || gh > max_height)
+        return {};
+    const size_t primary_bytes = encode_primary_strips<true>(
+        cells, gw, gh, output + primary_offset, capacity - primary_offset, workspace);
+    if (!primary_bytes)
+        return {};
+
+    uint32_t hits = 0;
+    for (uint32_t i = 0; i < gw * gh; ++i)
+        hits += (cells[i].w3 & cell_has_sparse_bg) != 0;
+    const uint32_t count = hits < sparse_limit ? hits : sparse_limit;
+    size_t position = primary_offset + primary_bytes;
+    if (count)
+    {
+        uint32_t accumulator = 0, entry = 0, previous_idx = 0;
+        for (uint32_t i = 0; i < gw * gh; ++i)
+        {
+            const Cell& cell = cells[i];
+            if (!(cell.w3 & cell_has_sparse_bg))
+                continue;
+            // Select an evenly distributed subset while retaining wire order.
+            accumulator += count;
+            if (accumulator < hits)
+                continue;
+            accumulator -= hits;
+            const uint32_t delta = i - previous_idx;
+            previous_idx = i;
+            workspace.planes[entry] = uint8_t(delta);
+            workspace.planes[count + entry] = uint8_t(delta >> 8);
+            workspace.planes[2 * count + entry] = uint8_t(cell.w2);
+            workspace.planes[3 * count + entry] = uint8_t(cell.w2 >> 8);
+            workspace.planes[4 * count + entry] = uint8_t(cell.w2 >> 16);
+            workspace.planes[5 * count + entry] = uint8_t(cell.w2 >> 24);
+            workspace.planes[6 * count + entry] = uint8_t(cell.w3);
+            workspace.planes[7 * count + entry] = uint8_t(cell.w3 >> 8);
+            workspace.planes[8 * count + entry] = uint8_t((cell.w3 >> 16) & 0xfu);
+            ++entry;
+        }
+        const size_t sparse_bytes = encode_block(workspace.planes, 9 * count, output + position,
+                                                 capacity - position);
+        if (!sparse_bytes)
+            return {};
+        position += sparse_bytes;
+    }
+    store_be16(output, uint16_t(0x03u | (count ? 0x04u : 0u)));
+    store_be16(output + 2, uint16_t(count));
+    store_be32(output + 4, uint32_t(primary_bytes));
+    make_fingerprint(cells, gw, gh, output + 8);
+    return {position, uint8_t(has_luma_fp | (count ? has_sparse_bg : 0))};
+}
+
+} // namespace vga3

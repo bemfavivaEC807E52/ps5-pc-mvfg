@@ -1,0 +1,62 @@
+From 316a54a686e4da3b6ba969ee5ffd718f171e1f93 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:25:43 +0800
+Subject: [PATCH 18/28] Preserve Veyra NVOF calibration when native motion is
+ unavailable
+
+---
+ src/pipeline/EnhanceGraph.cpp       |  6 +++---
+ tests/integration/RepairFgTests.cpp | 11 +++++++++--
+ 2 files changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index f121f6d..04d0ad6 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -6696,14 +6696,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         fe.outputDisableInterpolation=fgDisable_[parity].Get();
+         fe.multiFrameCount=fgCalls;fe.multiFrameIndex=sub;
+         fe.frameId=realFrameIndex_+1;
+-        // DLSS-G divides the scale by the motion texture extent itself.
+-        // Aux and NVOF both supply current-to-previous displacement in work pixels.
++        // Native guidance supplies current-to-previous work pixels for DLSS-G.
++        // NVOF fallback and the diagnostic probe keep the v2.2.5 calibration.
+         static const bool legacyMvScale = [] {
+             wchar_t value[2]{};
+             return GetEnvironmentVariableW(L"VEYRA_DLSSG_MVEC_LEGACY",value,2) == 1 && value[0] == L'1';
+         }();
+         fe.mvecScaleX = fe.mvecScaleY = 1.0f;
+-        if (legacyMvScale && desc_.frameGenerationBackend != engine::FrameGenerationBackend::Anr &&
++        if ((!useExternalMv || legacyMvScale) && desc_.frameGenerationBackend != engine::FrameGenerationBackend::Anr &&
+             (useExternalMv || haveFlow || desc_.fgMotionProbe)) {
+             fe.mvecScaleX = -1.0f/static_cast<float>(workW_);
+             fe.mvecScaleY = -1.0f/static_cast<float>(workH_);
+diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
+index 9c329e3..96e9fcf 100644
+--- a/tests/integration/RepairFgTests.cpp
++++ b/tests/integration/RepairFgTests.cpp
+@@ -173,7 +173,9 @@ int wmain(int argc,wchar_t** argv){
+     if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
+     if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
+     if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
+-    if(mode=="sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
++    const bool srNr3x=mode=="sr3";
++    if(mode=="sr"||srNr3x){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
++    if(srNr3x)gd.fgMultiplier=3;
+     const bool textured=mode.ends_with("-textured");
+     const bool exact=mode.find("-exact")!=std::string::npos;
+     const bool vertical=mode.find("-vertical")!=std::string::npos;
+@@ -270,7 +272,12 @@ int wmain(int argc,wchar_t** argv){
+         if(i==10)retained=out.batch;
+     }
+     if(qualityFrames)std::cout<<"QUALITY_SUMMARY frames="<<qualityFrames<<" hudMae="<<hudSum/qualityFrames<<" edgeMae="<<edgeSum/qualityFrames<<" interiorMae="<<interiorSum/qualityFrames<<std::endl;
+-    std::cout<<"RESULT source="<<graph.metrics().nvofExecuteCount+graph.metrics().gpuDisExecuteCount+1<<" generated="<<generated<<" contentValid="<<valid<<" display=unmeasured"<<std::endl;
++    const auto metrics=graph.metrics();
++    std::cout<<"RESULT source="<<metrics.nvofExecuteCount+metrics.gpuDisExecuteCount+1<<" generated="<<generated<<" contentValid="<<valid<<" display=unmeasured"<<std::endl;
++    if(srNr3x){
++        std::cout<<"EFFECTS sr="<<metrics.srEvaluateCount<<" nr="<<metrics.nrEvaluateCount<<" generated="<<generated<<std::endl;
++        ok=ok&&metrics.srEvaluateCount==12&&metrics.nrEvaluateCount==12;
++    }
+     pipeline::EnhanceGraph::FrameOutputs rejected;
+     const bool protectedLease=ok&&!graph.process(hdrFrame?hdrFrame:f,240,false,rejected);
+     std::cout<<"LEASE retained-slot-overwrite-rejected="<<protectedLease<<std::endl;

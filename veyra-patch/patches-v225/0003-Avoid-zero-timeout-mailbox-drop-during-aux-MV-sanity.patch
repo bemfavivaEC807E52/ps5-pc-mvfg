@@ -1,0 +1,25 @@
+From 591cb0a3c9c577a1b1af973f5c11f4ec3409aa4c Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 08:23:39 +0800
+Subject: [PATCH 03/28] Avoid zero-timeout mailbox drop during aux MV sanity
+ scan
+
+(cherry picked from commit ecc87b0536aa4a00c574c5028b812f52989ec7f1)
+(cherry picked from commit 7003773f25aa8f4784350fcbadb1e947271abffe)
+---
+ tools/aux_guidance/bridge.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/aux_guidance/bridge.py b/tools/aux_guidance/bridge.py
+index 0ffe588..93c3d5c 100644
+--- a/tools/aux_guidance/bridge.py
++++ b/tools/aux_guidance/bridge.py
+@@ -187,7 +187,7 @@ class Mailbox:
+         entry = ENTRY.pack(b"VGM1", f.stream, f.frame, f.previous, f.source_us,
+                            f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
+                            f.near_m,f.fov_y,now,f.flags,len(data),0)
+-        lockstate = self.win.WaitForSingleObject(self.lock,0)
++        lockstate = self.win.WaitForSingleObject(self.lock, 5)
+         if lockstate not in (0,0x80):
+             self.busy += 1
+             return False

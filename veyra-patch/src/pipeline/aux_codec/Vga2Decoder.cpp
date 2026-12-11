@@ -1,0 +1,138 @@
+#include "Vga2Decoder.h"
+#include "lz4.h"
+
+#include <algorithm>
+#include <bit>
+
+namespace veyra::pipeline::aux {
+namespace {
+
+uint16_t readBe16(const uint8_t* p) {
+    return uint16_t((unsigned(p[0]) << 8) | p[1]);
+}
+
+uint32_t readBe32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+           (uint32_t(p[2]) << 8) | p[3];
+}
+
+bool lz4Length(const uint8_t*& src, const uint8_t* end, size_t& length) {
+    if (length == 15) {
+        uint8_t extra;
+        do {
+            if (src == end) return false;
+            extra = *src++;
+            length += extra;
+        } while (extra == 255);
+    }
+    return true;
+}
+
+// Match the native donor's format check, including rejecting a zero offset
+// before calling LZ4_decompress_safe on padded blocks.
+bool validLz4Block(const uint8_t* src, uint32_t comp, uint32_t raw) {
+    const auto* const end = src + comp;
+    size_t produced = 0;
+    bool matched = false;
+    while (src < end) {
+        const uint8_t token = *src++;
+        size_t literals = token >> 4;
+        if (!lz4Length(src, end, literals) || literals > size_t(end - src) || literals > raw - produced)
+            return false;
+        src += literals;
+        produced += literals;
+        if (src == end) return produced == raw && (!matched || literals >= 5);
+        if (end - src < 2 || raw - produced < 12) return false;
+
+        const uint32_t offset = uint32_t(src[0]) | (uint32_t(src[1]) << 8);
+        src += 2;
+        size_t match = token & 15;
+        if (!offset || offset > produced || !lz4Length(src, end, match) || match + 4 > raw - produced - 5)
+            return false;
+        produced += match + 4;
+        matched = true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool Vga2Decoder::prepare(std::span<const uint8_t> wire, unsigned width, unsigned height) {
+    if (!width || width > maxGridW || !height || height > maxGridH) return false;
+    count_ = 0;
+    width_ = width;
+    size_t scratchOffset = 0;
+    for (unsigned y = 0; y < height; y += stripRows) {
+        if (wire.size() < stripHeader) return false;
+        const unsigned rows = std::min(stripRows, height - y);
+        const uint32_t raw = readBe32(wire.data());
+        const uint32_t comp = readBe32(wire.data() + 4);
+        const uint32_t stored = comp ? comp : raw;
+        wire = wire.subspan(stripHeader);
+        if (raw != rows * width * 6 || comp >= raw || stored > wire.size()) return false;
+        const auto* data = wire.data();
+        if (comp) {
+            auto* unpacked = planes_.data() + scratchOffset;
+            if (!validLz4Block(data, comp, raw) ||
+                LZ4_decompress_safe(reinterpret_cast<const char*>(data), reinterpret_cast<char*>(unpacked),
+                                    int(comp), int(raw)) != int(raw)) return false;
+            scratchOffset += raw;
+            data = unpacked;
+        }
+        strips_[count_++] = {data, rows};
+        wire = wire.subspan(stored);
+    }
+    return wire.empty();
+}
+
+bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
+    if (wire.size() < vga3HeaderBytes) return false;
+    const unsigned subFlags = readBe16(wire.data());
+    const unsigned count = readBe16(wire.data() + 2);
+    const unsigned primaryBytes = readBe32(wire.data() + 4);
+    const bool hasLuma = (flags & FLAG_HAS_LUMA_FP) != 0;
+    const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
+    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u)) ||
+        count > std::min(maxSparse, width * height) || hasSparse != (count != 0)) return false;
+
+    wire = wire.subspan(vga3HeaderBytes);
+    const unsigned lumaBytes = hasLuma ? unsigned(fingerprint_.size()) : 0u;
+    if (wire.size() < lumaBytes || primaryBytes > wire.size() - lumaBytes ||
+        primaryBytes > maxPrimaryBytes(width, height)) return false;
+    if (hasLuma) std::copy_n(wire.data(), lumaBytes, fingerprint_.data());
+    wire = wire.subspan(lumaBytes);
+    if (!prepare(wire.first(primaryBytes), width, height)) return false;
+    wire = wire.subspan(primaryBytes);
+    sparseCount_ = 0;
+    if (!hasSparse) return wire.empty();
+    if (wire.size() < stripHeader) return false;
+
+    const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
+    wire = wire.subspan(stripHeader);
+    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) ||
+        wire.size() != (comp ? comp : raw)) return false;
+    const auto* planes = wire.data();
+    if (comp) {
+        if (!validLz4Block(planes, comp, raw) ||
+            LZ4_decompress_safe(reinterpret_cast<const char*>(planes), reinterpret_cast<char*>(sparsePlanes_.data()),
+                                int(comp), int(raw)) != int(raw)) return false;
+        planes = sparsePlanes_.data();
+    }
+
+    unsigned index = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto field = [&](unsigned plane) {
+            return uint16_t(unsigned(planes[plane * count + i]) |
+                            (unsigned(planes[(plane + 1) * count + i]) << 8));
+        };
+        const unsigned delta = field(0);
+        const uint8_t mask = planes[8 * count + i];
+        index += delta;
+        if ((i && !delta) || index >= width * height || (mask & 0xf0)) return false;
+        sparse_[i] = {index, std::bit_cast<int16_t>(field(2)), std::bit_cast<int16_t>(field(4)), field(6), mask};
+    }
+    sparseCount_ = count;
+    return true;
+}
+
+} // namespace veyra::pipeline::aux

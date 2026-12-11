@@ -1,0 +1,2399 @@
+From 614909d61a1a0814fdc78bdd6a6b8898dc40cf86 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:10:27 +0800
+Subject: [PATCH 25/28] Decode VGA3 and use visual sync and sparse background
+ fusion
+
+---
+ include/veyra/pipeline/AuxGuidance.h        |  16 ++
+ include/veyra/pipeline/AuxUdpReceiver.h     |   3 +
+ src/pipeline/AuxFuse.h                      |  67 +++++-
+ src/pipeline/AuxGuidance.cpp                | 166 +++++++++++++--
+ src/pipeline/AuxLumaFingerprint.h           |  91 ++++++++
+ src/pipeline/AuxUdpReceiver.cpp             |  73 +++++--
+ src/pipeline/EnhanceGraph.cpp               |   4 +-
+ src/pipeline/aux_codec/Vga2Decoder.cpp      |  55 +++++
+ src/pipeline/aux_codec/Vga2Decoder.h        |  34 ++-
+ tests/integration/AuxLumaSyncTests.h        | 218 +++++++++++++++++++
+ tests/integration/AuxSparseGpuTests.h       | 102 +++++++++
+ tests/integration/AuxUdpTests.cpp           | 224 ++++++++++++++++++--
+ tests/integration/AuxVga3Fixture.h          | 209 ++++++++++++++++++
+ tests/integration/GuidanceProviderTests.cpp |   7 +
+ tests/integration/RepairFgTests.cpp         |  29 ++-
+ tools/aux_guidance/bridge.py                | 189 ++++++++++++++---
+ tools/aux_guidance/test_bridge.py           |  30 +++
+ 17 files changed, 1415 insertions(+), 102 deletions(-)
+ create mode 100644 src/pipeline/AuxLumaFingerprint.h
+ create mode 100644 tests/integration/AuxLumaSyncTests.h
+ create mode 100644 tests/integration/AuxSparseGpuTests.h
+ create mode 100644 tests/integration/AuxVga3Fixture.h
+
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index 7427f65..f2ca3cf 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -2,6 +2,7 @@
+ // External motion and depth, synchronized to captured pictures.
+ #include <cstddef>
+ #include <cstdint>
++#include <array>
+ #include <memory>
+ 
+ #include "veyra/pipeline/AuxCameraMotion.h"
+@@ -17,6 +18,19 @@ constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
+ constexpr uint64_t maxAgeUs = 400'000;
+ constexpr uint32_t FLAG_CUT = 0x01u;
+ constexpr uint32_t FLAG_MV_INVALID = 0x02u;
++constexpr uint32_t FLAG_HAS_LUMA_FP = 0x04u;
++constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
++constexpr unsigned lumaFpW = 16, lumaFpH = 9, maxSparse = 4096;
++using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
++
++struct SparseBgCell {
++    uint32_t index;
++    int16_t x, y;
++    uint16_t depth;
++    uint8_t quadMask;
++    uint8_t reserved = 0;
++};
++static_assert(sizeof(SparseBgCell) == 12 && offsetof(SparseBgCell, depth) == 8);
+ 
+ struct Marker {
+     uint32_t stream = 0, frame = 0;
+@@ -75,6 +89,8 @@ struct SyncStats {
+     uint64_t slips = 0, matched = 0, mvFallback = 0, depthHoldCount = 0;
+     uint64_t checked = 0, clear = 0, own = 0;
+     uint64_t minus2 = 0, minus1 = 0, plus1 = 0, plus2 = 0;
++    uint64_t fpHits = 0, fpLocked = 0;
++    float fpCorrelation = -1;
+ };
+ 
+ struct SyncReplayStats {
+diff --git a/include/veyra/pipeline/AuxUdpReceiver.h b/include/veyra/pipeline/AuxUdpReceiver.h
+index a5c4c2c..8eb5f86 100644
+--- a/include/veyra/pipeline/AuxUdpReceiver.h
++++ b/include/veyra/pipeline/AuxUdpReceiver.h
+@@ -20,6 +20,8 @@ public:
+     struct Snapshot {
+         Entry entry{};
+         uint64_t sequence = 0;
++        LumaFingerprint lumaFp{};
++        unsigned sparseCount = 0;
+         explicit operator bool() const { return sequence != 0; }
+     };
+ 
+@@ -31,6 +33,7 @@ public:
+     Stats stats() const;
+     Snapshot snapshot(unsigned slot) const;
+     bool copy(unsigned slot, const Snapshot& snapshot, std::span<uint8_t> cells) const;
++    bool copySparse(unsigned slot, const Snapshot& snapshot, std::span<SparseBgCell> cells) const;
+ 
+ private:
+     AuxUdpReceiver();
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 1a7bcd7..36000de 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -9,6 +9,7 @@ cbuffer Params : register(b0) {
+     uint workW, workH, gridW, gridH, renderW, renderH;
+     float sourceNear;
+     uint useFlow, resetHud, hasColor;
++    uint sparseCount;
+     float4 camRow0, camRow1, camRow2;
+     float2 camScale;
+     uint useCamCandidate;
+@@ -18,6 +19,8 @@ ByteAddressBuffer cells : register(t0);
+ Texture2D<float4> currentColor : register(t1);
+ Texture2D<float4> previousColor : register(t2);
+ Texture2D<float2> flow : register(t3);
++ByteAddressBuffer sparseIndexMap : register(t4);
++ByteAddressBuffer sparseBg : register(t5);
+ RWTexture2D<float2> motion : register(u0);
+ RWTexture2D<float> depth : register(u1);
+ RWTexture2D<float> hudHistory : register(u2);
+@@ -79,6 +82,21 @@ float spatialColorCost(float3 color, int2 gridCell) {
+     return dot(abs(color - average * 0.2), rgbWeights);
+ }
+ 
++float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
++    // Use the matching background quadrant as the current-frame colour reference.
++    const uint background = ~mask & 15u;
++    if (background && !(background & (1u << quadrant))) {
++        const uint horizontal = quadrant ^ 1u;
++        const uint vertical = quadrant ^ 2u;
++        quadrant = background & (1u << horizontal) ? horizontal :
++            (background & (1u << vertical) ? vertical : quadrant ^ 3u);
++    }
++    const float2 localCenter = float2(quadrant & 1u, quadrant >> 1u) * 0.5 + 0.25;
++    const int2 samplePoint = clamp(int2((float2(gridCell) + localCenter) * float2(workW, workH) /
++        float2(gridW, gridH)), int2(0, 0), int2(workW, workH) - 1);
++    return dot(abs(color - currentColor.Load(int3(samplePoint, 0)).rgb), rgbWeights);
++}
++
+ float3 cameraMotionAt(int2 p, float reversedZ) {
+     const float2 extent = float2(workW, workH);
+     const float2 centered = float2(p) + 0.5 - extent * 0.5;
+@@ -116,7 +134,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 && depthInterior;
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+-    if (!interior && hasColor != 0) {
++    uint sparseSlot = 0;
++    [branch] if (sparseCount != 0) {
++        const uint cellIdx = center.y * gridW + center.x;
++        const uint word = sparseIndexMap.Load((cellIdx & ~1u) * 2u);
++        sparseSlot = (word >> ((cellIdx & 1u) * 16u)) & 65535u;
++    }
++    const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
++    bool selectedSparse = false;
++    if ((!interior || haveSparse) && hasColor != 0) {
+         float3 colors[9];
+         [unroll] for (int tap = 0; tap < 9; ++tap) {
+             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
+@@ -149,6 +175,21 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         float cameraT = haveCamera ? voteRgb(p, camera.xy, colors) : 1.0;
+         bestT = min(bestT, cameraT);
+ 
++        float3 sparse = 0;
++        float sparseT = 1.0;
++        uint quadrant = 0, mask = 0;
++        [branch] if (haveSparse) {
++            const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
++            const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
++            sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
++                (words.y & 65535u) / 65535.0);
++            mask = (words.y >> 16u) & 15u;
++            const bool2 bottomRight = frac(g + 0.5) >= 0.5;
++            quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
++            sparseT = voteRgb(p, sparse.xy, colors);
++            bestT = min(bestT, sparseT);
++        }
++
+         // Within the visible temporal band, use the matching current colour
+         // to keep smooth silhouettes stable. When the warp is unreliable,
+         // pick the current surface with only a capped temporal contribution.
+@@ -179,12 +220,25 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             const float score = bilateralScore(visible, spatialColorCost(colors[0], farCell), cameraT, distanceToFar);
+             const float temporalScore = cameraT + 0.015 * distanceToFar;
+             selectedCamera = score < bestScore || (score == bestScore && temporalScore < bestTemporalScore);
+-            if (selectedCamera) selected = float3(camera.xy, farDepth);
++            if (selectedCamera) {
++                bestScore = score;
++                bestTemporalScore = temporalScore;
++                selected = float3(camera.xy, farDepth);
++            }
++        }
++        if (haveSparse && (!visible || sparseT <= bestT + 0.025)) {
++            // The mask breaks weak ties around a rim. Colour and temporal
++            // agreement remain stronger evidence than the coarse quadrants.
++            const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
++            const float score = bilateralScore(visible, sparseColorCost(colors[0], center, quadrant, mask),
++                sparseT, 0.0) + prior;
++            selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
++            if (selectedSparse) selected = sparse;
+         }
+ 
+         // Optical flow has no depth sample. Rescue only when every native
+-        // warp failed, no camera pair won, and flow gives a decisive match.
+-        if (useFlow != 0 && !visible && !selectedCamera) {
++        // warp failed, no background pair won, and flow gives a decisive match.
++        if (useFlow != 0 && !visible && !selectedCamera && !selectedSparse) {
+             float2 of = flow.Load(int3(p, 0));
+             float flowTCost = voteRgb(p, of, colors);
+             if (flowTCost < 0.04 && flowTCost + 0.04 < bestT && flowTCost < 0.5 * bestT) {
+@@ -229,8 +283,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     if (hasColor != 0) {
+         float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+         float still = abs(yCur - previousLuma(p));
+-        float warped = abs(yCur - previousLuma(float2(p) + geometric.xy));
+-        float motionSq = dot(geometric.xy, geometric.xy);
++        const float2 surfaceMotion = selectedSparse ? selected.xy : geometric.xy;
++        float warped = abs(yCur - previousLuma(float2(p) + surfaceMotion));
++        float motionSq = dot(surfaceMotion, surfaceMotion);
+         bool contradiction = motionSq > 1.5 * 1.5 && still < 0.01 && warped > 4.0 * still + 0.01;
+         float previous = resetHud != 0 ? 0.0 : hudHistory[p];
+         float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index dfe3db6..a44f4ea 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -2,6 +2,7 @@
+ #include "veyra/pipeline/AuxUdpReceiver.h"
+ #include "veyra/Log.h"
+ #include "AuxFuse.h"
++#include "AuxLumaFingerprint.h"
+ #include <windows.h>
+ #include <d3d12.h>
+ #include <d3dcompiler.h>
+@@ -166,6 +167,7 @@ constexpr double leadWindowMs = 65.0;
+ constexpr unsigned maxAbsentPairs = 8, shiftWins = 3;
+ constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, slipMargin = 0.15f;
+ constexpr float warmSearchThreshold = 0.80f, warmSearchMargin = 0.05f;
++constexpr float fingerprintThreshold = 0.88f, fingerprintMargin = 0.04f;
+ 
+ Mode readMode() {
+     wchar_t value[16]{};
+@@ -198,10 +200,12 @@ bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
+     return false;
+ }
+ 
+-bool validEntry(const Entry& e, uint64_t now) {
++bool validEntry(const Entry& e, uint64_t now, bool embedded = false) {
++    const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
++        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
+     return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
+         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
+-        !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) && !e.reserved &&
++        !(e.flags & ~allowedFlags) && !e.reserved &&
+         e.displayW && e.displayH && e.renderW && e.renderH &&
+         e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
+         uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
+@@ -215,6 +219,7 @@ bool matchesCapture(const Entry& e, unsigned width, unsigned height, unsigned wo
+ 
+ struct Candidate {
+     Entry entry{};
++    AuxUdpReceiver::Snapshot udpSnapshot;
+     uint8_t* payload = nullptr;
+     bool fresh = false;
+     bool sanityKnown = false, sanityRejected = false;
+@@ -292,6 +297,10 @@ struct CleanSync {
+     unsigned nextLeadError = 0;
+     bool cut = false, postCut = false, streamChanged = false;
+     bool holdDepth = false, depthOnly = false, slipped = false;
++    const bool lumaSync = [] {
++        wchar_t value[2]{};
++        return GetEnvironmentVariableW(L"VEYRA_AUX_LUMA_SYNC",value,2) != 1 || value[0] != L'0';
++    }();
+ 
+     void search() {
+         stats.state = SyncState::Search;
+@@ -327,7 +336,7 @@ struct CleanSync {
+                 snapshot = udp->snapshot(i);
+                 e = snapshot.entry;
+             } else std::memcpy(&e, base, sizeof(e));
+-            c.fresh = validEntry(e, now) && e.frame % slots == i;
++            c.fresh = validEntry(e, now, udp != nullptr) && e.frame % slots == i;
+             if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
+                 c.fresh = false;
+                 if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
+@@ -342,6 +351,7 @@ struct CleanSync {
+                 }
+             } else std::memcpy(c.payload, base + sizeof(e), e.bytes);
+             c.entry = e;
++            c.udpSnapshot = snapshot;
+             c.sanityKnown = c.sanityRejected = false;
+         }
+         return mismatch;
+@@ -369,6 +379,43 @@ struct CleanSync {
+                c.entry.frame > cutThrough && !c.badMotion();
+     }
+ 
++    struct FingerprintVote {
++        Candidate* best = nullptr;
++        float score = -2.f, runnerUp = -2.f, expectedScore = -2.f;
++
++        bool decisive() const { return score >= fingerprintThreshold && score - runnerUp >= fingerprintMargin; }
++    };
++
++    FingerprintVote fingerprintVote(const LumaThumb& current, uint32_t expected = 0) {
++        FingerprintVote vote;
++        if (!lumaSync) return vote;
++        RankedFingerprint captureRank{};
++        for (auto& c : candidates) {
++            if (!(c.entry.flags & FLAG_HAS_LUMA_FP) || !c.udpSnapshot || !c.fresh ||
++                (expected && (c.entry.frame <= stats.match.frame ||
++                              std::abs(int64_t(c.entry.frame) - expected) > 2))) continue;
++            const auto ms = lead(c,current);
++            if (ms < 0.0 || ms > 350.0 || !withinLead(c,current) || !eligible(c)) continue;
++            if (!captureRank.norm)
++                captureRank = rankFingerprint(boxLumaFingerprint(current));
++            if (!captureRank.norm) return {};
++            const auto score = rankZncc(captureRank,rankFingerprint(c.udpSnapshot.lumaFp));
++            if (c.entry.frame == expected) vote.expectedScore = score;
++            if (score > vote.score) {
++                vote.runnerUp = vote.score;
++                vote.score = score;
++                vote.best = &c;
++            } else vote.runnerUp = std::max(vote.runnerUp,score);
++        }
++        return vote;
++    }
++
++    void recordFingerprint(float score, bool acquire) {
++        stats.fpCorrelation = score;
++        ++stats.fpHits;
++        if (acquire) ++stats.fpLocked;
++    }
++
+     Candidate* closestPrior(const LumaThumb& current, uint32_t after) {
+         if (!stats.hasLearnedLead) return nullptr;
+         Candidate* nearest = nullptr;
+@@ -429,7 +476,7 @@ struct CleanSync {
+     Candidate* match(const LumaThumb& current) {
+         cut = streamChanged = holdDepth = depthOnly = slipped = false;
+         stats.r0 = previous.valid ? residual(current, previous) : 0;
+-        stats.rhoExpected = stats.rhoBest = -1;
++        stats.rhoExpected = stats.rhoBest = stats.fpCorrelation = -1;
+         const Candidate* newest = nullptr;
+         for (const auto& c : candidates) {
+             if (!c.fresh) continue;
+@@ -454,7 +501,11 @@ struct CleanSync {
+             search();
+             if (streamChanged) return nullptr;
+         }
+-        if (!previous.valid) return nullptr;
++        // Keep the legacy first-pair seed. A VGA3 visual match can also
++        // establish its phase without a previous capture, using depth only.
++        if (!previous.valid && std::none_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
++            return lumaSync && c.fresh && (c.entry.flags & FLAG_HAS_LUMA_FP);
++        })) return nullptr;
+ 
+         const bool still = stats.r0 < staticResidual;
+         const bool active = stats.r0 >= activeResidual;
+@@ -466,7 +517,10 @@ struct CleanSync {
+                 return nullptr;
+             }
+             auto* prior = closestPrior(current, still ? stats.match.frame : expected - 1);
+-            if (still && prior && prior->lowMedianMotion()) {
++            auto fingerprint = !active ? fingerprintVote(current,expected) : FingerprintVote{};
++            const auto canShiftByFingerprint = [&] { return fingerprint.decisive() && fingerprint.best != e; };
++            if (still && prior && prior->lowMedianMotion() && !canShiftByFingerprint() &&
++                fingerprint.expectedScore < fingerprintThreshold) {
+                 // Never cross a cut while re-anchoring to a newer still pair.
+                 if (cutBefore(prior->entry.frame)) return nullptr;
+                 accept(*prior, current, SyncState::Coast);
+@@ -490,10 +544,15 @@ struct CleanSync {
+             const bool checked = active && stats.rhoExpected >= 0.f;
+             const bool contradiction = best && best != e && stats.rhoExpected - bestScore >= slipMargin;
+             const bool clear = checked && contradiction && bestScore <= lockThreshold;
++            const bool geometryExpected = e && stats.rhoExpected >= 0.f &&
++                withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
++                (!active || stats.rhoExpected <= lockThreshold) && !contradiction;
++            if (active && !clear && !geometryExpected) fingerprint = fingerprintVote(current,expected);
++            auto* phaseMatch = clear ? best : canShiftByFingerprint() ? fingerprint.best : nullptr;
+             if (checked) ++stats.checked;
+-            if (clear) {
++            if (phaseMatch) {
+                 ++stats.clear;
+-                const auto offset = int64_t(best->entry.frame) - expected;
++                const auto offset = int64_t(phaseMatch->entry.frame) - expected;
+                 if (offset == -2) ++stats.minus2;
+                 if (offset == -1) ++stats.minus1;
+                 if (offset == 1) ++stats.plus1;
+@@ -502,17 +561,23 @@ struct CleanSync {
+                 phaseWins = direction == phaseDirection ? phaseWins + 1 : 1;
+                 phaseDirection = direction;
+                 if (phaseWins >= shiftWins) {
+-                    if (cutBefore(best->entry.frame)) return nullptr;
++                    if (cutBefore(phaseMatch->entry.frame)) return nullptr;
+                     ++stats.slips;
+                     slipped = true;
+-                    accept(*best,current,SyncState::Locked,true,true);
+-                    return best;
++                    accept(*phaseMatch,current,SyncState::Locked,true,true);
++                    if (!clear) recordFingerprint(fingerprint.score,false);
++                    return phaseMatch;
+                 }
+             } else {
+                 phaseWins = 0;
+             }
+-            if (e && stats.rhoExpected >= 0.f && withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
+-                (!active || stats.rhoExpected <= lockThreshold) && !contradiction) {
++            if (!phaseMatch && e && fingerprint.expectedScore >= fingerprintThreshold) {
++                if (cutBefore(e->entry.frame)) return nullptr;
++                accept(*e,current,SyncState::Locked,true);
++                recordFingerprint(fingerprint.expectedScore,false);
++                return e;
++            }
++            if (!phaseMatch && geometryExpected) {
+                 if (checked) ++stats.own;
+                 accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
+                 return e;
+@@ -529,7 +594,7 @@ struct CleanSync {
+             });
+             if (!hitch) ++expectedFrame;
+             if (prior && !hitch) stats.state = SyncState::Coast;
+-            if (!clear && prior && !still) {
++            if (!phaseMatch && prior && !still) {
+                 if (cutBefore(prior->entry.frame)) return nullptr;
+                 // Timing keeps depth anchored while the visual lane waits for
+                 // evidence. This does not commit a new frame offset or learn lead.
+@@ -549,6 +614,15 @@ struct CleanSync {
+             }
+         }
+         if (cut) { consumeCut(cutThrough); return nullptr; }
++        const auto fingerprint = fingerprintVote(current);
++        if (fingerprint.decisive()) {
++            if (cutBefore(fingerprint.best->entry.frame)) return nullptr;
++            accept(*fingerprint.best,current,SyncState::Locked,true);
++            recordFingerprint(fingerprint.score,true);
++            depthOnly = !previous.valid;
++            return fingerprint.best;
++        }
++        if (!previous.valid) return nullptr;
+         if (auto* prior = closestPrior(current, cutThrough)) {
+             if (still && prior->lowMedianMotion()) {
+                 accept(*prior,current,SyncState::Coast);
+@@ -665,7 +739,10 @@ public:
+         for (unsigned i = 0; i < slots; ++i) {
+             if (!(header.changed & (1u << i))) continue;
+             const auto& c = sync.candidates[i];
+-            append(&c.entry,sizeof(c.entry));
++            // VAUXD01 contains only motion, so preserve its legacy flag contract.
++            Entry stored = c.entry;
++            stored.flags &= FLAG_CUT | FLAG_MV_INVALID;
++            append(&stored,sizeof(stored));
+             for (unsigned offset = 0; offset < c.entry.bytes; offset += 6) append(c.payload+offset,sizeof(Motion));
+             previous_[i] = c.entry;
+         }
+@@ -825,12 +902,13 @@ struct alignas(16) AuxDispatchParams {
+     uint32_t w, h, gw, gh, rw, rh;
+     float nearM;
+     uint32_t flow, resetHud, hasColor;
+-    uint32_t padding[2]{};
++    uint32_t sparseCount = 0, padding = 0;
+     float camRows[3][4]{};
+     float camScale[2]{};
+     uint32_t useCamCandidate = 0;
+     float camPad = 0;
+ };
++static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
+ static_assert(offsetof(AuxDispatchParams,camRows) == 48);
+ static_assert(offsetof(AuxDispatchParams,camScale) == 96);
+ static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
+@@ -840,6 +918,7 @@ struct Input::Impl {
+     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
+     std::wstring mapName, lockName;
+     std::shared_ptr<AuxUdpReceiver> udp;
++    std::array<SparseBgCell, maxSparse> sparseScratch;
+     bool useDefaultTransport = false;
+     HANDLE mapping = nullptr, mutex = nullptr;
+     const uint8_t* view = nullptr;
+@@ -851,6 +930,11 @@ struct Input::Impl {
+         ComPtr<ID3D12Resource> motion, depth, hud;
+     } fg, nr;
+     static constexpr unsigned descriptorsPerOutput = 9;
++    static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
++    static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
++    static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
++    static_assert(sparseIndexOffset % 16 == 0 && sparseEntryOffset % 16 == 0);
++    static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,quadMask) == 10);
+     Marker last{};
+     Entry meta{};
+     unsigned mvHoldPairsRemaining = 0;
+@@ -876,6 +960,8 @@ struct Input::Impl {
+     ComPtr<ID3D12Fence> uploadFence[2];
+     uint64_t readThrough[2]{};
+     uint8_t* mapped[2]{};
++    unsigned sparseCounts[2]{};
++    bool sparseEnabled = false;
+     // These bits belong to the next graph submission for this upload parity.
+     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
+     bool fgRecorded[2]{}, nrRecorded[2]{};
+@@ -945,6 +1031,20 @@ struct Input::Impl {
+     void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode,
+                   const FusionInputs& inputs, const CameraMotion* camera = nullptr);
+ 
++    // The primary cell data and its sparse regions share the existing per-parity
++    // upload fence. A frame without sparse entries leaves both regions untouched.
++    void stageSparse(unsigned parity, std::span<const SparseBgCell> sparse) {
++        if (!sparseEnabled || sparse.empty()) return;
++        auto* indices = reinterpret_cast<uint16_t*>(mapped[parity] + sparseIndexOffset);
++        auto* entries = mapped[parity] + sparseEntryOffset;
++        const auto roundedCells = (unsigned(meta.gridW) * meta.gridH + 1u) & ~1u;
++        std::fill_n(indices, roundedCells, uint16_t{0});
++        for (unsigned i = 0; i < sparse.size(); ++i)
++            indices[sparse[i].index] = uint16_t(i + 1);
++        std::memcpy(entries, sparse.data(), sparse.size_bytes());
++        sparseCounts[parity] = unsigned(sparse.size());
++    }
++
+     Selection stage(const Entry& e, const uint8_t* payload, unsigned parity, bool badMotion) {
+         Selection result;
+         result.depthValid = true;
+@@ -957,6 +1057,7 @@ struct Input::Impl {
+         } else result.mvValid = true;
+         std::memcpy(mapped[parity], payload, e.bytes);
+         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
++        sparseCounts[0] = sparseCounts[1] = 0;
+         meta = e;
+         return result;
+     }
+@@ -987,10 +1088,13 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+         }
+     }
+     p.device = device;
++    wchar_t sparseSetting[2]{};
++    p.sparseEnabled = p.udp && p.configured != Mode::Raw &&
++        (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
+     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
+     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
+-    D3D12_ROOT_PARAMETER params[4]{};
++    D3D12_ROOT_PARAMETER params[6]{};
+     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+     params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
+     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+@@ -999,13 +1103,17 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+     params[2].DescriptorTable={1,&uav};
+     params[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+     params[3].DescriptorTable={1,&srv};
++    params[4].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    params[4].Descriptor={4,0};
++    params[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    params[5].Descriptor={5,0};
+     D3D12_STATIC_SAMPLER_DESC sampler{};
+     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+     sampler.MaxAnisotropy = 1;
+     sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+     sampler.MaxLOD = D3D12_FLOAT32_MAX;
+-    D3D12_ROOT_SIGNATURE_DESC sig{4,params,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
++    D3D12_ROOT_SIGNATURE_DESC sig{UINT(std::size(params)),params,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+     ComPtr<ID3DBlob> blob;
+     if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+         FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root)))) return false;
+@@ -1059,7 +1167,9 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+     };
+     if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
+     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
+-    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width=maxPayload+4; desc.Height=1;
++    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
++    desc.Width=p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
++    desc.Height=1;
+     desc.DepthOrArraySize=desc.MipLevels=1; desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+     const D3D12_RANGE noRead{0,0};
+     for (unsigned i=0;i<2;++i) {
+@@ -1088,6 +1198,12 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+     // If a discarded list never reached submitted(), its outputs are not ready.
+     p.fgRecorded[parity] = p.nrRecorded[parity] = false;
+     const auto now = qpcUs();
++    const auto stageSparse = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
++        if (!p.sparseEnabled || !selection.mvValid || !snapshot.sparseCount || snapshot.sparseCount > maxSparse) return;
++        auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
++        const auto index = snapshot.entry.frame % slots;
++        if (p.udp->copySparse(index, snapshot, cells)) p.stageSparse(parity, cells);
++    };
+     if (current || !thumbnail || !thumbnail->valid) {
+         if (current && p.sync.previous.valid) {
+             p.sync.reset();
+@@ -1111,7 +1227,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+             payload = base + sizeof(e);
+         }
+         Selection result;
+-        const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
++        const bool matchingMarker = validEntry(e,now,bool(p.udp)) && e.stream == current.stream && e.frame == current.frame;
+         if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
+             e.previous == previous.frame &&
+             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
+@@ -1127,6 +1243,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+                 }
+                 const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
+                 result = p.stage(e, payload, parity, bad);
++                stageSparse(udpSnapshot, result);
+                 if (!p.udp && estimateFgCameraMotion && result.mvValid)
+                     std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
+             }
+@@ -1170,6 +1287,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+ 
+     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
+     if (p.sync.depthOnly) result.mvValid = false;
++    stageSparse(candidate->udpSnapshot, result);
+     if (!result.mvValid) ++p.sync.stats.mvFallback;
+     if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
+         !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
+@@ -1199,6 +1317,7 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+     const bool hasColor = inputs.current && inputs.previous;
+     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
+                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
++    if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
+     if (active != Mode::Raw && hasColor && camera && camera->valid) {
+         for (unsigned row = 0; row < 3; ++row) {
+             std::copy_n(camera->rot[row],3,c.camRows[row]);
+@@ -1209,7 +1328,12 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+         c.useCamCandidate = 1;
+     }
+     list->SetComputeRoot32BitConstants(0,sizeof(c)/sizeof(uint32_t),&c,0);
+-    list->SetComputeRootShaderResourceView(1,upload[parity]->GetGPUVirtualAddress());
++    const auto uploadAddress = upload[parity]->GetGPUVirtualAddress();
++    list->SetComputeRootShaderResourceView(1,uploadAddress);
++    if (active != Mode::Raw) {
++        list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
++        list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
++    }
+     auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
+     gpu.ptr += out.descriptorBase*descriptorSize;
+     list->SetComputeRootDescriptorTable(2,gpu);
+diff --git a/src/pipeline/AuxLumaFingerprint.h b/src/pipeline/AuxLumaFingerprint.h
+new file mode 100644
+index 0000000..c42ffc1
+--- /dev/null
++++ b/src/pipeline/AuxLumaFingerprint.h
+@@ -0,0 +1,91 @@
++#pragma once
++
++#include "veyra/pipeline/AuxGuidance.h"
++#include <array>
++#include <cmath>
++#include <emmintrin.h>
++
++namespace veyra::pipeline::aux {
++
++constexpr unsigned fpW = 16, fpH = 9;
++static_assert(LumaFingerprint{}.size() == fpW * fpH);
++static_assert(kThumbW == fpW * 10 && kThumbH == fpH * 10);
++
++inline LumaFingerprint boxLumaFingerprint(const LumaThumb& thumb) {
++    LumaFingerprint result;
++    const auto zero = _mm_setzero_si128();
++    for (unsigned by = 0; by < fpH; ++by) {
++        const auto* row = thumb.y + by * 10 * kThumbW;
++        std::array<uint16_t,kThumbW> columns;
++        // Accumulate the ten rows into 16-bit column sums before reducing
++        // the ten columns per box. A column is at most 2550.
++        for (unsigned x = 0; x < kThumbW; x += 16) {
++            auto lo = zero, hi = zero;
++            for (unsigned y = 0; y < 10; ++y) {
++                const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + y*kThumbW + x));
++                lo = _mm_add_epi16(lo,_mm_unpacklo_epi8(v,zero));
++                hi = _mm_add_epi16(hi,_mm_unpackhi_epi8(v,zero));
++            }
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(columns.data()+x),lo);
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(columns.data()+x+8),hi);
++        }
++        for (unsigned bx = 0; bx < fpW; ++bx) {
++            unsigned sum = 0;
++            for (unsigned x = 0; x < 10; ++x) sum += columns[bx*10 + x];
++            result[by*fpW + bx] = uint8_t((sum + 50) / 100);
++        }
++    }
++    return result;
++}
++
++constexpr auto fingerprintSample = [] {
++    std::array<unsigned,fpW*fpH - 3*(5+4)> samples;
++    unsigned i = 0;
++    for (unsigned y = 0; y < fpH; ++y)
++        for (unsigned x = 0; x < fpW; ++x)
++            if (y < 6 || (x >= 5 && x < 12)) samples[i++] = y*fpW + x;
++    return samples;
++}();
++
++struct RankedFingerprint {
++    std::array<int16_t,fingerprintSample.size()> ranks;
++    int32_t norm = 0;
++};
++
++inline RankedFingerprint rankFingerprint(const LumaFingerprint& fingerprint) {
++    std::array<unsigned,256> bins{};
++    for (auto i : fingerprintSample) ++bins[fingerprint[i]];
++
++    // Twice the average zero-based rank for ties. The mean doubled rank
++    // is N-1 even with ties, so center it without floating-point rounding.
++    constexpr unsigned count = unsigned(fingerprintSample.size());
++    std::array<int16_t,256> midRanks;
++    unsigned below = 0, low = 0, high = 0;
++    for (unsigned i = 0; i < bins.size(); ++i) {
++        const unsigned through = below + bins[i];
++        midRanks[i] = int16_t(int(below + through) - int(count));
++        if (below <= count/10 && through > count/10) low = i;
++        if (below <= 9*count/10 && through > 9*count/10) high = i;
++        below = through;
++    }
++    RankedFingerprint ranked{};
++    // A percentile span suppresses near-solid frames and isolated bright
++    // graphics without treating quantization ties as evidence of motion.
++    if (high - low < 4) return ranked;
++    for (unsigned i = 0; i < count; ++i) {
++        const auto rank = midRanks[fingerprint[fingerprintSample[i]]];
++        ranked.ranks[i] = rank;
++        ranked.norm += int32_t(rank) * rank;
++    }
++    return ranked;
++}
++
++inline float rankZncc(const RankedFingerprint& a, const RankedFingerprint& b) {
++    if (!a.norm || !b.norm) return -2.f;
++    int32_t product = 0;
++    for (unsigned i = 0; i < a.ranks.size(); ++i)
++        product += int32_t(a.ranks[i]) * b.ranks[i];
++    return float(double(product) / std::sqrt(double(a.norm) * b.norm));
++}
++
++} // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/AuxUdpReceiver.cpp b/src/pipeline/AuxUdpReceiver.cpp
+index a25c099..7c68a29 100644
+--- a/src/pipeline/AuxUdpReceiver.cpp
++++ b/src/pipeline/AuxUdpReceiver.cpp
+@@ -24,7 +24,7 @@ namespace veyra::pipeline::aux {
+ namespace {
+ 
+ constexpr unsigned metaBytes = 52, headerBytes = 60, chunkBytes = 1140;
+-constexpr unsigned maxWireBytes = maxPayload + Vga2Decoder::maxStrips * Vga2Decoder::stripHeader;
++constexpr unsigned maxWireBytes = Vga2Decoder::maxVga3Bytes(maxGridW, maxGridH, FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG);
+ constexpr unsigned maxFragments = (maxWireBytes + chunkBytes - 1) / chunkBytes;
+ constexpr uint64_t assemblyUs = 50'000, retiredUs = 250'000, statsUs = 10'000'000;
+ constexpr int receiveBufferBytes = 4 * 1024 * 1024;
+@@ -87,7 +87,8 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
+     version = p[4];
+     if (be16(p + 6) != headerBytes ||
+         !((version == 1 && std::memcmp(p, "VGA1", 4) == 0) ||
+-          (version == 2 && std::memcmp(p, "VGA2", 4) == 0))) return false;
++          (version == 2 && std::memcmp(p, "VGA2", 4) == 0) ||
++          (version == 3 && std::memcmp(p, "VGA3", 4) == 0))) return false;
+ 
+     e = {{'V','G','M','2'}, be32(p + 8), be32(p + 12), be32(p + 16),
+          (uint64_t(be32(p + 20)) << 32) | be32(p + 24),
+@@ -96,8 +97,10 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
+          std::bit_cast<float>(be32(p + 40)), std::bit_cast<float>(be32(p + 44)),
+          0, p[5], 0, 0};
+     wireBytes = be32(p + 48);
++    const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
++        (version == 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
+     if (!e.stream || !e.frame || e.previous != e.frame - 1 || !e.sourceUs ||
+-        (e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) ||
++        (e.flags & ~allowedFlags) ||
+         !e.gridW || e.gridW > std::min<unsigned>(e.renderW, maxGridW) ||
+         !e.gridH || e.gridH > std::min<unsigned>(e.renderH, maxGridH) ||
+         std::max({e.renderW, e.renderH, e.displayW, e.displayH}) > 8192 ||
+@@ -105,9 +108,9 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
+         unsigned(e.renderW) * e.displayH != unsigned(e.renderH) * e.displayW ||
+         !(e.nearM >= .001f && e.nearM <= 10 && e.fovY >= .1f && e.fovY <= 3.1f)) return false;
+     e.bytes = unsigned(e.gridW) * e.gridH * 6;
+-    const unsigned strips = (e.gridH + Vga2Decoder::stripRows - 1) / Vga2Decoder::stripRows;
+-    return version == 1 ? wireBytes == e.bytes :
+-        wireBytes && wireBytes <= e.bytes + strips * Vga2Decoder::stripHeader;
++    if (version == 1) return wireBytes == e.bytes;
++    if (version == 2) return wireBytes && wireBytes <= Vga2Decoder::maxPrimaryBytes(e.gridW, e.gridH);
++    return wireBytes >= vga3HeaderBytes && wireBytes <= Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
+ }
+ 
+ uint64_t frameKey(const Entry& e) {
+@@ -130,6 +133,7 @@ struct Retired {
+ static_assert(std::atomic<uint64_t>::is_always_lock_free);
+ static_assert(std::endian::native == std::endian::little);
+ using EntryWords = std::array<uint64_t, sizeof(Entry) / sizeof(uint64_t)>;
++using FingerprintWords = std::array<uint64_t, sizeof(LumaFingerprint) / sizeof(uint64_t)>;
+ 
+ struct RingSlot {
+     // Atomic words make overlapped snapshots well-defined in C++. The release
+@@ -137,6 +141,9 @@ struct RingSlot {
+     std::atomic<uint64_t> sequence{0};
+     std::array<std::atomic<uint64_t>, EntryWords{}.size()> header{};
+     std::array<std::atomic<uint64_t>, maxPayload / sizeof(uint64_t)> cells{};
++    std::array<std::atomic<uint64_t>, FingerprintWords{}.size()> fingerprint{};
++    std::array<std::atomic<uint64_t>, maxSparse * sizeof(SparseBgCell) / sizeof(uint64_t)> sparse{};
++    std::atomic<unsigned> sparseCount{0};
+     uint32_t stream = 0, frame = 0; // only the producer checks publish order
+ 
+     bool unchanged(uint64_t before) const {
+@@ -145,19 +152,21 @@ struct RingSlot {
+     }
+ };
+ 
+-void storeRaw(RingSlot& slot, std::span<const uint8_t> raw) {
++template<class Storage>
++void storeWords(Storage& storage, std::span<const uint8_t> raw) {
+     for (size_t offset = 0; offset < raw.size(); offset += sizeof(uint64_t)) {
+         uint64_t word = 0;
+         std::memcpy(&word, raw.data() + offset, std::min(sizeof(word), raw.size() - offset));
+-        slot.cells[offset / sizeof(word)].store(word, std::memory_order_relaxed);
++        storage[offset / sizeof(word)].store(word, std::memory_order_relaxed);
+     }
+ }
+ 
+-void storeVga2(RingSlot& slot, const Vga2Decoder& decoder) {
++template<bool ZigZag>
++void storeStrips(RingSlot& slot, const Vga2Decoder& decoder) {
+     size_t wordIndex = 0;
+     uint64_t word = 0;
+     unsigned used = 0;
+-    decoder.writeCells([&](uint64_t cell) {
++    decoder.writeCells<ZigZag>([&](uint64_t cell) {
+         word |= cell << used;
+         used += 48;
+         if (used >= 64) {
+@@ -169,6 +178,14 @@ void storeVga2(RingSlot& slot, const Vga2Decoder& decoder) {
+     if (used) slot.cells[wordIndex].store(word, std::memory_order_relaxed);
+ }
+ 
++template<class Storage>
++void loadWords(const Storage& storage, std::span<uint8_t> bytes) {
++    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint64_t)) {
++        const auto word = storage[offset / sizeof(uint64_t)].load(std::memory_order_relaxed);
++        std::memcpy(bytes.data() + offset, &word, std::min(sizeof(word), bytes.size() - offset));
++    }
++}
++
+ struct Registry {
+     std::mutex mutex;
+     std::condition_variable released;
+@@ -280,15 +297,25 @@ struct AuxUdpReceiver::Impl {
+     void publish(Entry entry, unsigned version, std::span<const uint8_t> wire) {
+         auto& slot = ring[entry.frame % slots];
+         if (slot.stream == entry.stream && entry.frame <= slot.frame) return;
+-        if (version == 2 && !decoder.prepare(wire, entry.gridW, entry.gridH)) {
++        if ((version == 2 && !decoder.prepare(wire, entry.gridW, entry.gridH)) ||
++            (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags))) {
+             decodeErrors.fetch_add(1, std::memory_order_relaxed);
+             return;
+         }
+         const auto sequence = slot.sequence.load(std::memory_order_relaxed);
+         slot.sequence.store(sequence + 1, std::memory_order_relaxed);
+         std::atomic_thread_fence(std::memory_order_release);
+-        if (version == 1) storeRaw(slot, wire);
+-        else storeVga2(slot, decoder);
++        if (version == 1) storeWords(slot.cells, wire);
++        else if (version == 2) storeStrips<false>(slot, decoder);
++        else {
++            storeStrips<true>(slot, decoder);
++            if (entry.flags & FLAG_HAS_LUMA_FP) storeWords(slot.fingerprint, decoder.fingerprint());
++            if (entry.flags & FLAG_HAS_SPARSE_BG) {
++                const auto sparse = decoder.sparse();
++                storeWords(slot.sparse, {reinterpret_cast<const uint8_t*>(sparse.data()), sparse.size_bytes()});
++                slot.sparseCount.store(unsigned(sparse.size()), std::memory_order_relaxed);
++            }
++        }
+         entry.receivedUs = qpcUs();
+         const auto header = std::bit_cast<EntryWords>(entry);
+         for (size_t i = 0; i < header.size(); ++i)
+@@ -486,7 +513,11 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
+     EntryWords header;
+     for (size_t i = 0; i < header.size(); ++i)
+         header[i] = slot.header[i].load(std::memory_order_relaxed);
+-    return slot.unchanged(sequence) ? Snapshot{std::bit_cast<Entry>(header), sequence} : Snapshot{};
++    Snapshot result{std::bit_cast<Entry>(header), sequence};
++    if (result.entry.flags & FLAG_HAS_LUMA_FP) loadWords(slot.fingerprint, result.lumaFp);
++    if (result.entry.flags & FLAG_HAS_SPARSE_BG)
++        result.sparseCount = slot.sparseCount.load(std::memory_order_relaxed);
++    return slot.unchanged(sequence) ? result : Snapshot{};
+ }
+ 
+ bool AuxUdpReceiver::copy(unsigned index, const Snapshot& snapshot, std::span<uint8_t> cells) const {
+@@ -494,10 +525,16 @@ bool AuxUdpReceiver::copy(unsigned index, const Snapshot& snapshot, std::span<ui
+         snapshot.entry.bytes > maxPayload || cells.size() != snapshot.entry.bytes) return false;
+     const auto& slot = impl_->ring[index];
+     if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
+-    for (size_t offset = 0; offset < cells.size(); offset += sizeof(uint64_t)) {
+-        const auto word = slot.cells[offset / sizeof(uint64_t)].load(std::memory_order_relaxed);
+-        std::memcpy(cells.data() + offset, &word, std::min(sizeof(word), cells.size() - offset));
+-    }
++    loadWords(slot.cells, cells);
++    return slot.unchanged(snapshot.sequence);
++}
++
++bool AuxUdpReceiver::copySparse(unsigned index, const Snapshot& snapshot, std::span<SparseBgCell> cells) const {
++    if (index >= slots || !snapshot || (snapshot.sequence & 1) || !(snapshot.entry.flags & FLAG_HAS_SPARSE_BG) ||
++        !snapshot.sparseCount || snapshot.sparseCount > maxSparse || cells.size() != snapshot.sparseCount) return false;
++    const auto& slot = impl_->ring[index];
++    if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
++    loadWords(slot.sparse, {reinterpret_cast<uint8_t*>(cells.data()), cells.size_bytes()});
+     return slot.unchanged(snapshot.sequence);
+ }
+ 
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index cfe8c47..d4a7835 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -6349,11 +6349,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         const auto& sync = auxInput_->syncStats();
+         const char* state = sync.state == aux::SyncState::Search ? "SEARCH" :
+                             sync.state == aux::SyncState::Coast ? "COAST" : "LOCKED";
+-        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={:.1f} learnedLeadMs={:.1f} leadJitterMs={:.1f} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} depthHoldCount={} checked={} clear={} own={} minus2={} minus1={} plus1={} plus2={} mode={}",
++        log::info("aux-sync", std::format("state={} stream={} frame={} leadMs={:.1f} learnedLeadMs={:.1f} leadJitterMs={:.1f} R0={:.5f} rhoE={:.3f} rhoBest={:.3f} slips={} matched={} mvFallback={} depthHoldCount={} checked={} clear={} own={} minus2={} minus1={} plus1={} plus2={} mode={} fpHits={} fpLocked={} fpCorrelation={:.3f}",
+             state, sync.match.stream, sync.match.frame, sync.leadMs, sync.hasLearnedLead ? sync.learnedLeadMs : -1.0,
+             sync.leadJitterMs, sync.r0, sync.rhoExpected, sync.rhoBest, sync.slips, sync.matched, sync.mvFallback,
+             sync.depthHoldCount, sync.checked, sync.clear, sync.own, sync.minus2, sync.minus1, sync.plus1, sync.plus2,
+-            aux::modeName(auxInput_->configuredMode())));
++            aux::modeName(auxInput_->configuredMode()), sync.fpHits, sync.fpLocked, sync.fpCorrelation));
+     }
+     if (auxSel.cut) log::info("aux-sync", std::format("cut frame={} seed=1", sourceFrameId));
+     const bool guidanceChanged = previousAuxDepth_ != useExternalDepth;
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.cpp b/src/pipeline/aux_codec/Vga2Decoder.cpp
+index b89cd1f..8db5974 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.cpp
++++ b/src/pipeline/aux_codec/Vga2Decoder.cpp
+@@ -2,10 +2,15 @@
+ #include "lz4.h"
+ 
+ #include <algorithm>
++#include <bit>
+ 
+ namespace veyra::pipeline::aux {
+ namespace {
+ 
++uint16_t readBe16(const uint8_t* p) {
++    return uint16_t((unsigned(p[0]) << 8) | p[1]);
++}
++
+ uint32_t readBe32(const uint8_t* p) {
+     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+            (uint32_t(p[2]) << 8) | p[3];
+@@ -80,4 +85,54 @@ bool Vga2Decoder::prepare(std::span<const uint8_t> wire, unsigned width, unsigne
+     return wire.empty();
+ }
+ 
++bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
++    if (wire.size() < vga3HeaderBytes) return false;
++    const unsigned subFlags = readBe16(wire.data());
++    const unsigned count = readBe16(wire.data() + 2);
++    const unsigned primaryBytes = readBe32(wire.data() + 4);
++    const bool hasLuma = (flags & FLAG_HAS_LUMA_FP) != 0;
++    const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
++    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u)) ||
++        count > std::min(maxSparse, width * height) || hasSparse != (count != 0)) return false;
++
++    wire = wire.subspan(vga3HeaderBytes);
++    const unsigned lumaBytes = hasLuma ? unsigned(fingerprint_.size()) : 0u;
++    if (wire.size() < lumaBytes || primaryBytes > wire.size() - lumaBytes ||
++        primaryBytes > maxPrimaryBytes(width, height)) return false;
++    if (hasLuma) std::copy_n(wire.data(), lumaBytes, fingerprint_.data());
++    wire = wire.subspan(lumaBytes);
++    if (!prepare(wire.first(primaryBytes), width, height)) return false;
++    wire = wire.subspan(primaryBytes);
++    sparseCount_ = 0;
++    if (!hasSparse) return wire.empty();
++    if (wire.size() < stripHeader) return false;
++
++    const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
++    wire = wire.subspan(stripHeader);
++    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) ||
++        wire.size() != (comp ? comp : raw)) return false;
++    const auto* planes = wire.data();
++    if (comp) {
++        if (!validLz4Block(planes, comp, raw) ||
++            LZ4_decompress_safe(reinterpret_cast<const char*>(planes), reinterpret_cast<char*>(sparsePlanes_.data()),
++                                int(comp), int(raw)) != int(raw)) return false;
++        planes = sparsePlanes_.data();
++    }
++
++    unsigned index = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        const auto field = [&](unsigned plane) {
++            return uint16_t(unsigned(planes[plane * count + i]) |
++                            (unsigned(planes[(plane + 1) * count + i]) << 8));
++        };
++        const unsigned delta = field(0);
++        const uint8_t mask = planes[8 * count + i];
++        index += delta;
++        if ((i && !delta) || index >= width * height || (mask & 0xf0)) return false;
++        sparse_[i] = {index, std::bit_cast<int16_t>(field(2)), std::bit_cast<int16_t>(field(4)), field(6), mask};
++    }
++    sparseCount_ = count;
++    return true;
++}
++
+ } // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.h b/src/pipeline/aux_codec/Vga2Decoder.h
+index 3843c7d..f0f591a 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.h
++++ b/src/pipeline/aux_codec/Vga2Decoder.h
+@@ -3,11 +3,15 @@
+ // Adapted from ps5-pc-mvfg's pc-bridge/vga2_decode.c (GPL-3.0).
+ #include "veyra/pipeline/AuxGuidance.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <span>
+ 
+ namespace veyra::pipeline::aux {
+ 
++constexpr unsigned vga3HeaderBytes = 8, sparseWireCellBytes = 9;
++constexpr unsigned lz4Bound(unsigned bytes) { return bytes + bytes / 255 + 16; }
++
+ class Vga2Decoder {
+ public:
+     static constexpr unsigned stripRows = 32, stripHeader = 8;
+@@ -16,8 +20,21 @@ public:
+     // Validate/decompress every strip before changing a published slot. The
+     // scratch data is in XOR planes; writeCells reconstructs directly into its sink.
+     bool prepare(std::span<const uint8_t> wire, unsigned width, unsigned height);
++    bool prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags);
++    const LumaFingerprint& fingerprint() const { return fingerprint_; }
++    std::span<const SparseBgCell> sparse() const { return {sparse_.data(), sparseCount_}; }
++
++    static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
++        return w * h * 6 + ((h + stripRows - 1) / stripRows) * stripHeader;
++    }
++    static constexpr unsigned maxVga3Bytes(unsigned w, unsigned h, unsigned flags) {
++        const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytes;
++        return vga3HeaderBytes + maxPrimaryBytes(w, h) +
++            ((flags & FLAG_HAS_LUMA_FP) ? unsigned(LumaFingerprint{}.size()) : 0) +
++            ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0);
++    }
+ 
+-    template<class StoreCell>
++    template<bool ZigZag = false, class StoreCell>
+     void writeCells(StoreCell&& storeCell) const {
+         for (unsigned i = 0; i < count_; ++i) {
+             const auto [data, rows] = strips_[i];
+@@ -31,7 +48,16 @@ public:
+                     uint64_t delta = 0;
+                     for (unsigned b = 0; b < planes.size(); ++b)
+                         delta |= uint64_t(*planes[b]++) << (8 * b);
+-                    storeCell(previous ^= delta);
++                    if constexpr (ZigZag) {
++                        uint64_t next = 0;
++                        for (unsigned bit = 0; bit < 48; bit += 16) {
++                            const auto code = uint16_t(delta >> bit);
++                            const auto step = uint16_t((code >> 1) ^ uint16_t(0u - (code & 1u)));
++                            next |= uint64_t(uint16_t((previous >> bit) + step)) << bit;
++                        }
++                        previous = next;
++                    } else previous ^= delta;
++                    storeCell(previous);
+                 }
+             }
+         }
+@@ -41,6 +67,10 @@ private:
+     struct Strip { const uint8_t* data; unsigned rows; };
+     std::array<Strip, maxStrips> strips_;
+     std::array<uint8_t, maxPayload> planes_;
++    LumaFingerprint fingerprint_{};
++    std::array<SparseBgCell, maxSparse> sparse_;
++    std::array<uint8_t, maxSparse * sparseWireCellBytes> sparsePlanes_;
++    unsigned sparseCount_ = 0;
+     unsigned count_ = 0, width_ = 0;
+ };
+ 
+diff --git a/tests/integration/AuxLumaSyncTests.h b/tests/integration/AuxLumaSyncTests.h
+new file mode 100644
+index 0000000..19d129e
+--- /dev/null
++++ b/tests/integration/AuxLumaSyncTests.h
+@@ -0,0 +1,218 @@
++#pragma once
++
++namespace luma_sync_test {
++
++constexpr uint16_t width = 320, height = 180;
++constexpr uint16_t gridW = 16, gridH = 9;
++using aux::LumaFingerprint;
++using aux::SyncState;
++
++enum class Curve { Pq, Filmic, LowContrast };
++
++double sceneLinear(unsigned scene, unsigned tile) {
++    constexpr unsigned strides[] = {47, 59, 73, 97};
++    return 0.03 + 7.0 * ((tile * strides[scene % 4] + 17 * scene) % 149) / 148.0;
++}
++
++uint8_t byteCode(double code) {
++    return uint8_t(std::lround(std::clamp(code,0.0,1.0) * 255));
++}
++
++uint8_t captureCode(double luminance, Curve curve) {
++    if (curve == Curve::LowContrast) return byteCode((204 + luminance) / 255);
++    if (curve == Curve::Filmic)
++        return byteCode((luminance * (2.51 * luminance + .03)) /
++                        (luminance * (2.43 * luminance + .59) + .14));
++    const auto power = std::pow(luminance / 100,2610.0 / 16384);
++    return byteCode(std::pow((3424.0 / 4096 + 2413.0 / 128 * power) /
++                             (1 + 2392.0 / 128 * power),2523.0 / 32));
++}
++
++LumaFingerprint ps5Fingerprint(unsigned scene) {
++    LumaFingerprint fp{};
++    for (unsigned i = 0; i < fp.size(); ++i) {
++        const auto linear = sceneLinear(scene,i);
++        fp[i] = byteCode(linear / (1 + linear));
++    }
++    return fp;
++}
++
++aux::LumaThumb captureThumb(unsigned scene, Curve curve, bool hud = false) {
++    aux::LumaThumb thumb{};
++    thumb.valid = true;
++    for (unsigned y = 0; y < aux::kThumbH; ++y) {
++        for (unsigned x = 0; x < aux::kThumbW; ++x) {
++            const auto tile = (y / 10) * gridW + x / 10;
++            const bool corner = y >= 60 && (x < 50 || x >= 120);
++            thumb.y[y * aux::kThumbW + x] = hud && corner ? uint8_t(tile % 3 ? 5 : 251)
++                : captureCode(sceneLinear(scene,tile),curve);
++        }
++    }
++    return thumb;
++}
++
++struct RankRun {
++    veyra::testing::AuxVga3Fixture wire;
++    aux::Input input;
++    std::array<AuxCell, gridW * gridH> cells;
++    bool ready;
++
++    explicit RankRun(gfx::D3D12DeviceContext& ctx)
++        : ready(wire && input.initialize(ctx.device(),width,height)) {
++        cells.fill(AuxCell{64,0,16384});
++    }
++
++    uint64_t publish(uint32_t frame, const LumaFingerprint& fp, uint32_t flags = 0) {
++        return wire.publish(width,height,gridW,gridH,1,frame,flags,cells,&fp);
++    }
++
++    aux::Selection select(aux::LumaThumb thumb, uint64_t capture, bool reset = false) {
++        thumb.captureUs = capture;
++        return input.select({},width,height,reset,0,&thumb,false);
++    }
++};
++
++} // namespace luma_sync_test
++
++void testLumaFingerprintSync(gfx::D3D12DeviceContext& ctx) {
++    using namespace luma_sync_test;
++    constexpr uint64_t lead = 24'000;
++    const auto scene0 = ps5Fingerprint(0), scene1 = ps5Fingerprint(1);
++    const auto pq = captureThumb(0,Curve::Pq,true);
++    const auto filmic = captureThumb(1,Curve::Filmic,true);
++    veyra::testing::AuxFixtureEnv toggle(L"VEYRA_AUX_LUMA_SYNC");
++    check("luma-sync: default fingerprint mode environment",toggle.set(nullptr));
++    {
++        RankRun run(ctx);
++        check("luma-sync: VGA3 fixture initializes",run.ready);
++        if (run.ready) {
++            (void)run.select(pq,aux::qpcUs(),true);
++            const auto captured = run.publish(10,scene0);
++            const auto first = run.select(pq,captured + lead);
++            const auto stats = run.input.syncStats();
++            std::printf("luma-sync: PQ/Reinhard static HUD rank=%.5f R0=%.5f leadMs=%.1f fpHits=%llu fpLocked=%llu\n",
++                stats.fpCorrelation,stats.r0,stats.leadMs,static_cast<unsigned long long>(stats.fpHits),
++                static_cast<unsigned long long>(stats.fpLocked));
++            check("luma-sync: static PQ with HUD locks on first qualifying capture",captured && first.mvValid &&
++                stats.state == SyncState::Locked && stats.match.frame == 10 && stats.r0 == 0 &&
++                stats.fpCorrelation >= .98f && stats.fpLocked == 1);
++
++            const auto repeat = run.publish(11,scene0);
++            const auto second = run.select(pq,repeat + lead);
++            const auto locked = run.input.syncStats();
++            check("luma-sync: a tied static scene confirms the timing-expected frame",repeat && second.mvValid &&
++                locked.state == SyncState::Locked && locked.match.frame == 11 && locked.fpHits == 2 &&
++                locked.depthHoldCount == 0);
++
++            const auto cutAt = run.publish(12,scene1,aux::FLAG_CUT);
++            const auto cut = run.select(filmic,cutAt + lead);
++            const auto cutState = run.input.syncStats();
++            const auto next = run.publish(13,scene1);
++            const auto recovered = run.select(filmic,next + lead);
++            const auto recoveredState = run.input.syncStats();
++            std::printf("luma-sync: Filmic/Reinhard post-cut HUD rank=%.5f R0=%.5f frame=%u fpLocked=%llu\n",
++                recoveredState.fpCorrelation,recoveredState.r0,recoveredState.match.frame,
++                static_cast<unsigned long long>(recoveredState.fpLocked));
++            check("luma-sync: first static Filmic capture after cut locks on its own side",cutAt && next &&
++                cut.cut && !cut.depthValid && cutState.state == SyncState::Search && recovered.mvValid &&
++                recoveredState.state == SyncState::Locked && recoveredState.match.frame == 13 &&
++                recoveredState.r0 == 0 && recoveredState.fpCorrelation >= .97f && recoveredState.fpLocked == 2);
++        }
++    }
++
++    {
++        RankRun run(ctx);
++        if (run.ready) {
++            const auto taken = run.publish(15,scene0);
++            const auto seed = run.select(pq,taken + lead,true);
++            const auto stats = run.input.syncStats();
++            check("luma-sync: first capture establishes phase with depth only",taken && seed.depthValid &&
++                !seed.mvValid && stats.state == SyncState::Locked && stats.match.frame == 15 && stats.fpLocked == 1);
++        } else check("luma-sync: first-capture fixture initializes",false);
++    }
++    {
++        RankRun run(ctx);
++        if (run.ready) {
++            aux::LumaThumb black{};
++            black.valid = true;
++            (void)run.select(black,aux::qpcUs(),true);
++            const auto taken = run.publish(20,{});
++            const auto result = run.select(black,taken + lead);
++            check("luma-sync: solid black cannot acquire a visual lock",taken && !result.depthValid &&
++                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpHits == 0);
++        } else check("luma-sync: black fixture initializes",false);
++    }
++    {
++        RankRun run(ctx);
++        if (run.ready) {
++            (void)run.select(pq,aux::qpcUs(),true);
++            const auto earlier = run.publish(30,scene0);
++            const auto later = run.publish(31,scene0);
++            const auto tied = run.select(pq,later + lead);
++            check("luma-sync: indistinguishable cold candidates require a unique peak",earlier && later &&
++                !tied.depthValid && run.input.syncStats().state == SyncState::Search &&
++                run.input.syncStats().fpLocked == 0);
++        } else check("luma-sync: ambiguous fixture initializes",false);
++    }
++    {
++        RankRun run(ctx);
++        if (run.ready) {
++            (void)run.select(pq,aux::qpcUs(),true);
++            const auto future = run.publish(40,scene0);
++            const auto result = run.select(pq,future > 0 ? future - 1 : 0);
++            check("luma-sync: cold match requires a nonnegative lead",future && !result.depthValid &&
++                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpLocked == 0);
++        } else check("luma-sync: timing fixture initializes",false);
++    }
++    for (const int offset : {-2,-1,1,2}) {
++        RankRun run(ctx);
++        if (!run.ready) {
++            check("luma-sync: phase fixture initializes",false);
++            continue;
++        }
++        constexpr uint32_t start = 100;
++        const auto sceneFor = [](uint32_t frame) { return unsigned(frame - start + 1); };
++        const auto thumbFor = [&](uint32_t frame) { return captureThumb(sceneFor(frame),Curve::LowContrast); };
++        (void)run.select(thumbFor(start),aux::qpcUs(),true);
++        const auto first = run.publish(start,ps5Fingerprint(sceneFor(start)));
++        bool passed = first && run.select(thumbFor(start),first + lead).mvValid;
++
++        // An unconfirmed capture advances the expected phase without
++        // committing another packet. Build room for a backward correction.
++        for (int gap = 0; gap < -offset; ++gap) {
++            const auto absence = run.select(thumbFor(start + 8 + unsigned(gap)),aux::qpcUs() + lead);
++            passed &= !absence.mvValid;
++        }
++        uint32_t published = start;
++        uint32_t actual = 0;
++        for (unsigned vote = 1; vote <= 3; ++vote) {
++            const auto expected = start + vote + unsigned(std::max(0,-offset));
++            actual = uint32_t(int64_t(expected) + offset);
++            uint64_t latest = 0;
++            while (published < std::max(actual,expected)) {
++                ++published;
++                latest = run.publish(published,ps5Fingerprint(sceneFor(published)));
++                passed &= latest != 0;
++            }
++            const auto result = run.select(thumbFor(actual),latest + lead);
++            passed &= result.mvValid == (vote == 3);
++        }
++        const auto stats = run.input.syncStats();
++        std::printf("luma-sync: phase offset=%+d R0=%.5f frame=%u rank=%.5f slips=%llu fpHits=%llu\n",
++            offset,stats.r0,stats.match.frame,stats.fpCorrelation,static_cast<unsigned long long>(stats.slips),
++            static_cast<unsigned long long>(stats.fpHits));
++        check("luma-sync: three visual wins correct a low-motion phase slip",passed &&
++            stats.state == SyncState::Locked && stats.match.frame == actual && stats.slips == 1 && stats.fpHits == 2);
++    }
++    check("luma-sync: environment override applied",toggle.set(L"0"));
++    {
++        RankRun run(ctx);
++        if (run.ready) {
++            (void)run.select(pq,aux::qpcUs(),true);
++            const auto taken = run.publish(50,scene0);
++            const auto disabled = run.select(pq,taken + lead);
++            check("luma-sync: environment override restores static legacy SEARCH",taken && !disabled.depthValid &&
++                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpHits == 0);
++        } else check("luma-sync: override fixture initializes",false);
++    }
++}
+diff --git a/tests/integration/AuxSparseGpuTests.h b/tests/integration/AuxSparseGpuTests.h
+new file mode 100644
+index 0000000..b757efd
+--- /dev/null
++++ b/tests/integration/AuxSparseGpuTests.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
++    using testing::AuxFixtureEnv;
++    using testing::AuxVga3Fixture;
++    constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
++    constexpr int x0 = 8 * 12, y0 = 4 * 12;
++    constexpr AuxCell nearCell{16,0,24576};
++    constexpr aux::SparseBgCell farCell{4 * gw + 8,128,-32,8192,1};
++    const std::vector<AuxCell> cells(gw * gh, nearCell);
++
++    // The near object covers only the nearest cell's top-left quadrant. All
++    // primary samples report its motion, so the far pair cannot come from a
++    // neighboring primary cell. The far surface shows the alternating stripes.
++    constexpr auto stripe = [](int x) {
++        return (x & 8) ? 0xffccccccu : 0xff333333u;
++    };
++    constexpr auto foreground = [](int x, int y) {
++        return x >= x0 && x < x0 + 6 && y >= y0 && y < y0 + 6;
++    };
++    std::vector<uint32_t> currentPixels(w * h), previousPixels(w * h);
++    for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++            const unsigned i = unsigned(y) * w + unsigned(x);
++            currentPixels[i] = foreground(x,y) ? 0xff2020ddu : stripe(x);
++            previousPixels[i] = foreground(x - 1,y) ? 0xff2020ddu : stripe(x - 8);
++        }
++    }
++    auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,currentPixels);
++    auto previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,previousPixels);
++    const aux::FusionInputs colors{current.Get(),previous.Get(),nullptr};
++    AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
++    AuxVga3Fixture fixture;
++    const bool ready = current && previous && fixture && mode.set(L"hybrid");
++    check("aux-sparse-gpu: isolated VGA3 loopback and color uploads",ready);
++    if (!ready) return;
++
++    struct Readback {
++        std::vector<uint8_t> motion, depth;
++        bool ready = false;
++    };
++    const auto run = [&](uint32_t stream, bool enabled, bool includeSparse, Readback* cleared = nullptr) {
++        Readback result;
++        if (!sparseSetting.set(enabled ? nullptr : L"0")) return result;
++        aux::Input input;
++        if (!input.initialize(ctx.device(),w,h) || !fixture.publish(w,h,gw,gh,stream,1,0,cells)) return result;
++        (void)input.select({stream,1},w,h,true,0,nullptr,false);
++        const auto render = [&](uint32_t frame, std::span<const aux::SparseBgCell> entries) {
++            Readback output;
++            if (!fixture.publish(w,h,gw,gh,stream,frame,0,cells,nullptr,entries) ||
++                !input.select({stream,frame},w,h,false,0,nullptr,false).mvValid) return output;
++            TestCommands commands;
++            if (!commands.begin(ctx) || input.record(commands.list.Get(),0,colors) != aux::Mode::Hybrid ||
++                !commands.submit(ctx)) return output;
++            input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++            output.ready =
++                readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,output.motion,D3D12_RESOURCE_STATE_COMMON) &&
++                readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,output.depth,D3D12_RESOURCE_STATE_COMMON);
++            return output;
++        };
++        result = render(2,includeSparse ? std::span<const aux::SparseBgCell>(&farCell,1) :
++                                       std::span<const aux::SparseBgCell>{});
++        if (result.ready && cleared) *cleared = render(3,{});
++        return result;
++    };
++    Readback cleared;
++    const auto active = run(61,true,true,&cleared);
++    const auto bypass = run(62,false,true);
++    const auto empty = run(63,true,false);
++    check("aux-sparse-gpu: VGA3 A/B frames and same-parity reuse recorded",active.ready && bypass.ready && empty.ready && cleared.ready);
++    if (!active.ready || !bypass.ready || !empty.ready || !cleared.ready) return;
++    check("aux-sparse-gpu: disabled and empty paths are byte-identical",
++          bypass.motion == empty.motion && bypass.depth == empty.depth);
++    check("aux-sparse-gpu: next sparse-less frame clears the reused upload parity",
++          cleared.motion == empty.motion && cleared.depth == empty.depth);
++
++    const auto pixel = [](unsigned x, unsigned y) { return y * w + x; };
++    const auto depthFor = [](uint16_t depth) {
++        return (1000.f / 999.9f) * (1.f - 0.1f * (depth / 65535.f) / 0.05f);
++    };
++    unsigned nearPreserved = 0;
++    for (unsigned y = y0; y < unsigned(y0 + 6); ++y) {
++        for (unsigned x = x0; x < unsigned(x0 + 6); ++x) {
++            const auto i = pixel(x,y);
++            if (halfMotion(active.motion,i) == 1.f && halfMotion(active.motion,i,1) == 0.f &&
++                depthPixel(active.depth,i) == depthPixel(empty.depth,i) &&
++                std::abs(depthPixel(active.depth,i) - depthFor(nearCell.z)) < 0.00001f) ++nearPreserved;
++        }
++    }
++    check("aux-sparse-gpu: near quadrant keeps the exact primary MV/depth",
++          nearPreserved == 36);
++    unsigned recovered = 0, smeared = 0;
++    for (const auto i : {pixel(x0 + 9,y0 + 3),pixel(x0 + 3,y0 + 9),pixel(x0 + 9,y0 + 9)}) {
++        if (halfMotion(active.motion,i) == 8.f && halfMotion(active.motion,i,1) == -2.f &&
++            std::abs(depthPixel(active.depth,i) - depthFor(farCell.depth)) < 0.00001f) ++recovered;
++        if (halfMotion(empty.motion,i) == 1.f && halfMotion(empty.motion,i,1) == 0.f &&
++            std::abs(depthPixel(empty.depth,i) - depthFor(nearCell.z)) < 0.00001f) ++smeared;
++    }
++    std::printf("aux-sparse-gpu: foreground pixels=%u/36 background quadrants=%u/3 baseline foreground smears=%u/3\n",
++        nearPreserved,recovered,smeared);
++    check("aux-sparse-gpu: three far quadrants recover paired far MV/depth",recovered == 3 && smeared == 3);
++}
+diff --git a/tests/integration/AuxUdpTests.cpp b/tests/integration/AuxUdpTests.cpp
+index 78fcab4..a1149d8 100644
+--- a/tests/integration/AuxUdpTests.cpp
++++ b/tests/integration/AuxUdpTests.cpp
+@@ -12,6 +12,8 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <iostream>
+ #include <stdexcept>
+ #include <string>
+@@ -61,7 +63,29 @@ uint32_t crc32(const Bytes& metadata, const Bytes& payload) {
+     return ~crc;
+ }
+ 
+-Bytes packVga2(const Bytes& cells, uint16_t width, uint16_t height, bool compress) {
++uint16_t word(const Bytes& bytes, size_t pos) {
++    return uint16_t(bytes[pos] | (unsigned(bytes[pos + 1]) << 8));
++}
++
++void putLe16(Bytes& bytes, size_t pos, uint16_t value) {
++    bytes[pos] = uint8_t(value);
++    bytes[pos + 1] = uint8_t(value >> 8);
++}
++
++void appendBlock(Bytes& wire, const Bytes& planes, bool compress) {
++    Bytes block(size_t(LZ4_compressBound(int(planes.size()))));
++    const auto size = compress ? LZ4_compress_default(reinterpret_cast<const char*>(planes.data()),
++        reinterpret_cast<char*>(block.data()), int(planes.size()), int(block.size())) : 0;
++    const bool compressed = size > 0 && size_t(size) < planes.size();
++    const auto start = wire.size();
++    wire.resize(start + 8);
++    putBe(wire, start, uint32_t(planes.size()));
++    putBe(wire, start + 4, compressed ? uint32_t(size) : 0u);
++    if (compressed) wire.insert(wire.end(), block.begin(), block.begin() + size);
++    else wire.insert(wire.end(), planes.begin(), planes.end());
++}
++
++Bytes packPrimary(const Bytes& cells, uint16_t width, uint16_t height, bool compress, bool zigzag = false) {
+     Bytes wire;
+     for (unsigned y = 0; y < height; y += 32) {
+         const unsigned rows = std::min(32u, unsigned(height) - y);
+@@ -69,19 +93,46 @@ Bytes packVga2(const Bytes& cells, uint16_t width, uint16_t height, bool compres
+         Bytes planes(count * 6);
+         for (unsigned i = 0; i < count; ++i) {
+             const auto pos = (y * width + i) * 6;
+-            for (unsigned b = 0; b < 6; ++b)
+-                planes[b * count + i] = uint8_t(cells[pos + b] ^ (i % width ? cells[pos + b - 6] : 0));
++            for (unsigned b = 0; b < 6; b += 2) {
++                const auto previous = i % width ? word(cells, pos + b - 6) : uint16_t{0};
++                const auto current = word(cells, pos + b);
++                const auto delta = uint16_t(current - previous);
++                const auto code = zigzag ? uint16_t((unsigned(delta) << 1) ^ (delta >= 32768 ? 65535u : 0u)) :
++                    uint16_t(current ^ previous);
++                planes[b * count + i] = uint8_t(code);
++                planes[(b + 1) * count + i] = uint8_t(code >> 8);
++            }
+         }
+-        Bytes block(size_t(LZ4_compressBound(int(planes.size()))));
+-        const auto size = compress ? LZ4_compress_default(reinterpret_cast<const char*>(planes.data()),
+-            reinterpret_cast<char*>(block.data()), int(planes.size()), int(block.size())) : 0;
+-        const bool compressed = size > 0 && size_t(size) < planes.size();
+-        const auto start = wire.size();
+-        wire.resize(start + 8);
+-        putBe(wire, start, uint32_t(planes.size()));
+-        putBe(wire, start + 4, compressed ? uint32_t(size) : 0u);
+-        if (compressed) wire.insert(wire.end(), block.begin(), block.begin() + size);
+-        else wire.insert(wire.end(), planes.begin(), planes.end());
++        appendBlock(wire, planes, compress);
++    }
++    return wire;
++}
++
++Bytes makeVga3(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFingerprint* fp,
++               std::span<const aux::SparseBgCell> sparse, bool compress = true) {
++    const auto primary = packPrimary(cells, w, h, compress, true);
++    Bytes wire(8);
++    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4)));
++    putBe(wire, 2, uint16_t(sparse.size()));
++    putBe(wire, 4, uint32_t(primary.size()));
++    if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
++    wire.insert(wire.end(), primary.begin(), primary.end());
++    if (!sparse.empty()) {
++        const size_t count = sparse.size();
++        Bytes planes(count * 9);
++        unsigned previous = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const auto& cell = sparse[i];
++            const std::array<uint16_t, 4> fields{uint16_t(cell.index - previous),
++                                               uint16_t(cell.x), uint16_t(cell.y), cell.depth};
++            for (size_t f = 0; f < fields.size(); ++f) {
++                planes[2 * f * count + i] = uint8_t(fields[f]);
++                planes[(2 * f + 1) * count + i] = uint8_t(fields[f] >> 8);
++            }
++            planes[8 * count + i] = cell.quadMask;
++            previous = cell.index;
++        }
++        appendBlock(wire, planes, compress);
+     }
+     return wire;
+ }
+@@ -89,7 +140,8 @@ Bytes packVga2(const Bytes& cells, uint16_t width, uint16_t height, bool compres
+ Packets makePackets(const Bytes& wire, uint32_t frame, uint16_t width, uint16_t height,
+                     unsigned version = 1, uint32_t stream = 11, uint8_t flags = 0) {
+     Bytes meta(52);
+-    std::memcpy(meta.data(), version == 1 ? "VGA1" : "VGA2", 4);
++    std::memcpy(meta.data(), "VGA", 3);
++    meta[3] = uint8_t('0' + version);
+     meta[4] = uint8_t(version);
+     meta[5] = flags;
+     putBe(meta, 6, uint16_t(headerSize));
+@@ -198,7 +250,7 @@ void protocol() {
+     require(receiver->stats().completedFrames == 1, "replay and duplicate are idempotent");
+ 
+     for (unsigned versionCase = 0; versionCase < 2; ++versionCase) {
+-        const auto wire = packVga2(cells, w, h, versionCase != 0);
++        const auto wire = packPrimary(cells, w, h, versionCase != 0);
+         require((wire.size() < cells.size()) == (versionCase != 0), "raw and compressed VGA2 fixture");
+         const uint32_t frame = 2 + versionCase;
+         const auto flags = uint8_t(aux::FLAG_CUT | aux::FLAG_MV_INVALID);
+@@ -247,7 +299,7 @@ void protocol() {
+     sender.send(invalid);
+     require(await([&] { return receiver->stats().droppedFragments == 9; }), "conflicts and invalid packets");
+ 
+-    auto corrupt = packVga2(cells, w, h, true);
++    auto corrupt = packPrimary(cells, w, h, true);
+     corrupt.push_back(0); // correct outer CRC, invalid trailing strip data
+     sender.send(makePackets(corrupt, 3 + aux::slots, w, h, 2));
+     require(await([&] { return receiver->stats().decodeErrors == 1; }), "invalid VGA2 payload");
+@@ -262,6 +314,135 @@ void protocol() {
+     std::cout << "PASS VGA1/VGA2 parity, ordering, duplication, conflict, CRC, validation and peer filter\n";
+ }
+ 
++void verifyVga3(const aux::AuxUdpReceiver& receiver, uint32_t frame, const Bytes& expected,
++                const aux::LumaFingerprint* fp, std::span<const aux::SparseBgCell> sparse) {
++    const auto s = received(receiver, frame);
++    const auto index = frame % aux::slots;
++    require(bool(s.entry.flags & aux::FLAG_HAS_LUMA_FP) == bool(fp) &&
++            bool(s.entry.flags & aux::FLAG_HAS_SPARSE_BG) == !sparse.empty() &&
++            s.sparseCount == sparse.size() && (!fp || *fp == s.lumaFp), "VGA3 fingerprint and sparse metadata");
++    Bytes cells(expected.size());
++    require(receiver.copy(index, s, cells) && cells == expected, "VGA3 ZigZag grid parity");
++    if (!sparse.empty()) {
++        std::vector<aux::SparseBgCell> copied(sparse.size());
++        require(receiver.copySparse(index, s, copied) &&
++                !std::memcmp(copied.data(), sparse.data(), sparse.size_bytes()), "VGA3 sparse planar parity");
++    }
++}
++
++void vga3Protocol() {
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
++    Bytes exhaustive(aux::maxPayload);
++    for (unsigned row = 0; row < h; ++row) {
++        std::array<uint16_t, 3> previous{};
++        for (unsigned col = 0; col < w; ++col) {
++            const size_t cell = row * w + col;
++            for (unsigned ch = 0; ch < previous.size(); ++ch) {
++                previous[ch] = uint16_t(previous[ch] + uint16_t(cell * 3 + ch));
++                putLe16(exhaustive, cell * 6 + ch * 2, previous[ch]);
++            }
++        }
++    }
++    const auto allDeltas = makeVga3(exhaustive, w, h, nullptr, {});
++    sender.send(makePackets(allDeltas, 1, w, h, 3));
++    verifyVga3(*receiver, 1, exhaustive, nullptr, {});
++    std::cout << "PASS VGA3 ZigZag all 65536 wrapped numeric deltas\n";
++
++    aux::LumaFingerprint fp;
++    for (unsigned i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i * 31);
++    const Bytes primary(aux::maxPayload, 47);
++    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
++    for (unsigned i = 0; i < sparse.size(); ++i)
++        sparse[i] = {i * 13, int16_t(i - 2048u), int16_t(8000 - int(i)), uint16_t(i * 11),
++                     uint8_t(i & 15)};
++    uint32_t frame = 2;
++    for (unsigned count : {0u, 1u, 512u, aux::maxSparse}) {
++        const auto layer = std::span(sparse).first(count);
++        const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | (count ? aux::FLAG_HAS_SPARSE_BG : 0));
++        sender.send(makePackets(makeVga3(primary, w, h, &fp, layer), frame, w, h, 3, 11, flags));
++        verifyVga3(*receiver, frame++, primary, &fp, layer);
++    }
++    std::cout << "PASS VGA3 fingerprint=144 bytes and sparse counts 0,1,512,4096\n";
++
++    const auto malformed = [&](const Bytes& wire, uint8_t flags, uint32_t id) {
++        const auto rejects = [&] {
++            const auto s = receiver->stats();
++            return s.droppedFragments + s.decodeErrors;
++        };
++        const auto before = rejects();
++        sender.send(makePackets(wire, id, w, h, 3, 11, flags));
++        require(await([&] { return rejects() > before || receiver->stats().completedFrames > 5; }) &&
++                receiver->stats().completedFrames == 5, "malformed VGA3 rejected with valid outer CRC");
++    };
++    constexpr uint8_t extras = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG;
++    const auto valid = makeVga3(primary, w, h, &fp, std::span(sparse).first(3), false);
++    const size_t sparseHeader = valid.size() - 27 - 8;
++    Bytes bad = valid;
++    putBe(bad, 2, uint16_t(4097));
++    malformed(bad, extras, frame++);
++    bad = valid;
++    bad[sparseHeader + 8 + 1] = 0;  // delta from cell 0 to cell 13 becomes duplicate cell 0
++    malformed(bad, extras, frame++);
++    bad = valid;
++    bad[sparseHeader + 8] = bad[sparseHeader + 8 + 3] = 255;
++    malformed(bad, extras, frame++);
++    bad = valid;
++    bad.back() = 0x80;
++    malformed(bad, extras, frame++);
++    bad = valid;
++    putBe(bad, sparseHeader, uint32_t(28));
++    malformed(bad, extras, frame++);
++    bad = valid;
++    bad.push_back(0);
++    malformed(bad, extras, frame++);
++    malformed(valid, uint8_t(aux::FLAG_HAS_SPARSE_BG), frame++);
++
++    // Deterministic truncation and invalid primary field variations exercise
++    // every payload stage without assuming arbitrary bit flips are invalid.
++    uint32_t rng = 0x83aa7b19u;
++    for (unsigned i = 0; i < 64; ++i) {
++        rng = rng * 1664525u + 1013904223u;
++        bad = valid;
++        if (i & 1) bad.resize(8 + rng % unsigned(valid.size() - 8));
++        else putBe(bad, 4, 0x80000000u | rng);
++        malformed(bad, extras, frame++);
++    }
++    require(receiver->snapshot(5).entry.frame == 5, "malformed VGA3 never replaces a committed slot");
++    std::cout << "PASS VGA3 malformed/truncated rejection cases=71\n";
++}
++
++Bytes loadFixture(const std::filesystem::path& file) {
++    std::ifstream stream(file, std::ios::binary | std::ios::ate);
++    const auto end = stream.tellg();
++    require(end > 0 && end < 512 * 1024, "invalid PS5 encoder fixture size");
++    Bytes data(static_cast<size_t>(end));
++    stream.seekg(0);
++    require(bool(stream.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))), "read PS5 encoder fixture");
++    return data;
++}
++
++void ps5Fixture(const std::filesystem::path& dir) {
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    const auto wire = loadFixture(dir / "vga3-payload.bin");
++    const auto primary = loadFixture(dir / "vga3-primary.bin");
++    const auto fpBytes = loadFixture(dir / "vga3-fingerprint.bin");
++    const auto sparseBytes = loadFixture(dir / "vga3-sparse.bin");
++    aux::LumaFingerprint fp;
++    require(primary.size() == aux::maxPayload && fpBytes.size() == fp.size() &&
++            sparseBytes.size() % sizeof(aux::SparseBgCell) == 0, "PS5 fixture extents");
++    std::copy(fpBytes.begin(), fpBytes.end(), fp.begin());
++    std::vector<aux::SparseBgCell> sparse(sparseBytes.size() / sizeof(aux::SparseBgCell));
++    std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
++    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, 3, 11,
++                            aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG));
++    verifyVga3(*receiver, 1, primary, &fp, sparse);
++    std::cout << "PASS exact PS5 encoder -> loopback PC decoder bytes=" << wire.size()
++              << " sparse=" << sparse.size() << '\n';
++}
++
+ void assemblyLimits() {
+     auto receiver = listen();
+     Sender sender(receiver->port());
+@@ -385,7 +566,7 @@ void benchmark() {
+     Sender sender(receiver->port());
+     constexpr uint32_t count = 180;
+     const Bytes cells(aux::maxPayload, 0x13);
+-    const auto wire = packVga2(cells, aux::maxGridW, aux::maxGridH, true);
++    const auto wire = packPrimary(cells, aux::maxGridW, aux::maxGridH, true);
+     std::vector<Packets> packets;
+     for (uint32_t i = 1; i <= count; ++i)
+         packets.push_back(makePackets(wire, i, aux::maxGridW, aux::maxGridH, 2));
+@@ -451,7 +632,7 @@ void gpuIntegration() {
+     Bytes cells(w * h * 6);
+     for (size_t i = 0; i < cells.size(); i += cell.size())
+         std::copy(cell.begin(), cell.end(), cells.begin() + i);
+-    const auto wire = packVga2(cells, w, h, true);
++    const auto wire = packPrimary(cells, w, h, true);
+     sender.send(makePackets(wire, 1, w, h, 2));
+     received(*receiver, 1);
+     require(!input->select({11,1}, renderW, renderH, true, 0).depthValid, "first Input seeds history");
+@@ -516,9 +697,14 @@ void gpuIntegration() {
+ 
+ } // namespace
+ 
+-int main() {
++int wmain(int argc, wchar_t** argv) {
+     try {
++        if (argc == 3 && std::wstring_view(argv[1]) == L"--ps5-vga3-fixture") {
++            ps5Fixture(argv[2]);
++            return 0;
++        }
+         protocol();
++        vga3Protocol();
+         assemblyLimits();
+         seqlockStress();
+         registryOverlap();
+diff --git a/tests/integration/AuxVga3Fixture.h b/tests/integration/AuxVga3Fixture.h
+new file mode 100644
+index 0000000..76c3782
+--- /dev/null
++++ b/tests/integration/AuxVga3Fixture.h
+@@ -0,0 +1,209 @@
++#pragma once
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++
++#include "AuxMailbox.h"
++#include "veyra/pipeline/AuxUdpReceiver.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <span>
++#include <thread>
++
++namespace veyra::testing {
++
++class AuxFixtureEnv {
++public:
++    explicit AuxFixtureEnv(const wchar_t* name) : name_(name) {
++        const auto capacity = GetEnvironmentVariableW(name, nullptr, 0);
++        if (capacity) {
++            previous_.resize(capacity);
++            previous_.resize(GetEnvironmentVariableW(name, previous_.data(), capacity));
++        }
++    }
++    AuxFixtureEnv(const AuxFixtureEnv&) = delete;
++    AuxFixtureEnv& operator=(const AuxFixtureEnv&) = delete;
++    ~AuxFixtureEnv() { set(previous_.empty() ? nullptr : previous_.c_str()); }
++
++    bool set(const wchar_t* value) const { return SetEnvironmentVariableW(name_, value) != FALSE; }
++
++private:
++    const wchar_t* name_;
++    std::wstring previous_;
++};
++
++// Send loopback datagrams to the registry-backed AuxUdpReceiver used by Input.
++// Raw strips keep fixture encoding independent of the donor LZ4 implementation.
++class AuxVga3Fixture {
++    using LumaFingerprint = pipeline::aux::LumaFingerprint;
++    using SparseBgCell = pipeline::aux::SparseBgCell;
++    using Bytes = std::vector<uint8_t>;
++
++public:
++    AuxVga3Fixture() {
++        auto probe = pipeline::aux::AuxUdpReceiver::listen(L"127.0.0.1:0", L"127.0.0.1");
++        if (!probe) return;
++        const auto port = probe->port();
++        probe.reset();
++        const std::wstring endpoint = L"127.0.0.1:" + std::to_wstring(port);
++        receiver_ = pipeline::aux::AuxUdpReceiver::acquire(endpoint, L"127.0.0.1");
++        if (!receiver_) return;
++
++        socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++        if (socket_ == INVALID_SOCKET) return;
++        address_.sin_family = AF_INET;
++        address_.sin_addr.S_un.S_addr = htonl(INADDR_LOOPBACK);
++        address_.sin_port = htons(port);
++        ready_ = bind_.set(endpoint.c_str()) && peer_.set(L"127.0.0.1");
++    }
++    AuxVga3Fixture(const AuxVga3Fixture&) = delete;
++    AuxVga3Fixture& operator=(const AuxVga3Fixture&) = delete;
++    ~AuxVga3Fixture() { if (socket_ != INVALID_SOCKET) closesocket(socket_); }
++
++    explicit operator bool() const { return ready_; }
++
++    uint64_t publish(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                     uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
++                     const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
++        if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
++        if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
++        if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
++        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse);
++        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags));
++        for (const auto& packet : packets) {
++            const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
++                0, reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
++            if (sent != int(packet.size())) return 0;
++        }
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
++        while (std::chrono::steady_clock::now() < deadline) {
++            const auto snapshot = receiver_->snapshot(frame % pipeline::aux::slots);
++            if (snapshot && snapshot.entry.stream == stream && snapshot.entry.frame == frame)
++                return snapshot.entry.receivedUs;
++            std::this_thread::yield();
++        }
++        return 0;
++    }
++
++    static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
++                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
++        Bytes wire(8);
++        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u)));
++        putBe(wire, 2, uint16_t(sparse.size()));
++        if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
++        const auto primary = wire.size();
++        for (unsigned top = 0; top < gridH; top += 32) {
++            const auto rows = std::min(32u, unsigned(gridH) - top);
++            const auto count = gridW * rows;
++            const auto start = wire.size();
++            wire.resize(start + 8 + count * 6);
++            putBe(wire, start, uint32_t(count * 6));
++            auto* planes = wire.data() + start + 8;
++            for (unsigned y = 0; y < rows; ++y) {
++                std::array<uint16_t,3> previous{};
++                for (unsigned x = 0; x < gridW; ++x) {
++                    const auto& c = cells[(top + y) * gridW + x];
++                    const std::array<uint16_t,3> current{uint16_t(c.mx), uint16_t(c.my), c.z};
++                    for (unsigned lane = 0; lane < current.size(); ++lane) {
++                        const auto delta = uint16_t(current[lane] - previous[lane]);
++                        const auto value = uint16_t((unsigned(delta) << 1u) ^ (0u - (delta >> 15u)));
++                        putPlanes(planes, count, y * gridW + x, lane, value);
++                    }
++                    previous = current;
++                }
++            }
++        }
++        putBe(wire, 4, uint32_t(wire.size() - primary));
++        if (!sparse.empty()) {
++            const auto start = wire.size();
++            const auto count = sparse.size();
++            wire.resize(start + 8 + count * 9);
++            putBe(wire, start, uint32_t(count * 9));
++            auto* planes = wire.data() + start + 8;
++            uint32_t previous = 0;
++            for (size_t i = 0; i < count; ++i) {
++                const auto& c = sparse[i];
++                putPlanes(planes, count, i, 0, uint16_t(c.index - previous));
++                putPlanes(planes, count, i, 1, uint16_t(c.x));
++                putPlanes(planes, count, i, 2, uint16_t(c.y));
++                putPlanes(planes, count, i, 3, c.depth);
++                planes[8 * count + i] = c.quadMask;
++                previous = c.index;
++            }
++        }
++        return wire;
++    }
++
++    static std::vector<Bytes> makePackets(std::span<const uint8_t> wire, uint16_t renderW,
++                                          uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                                          uint32_t stream, uint32_t frame, uint8_t flags,
++                                          unsigned version = 3) {
++        constexpr size_t metaSize = 52, headerSize = 60, chunkSize = 1140;
++        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3"};
++        Bytes meta(metaSize);
++        std::memcpy(meta.data(), magic[version], 4);
++        meta[4] = uint8_t(version);
++        meta[5] = flags;
++        putBe(meta, 6, uint16_t(headerSize));
++        putBe(meta, 8, stream);
++        putBe(meta, 12, frame);
++        putBe(meta, 16, frame - 1);
++        putBe(meta, 20, frame * 25'000ull);
++        putBe(meta, 28, renderW);
++        putBe(meta, 30, renderH);
++        putBe(meta, 32, renderW);
++        putBe(meta, 34, renderH);
++        putBe(meta, 36, gridW);
++        putBe(meta, 38, gridH);
++        putBe(meta, 40, std::bit_cast<uint32_t>(.05f));
++        putBe(meta, 44, std::bit_cast<uint32_t>(1.15f));
++        putBe(meta, 48, uint32_t(wire.size()));
++        const uint32_t crc = ~crc32(crc32(0xffffffffu, meta), wire);
++        const auto count = uint16_t((wire.size() + chunkSize - 1) / chunkSize);
++        std::vector<Bytes> packets(count);
++        for (uint16_t i = 0; i < count; ++i) {
++            auto& packet = packets[i];
++            packet = meta;
++            packet.resize(headerSize);
++            putBe(packet, 52, crc);
++            putBe(packet, 56, i);
++            putBe(packet, 58, count);
++            const auto offset = size_t(i) * chunkSize;
++            const auto part = wire.subspan(offset, std::min(chunkSize, wire.size() - offset));
++            packet.insert(packet.end(), part.begin(), part.end());
++        }
++        return packets;
++    }
++
++private:
++    template<class UInt>
++    static void putBe(Bytes& wire, size_t offset, UInt value) {
++        for (size_t i = 0; i < sizeof(UInt); ++i)
++            wire[offset + i] = uint8_t(value >> (8 * (sizeof(UInt) - 1 - i)));
++    }
++
++    static void putPlanes(uint8_t* planes, size_t count, size_t i, unsigned lane, uint16_t v) {
++        planes[(lane * 2) * count + i] = uint8_t(v);
++        planes[(lane * 2 + 1) * count + i] = uint8_t(v >> 8u);
++    }
++
++    static uint32_t crc32(uint32_t crc, std::span<const uint8_t> bytes) {
++        for (const auto byte : bytes) {
++            crc ^= byte;
++            for (unsigned bit = 0; bit < 8; ++bit)
++                crc = (crc >> 1u) ^ ((crc & 1u) ? 0xedb88320u : 0u);
++        }
++        return crc;
++    }
++
++    AuxFixtureEnv bind_{L"VEYRA_AUX_UDP_BIND"}, peer_{L"VEYRA_AUX_UDP_PEER"};
++    std::shared_ptr<pipeline::aux::AuxUdpReceiver> receiver_;
++    SOCKET socket_ = INVALID_SOCKET;
++    sockaddr_in address_{};
++    bool ready_ = false;
++};
++
++} // namespace veyra::testing
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 6088ffb..6050676 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -3,6 +3,7 @@
+ // Verifies ZeroGuidanceProvider: textures exist at the working extent, GPU
+ // contents are all zero, metadata (provenance/sequence/epoch/reset flag) is
+ // honest, and the reset boundary flag behaves.
++#include "AuxVga3Fixture.h"
+ #include <cstdio>
+ #include <algorithm>
+ #include <array>
+@@ -1149,6 +1150,8 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
+     checkRim(76,105,farZ,"finite rim uses sub-pixel rigid motion with the supplying background depth");
+ }
+ 
++#include "AuxSparseGpuTests.h"
++
+ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
+     constexpr uint16_t w = 64, h = 32, gw = 8, gh = 4;
+     SetEnvironmentVariableW(L"VEYRA_AUX_MODE",name);
+@@ -1300,6 +1303,8 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+          halfMotion(mv,20) == 4.f && depthPixel(z,20) > .49f);
+ }
+ 
++#include "AuxLumaSyncTests.h"
++
+ } // namespace
+ 
+ int wmain(int argc, wchar_t** argv) {
+@@ -1405,9 +1410,11 @@ int wmain(int argc, wchar_t** argv) {
+     testNoiseAwareSync(ctx);
+     testLagHysteresis(ctx);
+     testLeadPriorAndReplay(ctx);
++    testLumaFingerprintSync(ctx);
+     testAuxNrExtentsAndFence(ctx);
+     testAuxCameraLifecycle(ctx);
+     testAuxFuseCamera(ctx);
++    testAuxSparseBackground(ctx);
+     testAuxNrHud(ctx);
+     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
+     testAuxFuse(ctx,L"native",aux::Mode::Native);
+diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
+index bec1daa..623a346 100644
+--- a/tests/integration/RepairFgTests.cpp
++++ b/tests/integration/RepairFgTests.cpp
+@@ -1,10 +1,10 @@
+ // Synthetic pixels only. Diagnostic readback is intentionally outside all
+ // player/capture/export paths. The actual product EnhanceGraph is under test.
++#include "AuxVga3Fixture.h"
+ #include "veyra/pipeline/EnhanceGraph.h"
+ #include "veyra/gfx/D3D12DeviceContext.h"
+ #include "veyra/gfx/CommandSlotRing.h"
+ #include "veyra/sink/ImageExportSink.h"
+-#include "AuxMailbox.h"
+ #include <cmath>
+ #include <algorithm>
+ #include <memory>
+@@ -20,7 +20,8 @@ extern "C" {
+ namespace {
+ constexpr unsigned auxFallbackFrame = 5;
+ 
+-veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox& mailbox, unsigned frame) {
++veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox* mailbox,
++                                             veyra::testing::AuxVga3Fixture* udp, unsigned frame) {
+     using namespace veyra;
+     constexpr uint16_t width = 1920, height = 1080, gridW = 320, gridH = 180;
+     constexpr unsigned stream = 7;
+@@ -34,7 +35,9 @@ veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox& mailbo
+         }
+     }
+     const uint32_t flags = frame == auxFallbackFrame ? pipeline::aux::FLAG_MV_INVALID : 0;
+-    mailbox.publish(width,height,width,height,gridW,gridH,stream,frame+1,flags,cells);
++    if (udp) {
++        if (!udp->publish(width,height,gridW,gridH,stream,frame+1,flags,cells)) return {};
++    } else mailbox->publish(width,height,width,height,gridW,gridH,stream,frame+1,flags,cells);
+     return {stream,frame+1};
+ }
+ 
+@@ -195,18 +198,26 @@ int wmain(int argc,wchar_t** argv){
+     if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
+     if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
+     if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
+-    const bool protectedAux=mode=="sr3-aux-protected";
++    const bool udpAux=mode=="sr3-aux-protected-vga3";
++    const bool protectedAux=mode=="sr3-aux-protected"||udpAux;
+     const bool lazyAux=mode=="sr3-aux"||protectedAux;
+     const bool srNr3x=mode=="sr3"||lazyAux;
+     if(mode=="sr"||srNr3x){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
+     if(srNr3x)gd.fgMultiplier=3;
+     std::unique_ptr<testing::AuxMailbox> mailbox;
++    std::unique_ptr<testing::AuxVga3Fixture> udpFixture;
+     bool expectLazyNvof=false;
+     if(lazyAux){
+         wchar_t lazySetting[2]{};
+         expectLazyNvof=GetEnvironmentVariableW(L"VEYRA_AUX_LAZY_NVOF",lazySetting,2)!=1||lazySetting[0]!=L'0';
+-        mailbox=std::make_unique<testing::AuxMailbox>(L"lazy-nvof");
+-        gd.auxTestMailbox=mailbox->channel;
++        if (udpAux) {
++            udpFixture=std::make_unique<testing::AuxVga3Fixture>();
++            ok=ok&&bool(*udpFixture);
++        } else {
++            mailbox=std::make_unique<testing::AuxMailbox>(L"lazy-nvof");
++            gd.auxTestMailbox=mailbox->channel;
++            ok=ok&&mailbox->mutex&&mailbox->view;
++        }
+         gd.srMotion=engine::MotionSource::Zero;
+         gd.fgMotion=gd.nrMotion=engine::MotionSource::OpticalFlow;
+         if(protectedAux){
+@@ -217,7 +228,7 @@ int wmain(int argc,wchar_t** argv){
+             gd.exclusion.regions[0]={.74f,.08f,.88f,.20f,false,engine::ExclusionContent::Hud};
+             gd.exclusion.regions[1]={.04f,.04f,.12f,.12f,false,engine::ExclusionContent::FrameGeneration};
+         }
+-        ok=ok&&mailbox->mutex&&mailbox->view&&
++        ok=ok&&
+             SetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",L"1")&&SetEnvironmentVariableW(L"VEYRA_AUX_NR",L"1")&&
+             SetEnvironmentVariableW(L"VEYRA_AUX_MODE",L"hybrid");
+     }
+@@ -275,8 +286,8 @@ int wmain(int argc,wchar_t** argv){
+         const auto fenceBefore=lazyAux?graph.nvofNextOutValue():0;
+         pipeline::EnhanceGraph::FrameOutputs out;
+         if(lazyAux){
+-            const auto marker=publishAuxMotion(*mailbox,i);
+-            ok=graph.process(f,i*20.0,i==0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,marker);
++            const auto marker=publishAuxMotion(mailbox.get(),udpFixture.get(),i);
++            ok=bool(marker)&&graph.process(f,i*20.0,i==0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,marker);
+         }else ok=graph.process(hdrFrame?hdrFrame:f,i*20.0,i==0,out);
+         if(!ok)break;
+         sink::RgbaImage real,g;if(!readImage(ctx,ring,graph.videoFrameResource(out.videoSlot),real)){ok=false;break;}
+diff --git a/tools/aux_guidance/bridge.py b/tools/aux_guidance/bridge.py
+index 00bd100..7c2f483 100644
+--- a/tools/aux_guidance/bridge.py
++++ b/tools/aux_guidance/bridge.py
+@@ -1,4 +1,4 @@
+-"""Veyra VGA1/VGA2 auxiliary frames. Python 3.10+, optional native VGA2 codec."""
++"""Veyra VGA1/VGA2/VGA3 auxiliary frames. Python 3.10+, optional native VGA2 codec."""
+ import argparse
+ import binascii
+ import ctypes
+@@ -12,7 +12,7 @@ import subprocess
+ import tempfile
+ import time
+ import zlib
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ 
+ META = struct.Struct("!4sBBHIIIQ6HffI")
+ PART = struct.Struct("!IHH")
+@@ -30,9 +30,14 @@ CHANNEL = r"Local\VeyraAuxV1"
+ FLAG_CUT = 0x01
+ FLAG_MV_INVALID = 0x02  # Motion only. Forward the depth and original flags.
+ KNOWN_FLAGS = FLAG_CUT | FLAG_MV_INVALID
+-WIRE_MAGIC = {1: b"VGA1", 2: b"VGA2"}
++FLAG_HAS_LUMA_FP = 0x04
++FLAG_HAS_SPARSE_BG = 0x08
++VGA3_FLAGS = KNOWN_FLAGS | FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG
++WIRE_MAGIC = {1: b"VGA1", 2: b"VGA2", 3: b"VGA3"}
+ STRIP = struct.Struct("!II")
+ STRIP_ROWS = 32
++VGA3 = struct.Struct("!HHI")
++FP_BYTES, MAX_SPARSE, SPARSE_CELL_BYTES = 16 * 9, 4096, 9
+ MVEX = struct.Struct("<4sIQ8I4f")
+ assert HEADER == 60 and ENTRY.size == 64
+ 
+@@ -41,6 +46,19 @@ def max_vga2_payload(gw, gh):
+     return gw * gh * CELL.size + STRIP.size * ((gh + STRIP_ROWS - 1) // STRIP_ROWS)
+ 
+ 
++def _lz4_bound(size):
++    return size + size // 255 + 16
++
++
++def max_vga3_payload(gw, gh, flags):
++    size = VGA3.size + max_vga2_payload(gw, gh)
++    if flags & FLAG_HAS_LUMA_FP:
++        size += FP_BYTES
++    if flags & FLAG_HAS_SPARSE_BG:
++        size += STRIP.size + _lz4_bound(min(gw * gh, MAX_SPARSE) * SPARSE_CELL_BYTES)
++    return size
++
++
+ def _load_vga2():
+     if os.name != "nt":
+         return None
+@@ -119,7 +137,7 @@ def _lz4_block(src, expected):
+     raise ValueError("LZ4 output length mismatch")
+ 
+ 
+-def decode_vga2_python(src, gw, gh):
++def decode_vga2_python(src, gw, gh, *, zigzag=False):
+     out = bytearray(_vga2_grid_size(gw, gh))
+     src = memoryview(src)
+     pos = 0
+@@ -135,16 +153,29 @@ def decode_vga2_python(src, gw, gh):
+         block = src[pos:pos + (comp or raw)]
+         planes = _lz4_block(block, raw) if comp else block
+         pos += comp or raw
+-        for b in range(CELL.size):
+-            plane = planes[b*cells:(b+1)*cells]
+-            for row in range(rows):
+-                start = row * gw
+-                dst = ((y + row) * gw) * CELL.size + b
+-                value = 0
+-                for delta in plane[start:start + gw]:
+-                    value ^= delta
+-                    out[dst] = value
+-                    dst += CELL.size
++        if zigzag:
++            for b in range(0, CELL.size, 2):
++                lo = planes[b*cells:(b+1)*cells]
++                hi = planes[(b+1)*cells:(b+2)*cells]
++                for row in range(rows):
++                    dst = ((y + row) * gw) * CELL.size + b
++                    value = 0
++                    for i in range(row * gw, (row + 1) * gw):
++                        code = lo[i] | hi[i] << 8
++                        value = (value + ((code >> 1) ^ -(code & 1))) & 0xffff
++                        out[dst:dst+2] = value.to_bytes(2, "little")
++                        dst += CELL.size
++        else:
++            for b in range(CELL.size):
++                plane = planes[b*cells:(b+1)*cells]
++                for row in range(rows):
++                    start = row * gw
++                    dst = ((y + row) * gw) * CELL.size + b
++                    value = 0
++                    for delta in plane[start:start + gw]:
++                        value ^= delta
++                        out[dst] = value
++                        dst += CELL.size
+     if pos != len(src):
+         raise ValueError("Trailing bytes after VGA2 strips")
+     return out
+@@ -196,6 +227,93 @@ def encode_vga2(src, gw, gh):
+     return wire
+ 
+ 
++def decode_vga3(src, gw, gh, flags):
++    _vga2_grid_size(gw, gh)
++    src = memoryview(src)
++    if len(src) < VGA3.size or flags & ~VGA3_FLAGS:
++        raise ValueError("Invalid VGA3 header")
++    sub, count, primary_bytes = VGA3.unpack_from(src)
++    fp_bytes = FP_BYTES if flags & FLAG_HAS_LUMA_FP else 0
++    has_sparse = bool(flags & FLAG_HAS_SPARSE_BG)
++    if (sub != (1 | (2 if fp_bytes else 0) | (4 if has_sparse else 0))
++            or count > min(MAX_SPARSE, gw * gh) or bool(count) != has_sparse):
++        raise ValueError("Inconsistent VGA3 sections")
++    start = VGA3.size + fp_bytes
++    end = start + primary_bytes
++    if end > len(src) or primary_bytes > max_vga2_payload(gw, gh):
++        raise ValueError("Truncated VGA3 primary grid")
++    fp = bytes(src[VGA3.size:start]) if fp_bytes else None
++    primary = decode_vga2_python(src[start:end], gw, gh, zigzag=True)
++    if not count:
++        if end != len(src):
++            raise ValueError("Trailing VGA3 data")
++        return primary, fp, ()
++    if len(src) - end < STRIP.size:
++        raise ValueError("Truncated VGA3 sparse header")
++    raw, comp = STRIP.unpack_from(src, end)
++    block = src[end + STRIP.size:]
++    if raw != count * SPARSE_CELL_BYTES or comp > _lz4_bound(raw) or len(block) != (comp or raw):
++        raise ValueError("Invalid VGA3 sparse length")
++    planes = _lz4_block(block, raw) if comp else block
++    index, sparse = 0, []
++    for i in range(count):
++        fields = tuple(planes[p*count + i] | planes[(p+1)*count + i] << 8 for p in range(0, 8, 2))
++        delta, x, y, depth = fields
++        index += delta
++        mask = planes[8*count + i]
++        if (i and not delta) or index >= gw * gh or mask & 0xf0:
++            raise ValueError("Invalid VGA3 sparse index or mask")
++        sparse.append((index, x if x < 32768 else x - 65536, y if y < 32768 else y - 65536, depth, mask))
++    return primary, fp, tuple(sparse)
++
++
++def encode_vga3(src, gw, gh, fp=None, sparse=()):
++    if len(src) != _vga2_grid_size(gw, gh) or (fp is not None and len(fp) != FP_BYTES):
++        raise ValueError("Invalid VGA3 primary or fingerprint length")
++    if len(sparse) > min(MAX_SPARSE, gw * gh):
++        raise ValueError("Too many VGA3 sparse entries")
++    primary = bytearray()
++    words = struct.Struct("<3H")
++    for y in range(0, gh, STRIP_ROWS):
++        rows = min(STRIP_ROWS, gh - y)
++        cells = rows * gw
++        planes = bytearray(cells * CELL.size)
++        for row in range(rows):
++            previous = [0, 0, 0]
++            for x in range(gw):
++                current = words.unpack_from(src, ((y+row)*gw+x)*CELL.size)
++                i = row*gw+x
++                for ch in range(3):
++                    delta = (current[ch]-previous[ch]+32768) % 65536 - 32768
++                    code = ((delta << 1) ^ (delta >> 15)) & 0xffff
++                    planes[2*ch*cells+i] = code & 255
++                    planes[(2*ch+1)*cells+i] = code >> 8
++                previous = current
++        primary.extend(STRIP.pack(len(planes), 0))
++        primary.extend(planes)
++
++    sub = 1 | (2 if fp is not None else 0) | (4 if sparse else 0)
++    wire = bytearray(VGA3.pack(sub, len(sparse), len(primary)))
++    wire.extend(fp or b"")
++    wire.extend(primary)
++    if sparse:
++        n = len(sparse)
++        planes = bytearray(n * SPARSE_CELL_BYTES)
++        previous = 0
++        for i, (index, x, y, depth, mask) in enumerate(sparse):
++            if not ((previous + bool(i)) <= index < gw * gh and -32768 <= x <= 32767
++                    and -32768 <= y <= 32767 and 0 <= depth <= 65535 and 0 <= mask <= 15):
++                raise ValueError("Invalid VGA3 sparse entry")
++            for ch, code in enumerate((index - previous, x & 0xffff, y & 0xffff, depth)):
++                planes[2*ch*n+i] = code & 255
++                planes[(2*ch+1)*n+i] = code >> 8
++            planes[8*n+i] = mask
++            previous = index
++        wire.extend(STRIP.pack(len(planes), 0))
++        wire.extend(planes)
++    return wire
++
++
+ @dataclass(frozen=True)
+ class Frame:
+     stream: int
+@@ -213,6 +331,8 @@ class Frame:
+     flags: int = 0
+     version: int = 1
+     wire_size: int | None = field(default=None, compare=False)
++    luma_fp: bytes | None = field(default=None, compare=False)
++    sparse: tuple = field(default=(), compare=False)
+ 
+     @property
+     def size(self):
+@@ -221,7 +341,8 @@ class Frame:
+     def valid(self):
+         return (0 < self.stream <= 0xffffffff and 0 < self.frame <= 0xffffffff
+                 and self.previous == self.frame-1 and 0 < self.source_us < 2**64
+-                and self.flags in range(KNOWN_FLAGS + 1) and self.version in WIRE_MAGIC
++                and self.flags in range((VGA3_FLAGS if self.version == 3 else KNOWN_FLAGS) + 1)
++                and self.version in WIRE_MAGIC
+                 and 0 < self.grid_w <= min(self.render_w, MAX_W)
+                 and 0 < self.grid_h <= min(self.render_h, MAX_H)
+                 and max(self.render_w, self.render_h, self.display_w, self.display_h) <= 8192
+@@ -232,6 +353,8 @@ class Frame:
+     def valid_wire_size(self, size):
+         if self.version == 1:
+             return size == self.size
++        if self.version == 3:
++            return size is not None and VGA3.size <= size <= max_vga3_payload(self.grid_w, self.grid_h, self.flags)
+         return size is not None and 0 < size <= max_vga2_payload(self.grid_w, self.grid_h)
+ 
+     def metadata(self, wire_size=None):
+@@ -251,7 +374,7 @@ class Frame:
+         magic, version, flags, header, *values, size = META.unpack_from(data)
+         if header != HEADER or WIRE_MAGIC.get(version) != magic:
+             raise ValueError("Unknown wire layout")
+-        frame = cls(*values, flags, version, size if version == 2 else None)
++        frame = cls(*values, flags, version, size if version != 1 else None)
+         if not frame.valid() or not frame.valid_wire_size(size):
+             raise ValueError("Inconsistent metadata")
+         return frame
+@@ -262,6 +385,11 @@ def packets(frame, payload):
+         raise ValueError("Grid length mismatch")
+     if frame.version == 2:
+         payload = encode_vga2(payload, frame.grid_w, frame.grid_h)
++    elif frame.version == 3:
++        if (bool(frame.flags & FLAG_HAS_LUMA_FP) != (frame.luma_fp is not None)
++                or bool(frame.flags & FLAG_HAS_SPARSE_BG) != bool(frame.sparse)):
++            raise ValueError("VGA3 flags do not match side data")
++        payload = encode_vga3(payload, frame.grid_w, frame.grid_h, frame.luma_fp, frame.sparse)
+     meta = frame.metadata(len(payload))
+     crc = zlib.crc32(payload, zlib.crc32(meta))
+     count = (len(payload) + CHUNK-1)//CHUNK
+@@ -275,7 +403,7 @@ class Assembler:
+         self.finished = {}
+         self.rejected = 0
+         self.expired = 0
+-        self.vga1 = self.vga2 = self.wire_bytes = self.decode_ns = 0
++        self.vga1 = self.vga2 = self.vga3 = self.wire_bytes = self.decode_ns = 0
+ 
+     def retire(self, key, now):
+         self.finished[key] = now
+@@ -337,15 +465,22 @@ class Assembler:
+         if zlib.crc32(buf,zlib.crc32(meta)) != crc:
+             self.rejected += 1
+             return None
+-        if frame.version == 2:
++        if frame.version != 1:
+             started = time.perf_counter_ns()
+             try:
+-                buf = decode_vga2(buf, frame.grid_w, frame.grid_h)
++                if frame.version == 2:
++                    buf = decode_vga2(buf, frame.grid_w, frame.grid_h)
++                else:
++                    buf, fp, sparse = decode_vga3(buf, frame.grid_w, frame.grid_h, frame.flags)
++                    frame = replace(frame, luma_fp=fp, sparse=sparse)
+             except ValueError:
+                 self.rejected += 1
+                 return None
+             self.decode_ns += time.perf_counter_ns() - started
+-            self.vga2 += 1
++            if frame.version == 2:
++                self.vga2 += 1
++            else:
++                self.vga3 += 1
+         else:
+             self.vga1 += 1
+         self.wire_bytes += wire_size + count * HEADER
+@@ -393,7 +528,7 @@ class Mailbox:
+         now = self.qpc_us()
+         entry = ENTRY.pack(MAILBOX_MAGIC, f.stream, f.frame, f.previous, f.source_us,
+                            f.render_w,f.render_h,f.display_w,f.display_h,f.grid_w,f.grid_h,
+-                           f.near_m,f.fov_y,now,f.flags,len(data),0)
++                           f.near_m,f.fov_y,now,f.flags & KNOWN_FLAGS,len(data),0)
+         lockstate = self.win.WaitForSingleObject(self.lock, 5)
+         if lockstate not in (0,0x80):
+             self.busy += 1
+@@ -437,6 +572,9 @@ def read_record(path):
+             raise ValueError("Offline record length mismatch")
+         if frame.version == 2:
+             data = decode_vga2(data, frame.grid_w, frame.grid_h)
++        elif frame.version == 3:
++            data, fp, sparse = decode_vga3(data, frame.grid_w, frame.grid_h, frame.flags)
++            frame = replace(frame, luma_fp=fp, sparse=sparse)
+         return frame,data
+ 
+ 
+@@ -547,17 +685,18 @@ def receive(args):
+                     assembler.expire(time.monotonic())
+                 now = time.monotonic()
+                 if interval and now-last >= interval:
+-                    frames = assembler.vga1 + assembler.vga2
++                    compressed = assembler.vga2 + assembler.vga3
++                    frames = assembler.vga1 + compressed
+                     n = frames - last_frames
+-                    n2 = assembler.vga2 - last_vga2
++                    n2 = compressed - last_vga2
+                     avg_wire = (assembler.wire_bytes - last_bytes) / n if n else 0
+                     decode_ms = (assembler.decode_ns - last_decode) / n2 / 1e6 if n2 else 0
+                     print(f"rx_fps={n/(now-last):.2f} published={box.published} "
+-                          f"vga1={assembler.vga1} vga2={assembler.vga2} avg_wire={avg_wire:.0f}B "
++                          f"vga1={assembler.vga1} vga2={assembler.vga2} vga3={assembler.vga3} avg_wire={avg_wire:.0f}B "
+                           f"decode_ms={decode_ms:.3f} busy={box.busy} expired={assembler.expired} "
+                           f"rejected={assembler.rejected} decoder={DECODER}", flush=True)
+                     last = now
+-                    last_frames, last_vga2 = frames, assembler.vga2
++                    last_frames, last_vga2 = frames, compressed
+                     last_bytes, last_decode = assembler.wire_bytes, assembler.decode_ns
+     except KeyboardInterrupt:
+         pass
+diff --git a/tools/aux_guidance/test_bridge.py b/tools/aux_guidance/test_bridge.py
+index 471bf48..913be00 100644
+--- a/tools/aux_guidance/test_bridge.py
++++ b/tools/aux_guidance/test_bridge.py
+@@ -386,5 +386,35 @@ class VGA2Tests(unittest.TestCase):
+                   f"p95={p95:.3f} ms wire={len(wire)} B", flush=True)
+ 
+ 
++class VGA3Tests(unittest.TestCase):
++    def test_vga3_assembly_and_sidecars(self):
++        fingerprint = bytes((i * 13) & 255 for i in range(bridge.FP_BYTES))
++        sparse = ((0, -32768, 32767, 0, 1), (100, 8, -11, 9000, 5))
++        flags = bridge.FLAG_HAS_LUMA_FP | bridge.FLAG_HAS_SPARSE_BG | bridge.FLAG_MV_INVALID
++        frame = replace(F, version=3, flags=flags, luma_fp=fingerprint, sparse=sparse)
++        data = b"".join(CELL.pack(32766 if i & 1 else -32767, i - 64, i * 173)
++                        for i in range(F.grid_w * F.grid_h))
++        fragments = list(packets(frame, data))
++        assembler = Assembler()
++        result = None
++        for packet in reversed(fragments):
++            result = assembler.ingest(packet, 1) or result
++        received, decoded = result
++        self.assertEqual(received.metadata(), frame.metadata(received.wire_size))
++        self.assertEqual(decoded, data)
++        self.assertEqual((received.luma_fp, received.sparse), (fingerprint, sparse))
++        self.assertEqual((assembler.vga1, assembler.vga2, assembler.vga3), (0, 0, 1))
++
++    def test_vga3_rejects_invalid_sections_and_keeps_legacy_flag_validation(self):
++        wire = bridge.encode_vga3(DATA, F.grid_w, F.grid_h, sparse=((1, 0, 0, 2, 4),))
++        for bad in (wire[:-1], wire + b"\0", bytes(wire[:-1]) + b"\x80"):
++            with self.assertRaises(ValueError):
++                bridge.decode_vga3(bad, F.grid_w, F.grid_h, bridge.FLAG_HAS_SPARSE_BG)
++        with self.assertRaises(ValueError):
++            bridge.decode_vga3(wire, F.grid_w, F.grid_h, 0)
++        self.assertFalse(replace(F, flags=bridge.FLAG_HAS_SPARSE_BG).valid())
++        self.assertFalse(replace(F, flags=bridge.FLAG_HAS_LUMA_FP, version=2).valid())
++
++
+ if __name__=="__main__":
+     unittest.main()

@@ -1,0 +1,736 @@
+From a3c33349dd41833ecdf16c77b6523a5981ceb340 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 21:05:49 +0800
+Subject: [PATCH 05/28] Refine capture luma sampling and native guidance sync
+
+(cherry picked from commit 6960bf996e98f6ca1ec3050266a095aa60666ba9)
+(cherry picked from commit 3f5a03c9582f2d847ea4a64b004b89589d75dd96)
+---
+ include/veyra/pipeline/AuxGuidance.h        |   1 +
+ include/veyra/pipeline/CaptureUploadFrame.h |  11 ++
+ src/engine/EngineController.cpp             |  18 ++-
+ src/pipeline/AuxFuse.h                      |   5 +-
+ src/pipeline/AuxGuidance.cpp                | 166 +++++++++++++++-----
+ src/pipeline/EnhanceGraph.cpp               |   7 +-
+ src/source/CaptureCardSource.cpp            |  12 ++
+ src/source/CaptureCompressedDecoder.cpp     |   7 +
+ tests/integration/GuidanceProviderTests.cpp |  89 +++++++++--
+ tools/aux_guidance/pc_check.cpp             |   4 +
+ 10 files changed, 258 insertions(+), 62 deletions(-)
+
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index b1b7d4a..70c2ee4 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -30,6 +30,7 @@ struct LumaThumb {
+     bool valid = false;
+     uint64_t captureMs = 0;
+ };
++bool guidanceEnabled();
+ void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bool p010, LumaThumb& out);
+ 
+ #pragma pack(push, 1)
+diff --git a/include/veyra/pipeline/CaptureUploadFrame.h b/include/veyra/pipeline/CaptureUploadFrame.h
+index f97ca83..02cdb0c 100644
+--- a/include/veyra/pipeline/CaptureUploadFrame.h
++++ b/include/veyra/pipeline/CaptureUploadFrame.h
+@@ -29,6 +29,7 @@
+ //    the frame with a picture number, for the same reason: the engine decides
+ //    on repeats without touching the upload buffer.
+ #include "veyra/pipeline/PictureCompare.h"
++#include "veyra/pipeline/AuxGuidance.h"
+ #include <d3d12.h>
+ #include <wrl/client.h>
+ #include <cstdint>
+@@ -59,6 +60,8 @@ struct CaptureUploadFrame {
+     uint32_t pixelBytes = 1;        // bytes per pixel of plane 0 (NV12 1, P010/YUY2/RGB565 2, BGR24 3)
+     bool direct = false;            // pixels of the current frame are in the upload buffer
+     bool proxyValid = false;
++    aux::Marker auxMarker{};
++    aux::LumaThumb auxLuma;
+     // kProxyWidth x kProxyHeight pixels of plane 0, pixelBytes each, row pitch
+     // proxyPitch(): a tiny frame with the same packing as the real one.
+     uint8_t proxy[kProxyWidth * kProxyHeight * kMaxPixelBytes] = {};
+@@ -93,6 +96,14 @@ inline CaptureUploadFrame* captureUploadFrame(const AVFrame* frame) {
+     return info->magic == CaptureUploadFrame::kMagic ? info : nullptr;
+ }
+ 
++// Frame metadata follows the ref-counted upload slot through the capture queue.
++// Source points to cached luma, in the displayed row order given by stride.
++inline void sampleCaptureAuxLuma(CaptureUploadFrame& frame, const uint8_t* source, int stride, bool p010) {
++    frame.auxLuma.valid = false;
++    frame.auxMarker = aux::readMarker(source,stride,int(frame.width),int(frame.height),p010);
++    if (!frame.auxMarker) aux::extractLumaThumb(source,stride,int(frame.width),int(frame.height),p010,frame.auxLuma);
++}
++
+ // Bytes per plane-0 pixel for a format this header can back; 0 = unsupported.
+ inline uint32_t captureUploadPixelBytes(AVPixelFormat format) {
+     switch (format) {
+diff --git a/src/engine/EngineController.cpp b/src/engine/EngineController.cpp
+index 4226a29..dccd451 100644
+--- a/src/engine/EngineController.cpp
++++ b/src/engine/EngineController.cpp
+@@ -4570,8 +4570,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                 const bool dedupActive=isCapture&&!isImage&&!legacyCadence&&dedupContent(options.settings.content);
+                 pipeline::aux::Marker auxMarker{};
+                 if (isCapture && graph && graph->acceptsAuxGuidance() && frame &&
+-                    (frame->format==AV_PIX_FMT_NV12 || frame->format==AV_PIX_FMT_P010LE))
+-                    auxMarker=pipeline::aux::readMarker(frame->data[0],frame->linesize[0],frame->width,frame->height,frame->format==AV_PIX_FMT_P010LE);
++                    (frame->format==AV_PIX_FMT_NV12 || frame->format==AV_PIX_FMT_P010LE)) {
++                    if (const auto* upload = pipeline::captureUploadFrame(frame)) auxMarker = upload->auxMarker;
++                    else auxMarker=pipeline::aux::readMarker(frame->data[0],frame->linesize[0],frame->width,frame->height,frame->format==AV_PIX_FMT_P010LE);
++                }
+                 const bool captureCadenceRepair=cardTiming&&dedupActive&&contentRate==ContentRate::Auto&&
+                     CaptureHalfRate::supported(activeSource->info().averageFps)&&options.fg&&
+                     !presentSinkFrameGeneration(options.settings.frameGenerationBackend)&&!legacyAutoCaptureTiming&&
+@@ -5624,12 +5626,18 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     };
+                     if(!historyReset)checkpoint();
+                     pipeline::aux::LumaThumb auxThumb;
++                    const pipeline::aux::LumaThumb* captureThumb = nullptr;
+                     if (preblitOrderOk && !injectedReject && isCapture && !rereadCached && graph->acceptsAuxGuidance() && !auxMarker &&
+                         (frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE)) {
+-                        pipeline::aux::extractLumaThumb(frame->data[0], frame->linesize[0], frame->width, frame->height,
+-                                                       frame->format == AV_PIX_FMT_P010LE, auxThumb);
++                        if (const auto* upload = pipeline::captureUploadFrame(frame)) {
++                            if (upload->auxLuma.valid) captureThumb = &upload->auxLuma;
++                        } else {
++                            pipeline::aux::extractLumaThumb(frame->data[0], frame->linesize[0], frame->width, frame->height,
++                                                           frame->format == AV_PIX_FMT_P010LE, auxThumb);
++                            if (auxThumb.valid) captureThumb = &auxThumb;
++                        }
+                     }
+-                    processed=preblitOrderOk&&!injectedReject&&graph->process(frame,pts,historyReset,out,pkt.sequence,&pkt.colorInfo,&pkt.hardwareSurface,comparisonMode_!=0,admitFg,pairFgMultiplier,(paused_||isImage)&&transaction,checkpoint,pkt.doviEl,&pkt.doviP7,isCapture||fileGpuHeadroom,auxMarker,auxThumb.valid?&auxThumb:nullptr);}
++                    processed=preblitOrderOk&&!injectedReject&&graph->process(frame,pts,historyReset,out,pkt.sequence,&pkt.colorInfo,&pkt.hardwareSurface,comparisonMode_!=0,admitFg,pairFgMultiplier,(paused_||isImage)&&transaction,checkpoint,pkt.doviEl,&pkt.doviP7,isCapture||fileGpuHeadroom,auxMarker,captureThumb);}
+                     presenter->endReflex(currentReflexFrame);
+                     if(!preblitOrderOk){status(L"GPU 送显队列等待失败，已停止。详见日志",true);break;}
+                     processSlotWaitMs=ring.cpuWaitMilliseconds()-processWaitMsBase;
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index fde3fde..d43d7e3 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -99,10 +99,11 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+     float still = abs(yCur - previousLuma(p));
+     float warped = abs(yCur - previousLuma(float2(p) + geometric.xy));
+-    bool contradiction = dot(geometric.xy, geometric.xy) > 1.5 * 1.5 &&
++    float motionSq = dot(geometric.xy, geometric.xy);
++    bool contradiction = motionSq > 1.5 * 1.5 &&
+                          still < 0.01 && warped > 4.0 * still + 0.01;
+     float previous = resetHud != 0 ? 0.0 : hudHistory[p];
+-    float age = saturate(previous + (contradiction ? 0.125 : -0.016));
++    float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
+     hudHistory[p] = age;
+     motion[p] = age > 0.5 ? float2(0, 0) : selected.xy;
+     depth[p] = age > 0.5 ? 0.0 : saturate((1000.0 / 999.9) * (1.0 - 0.1 * selected.z / sourceNear));
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 81e6edc..03e4796 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -1,13 +1,16 @@
+ #include "veyra/pipeline/AuxGuidance.h"
++#include "veyra/Log.h"
+ #include "AuxFuse.h"
+ #include <windows.h>
+ #include <d3d12.h>
+ #include <d3dcompiler.h>
++#include <emmintrin.h>
+ #include <wrl/client.h>
+ #include <array>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <format>
+ #include <string>
+ #include <vector>
+ 
+@@ -15,11 +18,11 @@ namespace veyra::pipeline::aux {
+ using Microsoft::WRL::ComPtr;
+ 
+ Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p010) {
+-    if (!luma || width < 192 || height < 8 || stride < (p010 ? 384 : 192)) return {};
++    if (!luma || width < 192 || height < 8 || std::abs(int64_t(stride)) < (p010 ? 384 : 192)) return {};
+     std::array<uint8_t, 12> bytes{};
+     for (unsigned bit = 0; bit < 96; ++bit) {
+         const unsigned x = 4 * (bit % 48) + 2, y = 4 * (bit / 48) + 2;
+-        const auto* row = luma + size_t(y) * stride;
++        const auto* row = luma + ptrdiff_t(y) * stride;
+         unsigned value;
+         if (p010) {
+             uint16_t sample;
+@@ -44,23 +47,64 @@ Marker readMarker(const uint8_t* luma, int stride, int width, int height, bool p
+     return marker ? marker : Marker{};
+ }
+ 
++bool guidanceEnabled() {
++    static const bool enabled = [] {
++        wchar_t value[2]{};
++        return GetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",value,2) == 1 && value[0] == L'1';
++    }();
++    return enabled;
++}
++
++namespace {
++template<bool p010>
++void boxLuma16(const uint8_t* luma, ptrdiff_t stride, uint8_t* out) {
++    constexpr unsigned cellBytes = p010 ? 32 : 16;
++    const auto zero = _mm_setzero_si128();
++    for (unsigned y = 0; y < kThumbH; ++y) {
++        for (unsigned x = 0; x < kThumbW; ++x) {
++            auto sum = zero;
++            const auto* block = luma + ptrdiff_t(16*y)*stride + cellBytes*x;
++            for (unsigned dy = 0; dy < 16; ++dy) {
++                const auto* row = block + ptrdiff_t(dy)*stride;
++                auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row));
++                if constexpr (p010) {
++                    const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row+16));
++                    pixels = _mm_packus_epi16(_mm_srli_epi16(pixels,8),_mm_srli_epi16(right,8));
++                }
++                sum = _mm_add_epi16(sum,_mm_sad_epu8(pixels,zero));
++            }
++            *out++ = uint8_t((_mm_extract_epi16(sum,0) + _mm_extract_epi16(sum,4) + 128) >> 8);
++        }
++    }
++}
++} // namespace
++
+ void extractLumaThumb(const uint8_t* luma, int stride, int width, int height, bool p010, LumaThumb& out) {
+     out.valid = false;
+-    if (!luma || width < int(kThumbW) || height < int(kThumbH) || stride < width ||
+-        (p010 && stride / 2 < width)) return;
+-    // Quarter and three-quarter taps stay inside each source cell. In P010
+-    // the high byte of the little-endian sample is the 8-bit luma code.
+-    std::array<unsigned, kThumbW> left, right;
+     const unsigned pixelBytes = p010 ? 2 : 1, highByte = p010 ? 1 : 0;
+-    for (unsigned x = 0; x < kThumbW; ++x) {
+-        left[x] = unsigned(uint64_t(4*x + 1) * width / (4*kThumbW)) * pixelBytes + highByte;
+-        right[x] = unsigned(uint64_t(4*x + 3) * width / (4*kThumbW)) * pixelBytes + highByte;
+-    }
+-    for (unsigned y = 0; y < kThumbH; ++y) {
+-        const auto* top = luma + (uint64_t(4*y + 1) * height / (4*kThumbH)) * stride;
+-        const auto* bottom = luma + (uint64_t(4*y + 3) * height / (4*kThumbH)) * stride;
+-        for (unsigned x = 0; x < kThumbW; ++x)
+-            out.y[y*kThumbW + x] = uint8_t((top[left[x]] + top[right[x]] + bottom[left[x]] + bottom[right[x]] + 2) / 4);
++    if (!luma || width < int(kThumbW) || height < int(kThumbH) ||
++        std::abs(int64_t(stride)) < int64_t(width)*pixelBytes) return;
++
++    if (width == int(16*kThumbW) && height == int(16*kThumbH)) {
++        if (p010) boxLuma16<true>(luma,stride,out.y);
++        else boxLuma16<false>(luma,stride,out.y);
++    } else {
++        std::array<unsigned, kThumbW + 1> column;
++        for (unsigned x = 0; x <= kThumbW; ++x)
++            column[x] = unsigned(uint64_t(x)*width/kThumbW);
++        for (unsigned y = 0; y < kThumbH; ++y) {
++            const auto top = ptrdiff_t(uint64_t(y)*height/kThumbH);
++            const auto bottom = ptrdiff_t(uint64_t(y+1)*height/kThumbH);
++            for (unsigned x = 0; x < kThumbW; ++x) {
++                uint64_t sum = 0;
++                for (auto row = top; row < bottom; ++row) {
++                    const auto* src = luma + row*stride + highByte;
++                    for (unsigned col = column[x]; col < column[x+1]; ++col) sum += src[col*pixelBytes];
++                }
++                const auto count = uint64_t(bottom-top) * (column[x+1]-column[x]);
++                out.y[y*kThumbW+x] = uint8_t((sum + count/2)/count);
++            }
++        }
+     }
+     out.captureMs = GetTickCount64();
+     out.valid = true;
+@@ -77,7 +121,7 @@ const char* modeName(Mode mode) {
+ namespace {
+ constexpr unsigned mvHoldPairs = 10;
+ constexpr float staticResidual = 0.004f;
+-constexpr float searchThreshold = 0.75f, lockThreshold = 0.78f, slipMargin = 0.15f;
++constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, lockThreshold = 0.78f, slipMargin = 0.15f;
+ 
+ Mode readMode() {
+     wchar_t value[16]{};
+@@ -110,18 +154,21 @@ bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
+     return false;
+ }
+ 
+-bool validEntry(const Entry& e, unsigned width, unsigned height, unsigned workW, unsigned workH, uint64_t now) {
++bool validEntry(const Entry& e, uint64_t now) {
+     return std::memcmp(e.magic,"VGM1",4)==0 && e.stream && e.frame &&
+         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
+         !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) && !e.reserved &&
+-        e.displayW==width && e.displayH==height && e.renderW && e.renderH &&
++        e.displayW && e.displayH && e.renderW && e.renderH &&
+         e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
+         uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
+-        uint64_t(workW)*e.displayH==uint64_t(workH)*e.displayW &&
+         e.bytes==unsigned(e.gridW)*e.gridH*6 && std::isfinite(e.nearM) && e.nearM>=.001f && e.nearM<=10 &&
+         std::isfinite(e.fovY) && e.fovY>=.1f && e.fovY<=3.1f && e.receivedMs<=now && now-e.receivedMs<=maxAgeMs;
+ }
+ 
++bool matchesCapture(const Entry& e, unsigned width, unsigned height, unsigned workW, unsigned workH) {
++    return e.displayW == width && e.displayH == height && uint64_t(workW)*e.displayH == uint64_t(workH)*e.displayW;
++}
++
+ struct Candidate {
+     Entry entry{};
+     uint8_t* payload = nullptr;
+@@ -188,7 +235,7 @@ struct CleanSync {
+     std::vector<uint8_t> data;
+     LumaThumb previous{};
+     SyncStats stats{};
+-    uint32_t stream = 0, cutThrough = 0, searchFrame = 0;
++    uint32_t stream = 0, cutThrough = 0, searchFrame = 0, expectedFrame = 0;
+     unsigned streak = 0, misses = 0;
+     bool cut = false, streamChanged = false;
+ 
+@@ -197,6 +244,7 @@ struct CleanSync {
+         stats.match = {stream, 0};
+         stats.leadMs = 0;
+         searchFrame = streak = misses = 0;
++        expectedFrame = 0;
+     }
+ 
+     void reset() {
+@@ -213,18 +261,25 @@ struct CleanSync {
+ 
+     // Under the mailbox lock, copy only entries that changed. All payload
+     // scans and warps run on private memory after releasing the producer.
+-    void snapshot(const uint8_t* view, unsigned w, unsigned h, unsigned workW, unsigned workH, uint64_t now) {
++    Entry snapshot(const uint8_t* view, unsigned w, unsigned h, unsigned workW, unsigned workH, uint64_t now) {
++        Entry mismatch{};
+         for (unsigned i = 0; i < slots; ++i) {
+             auto& c = candidates[i];
+             const auto* base = view + i*slotBytes;
+             Entry e;
+             std::memcpy(&e, base, sizeof(e));
+-            c.fresh = validEntry(e, w, h, workW, workH, now) && e.frame % slots == i;
++            c.fresh = validEntry(e, now) && e.frame % slots == i;
++            if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
++                c.fresh = false;
++                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedMs >= mismatch.receivedMs))
++                    mismatch = e;
++            }
+             if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
+             c.entry = e;
+             c.sanityKnown = c.sanityRejected = false;
+             std::memcpy(c.payload, base + sizeof(e), e.bytes);
+         }
++        return mismatch;
+     }
+ 
+     Candidate* find(uint32_t frame) {
+@@ -244,6 +299,7 @@ struct CleanSync {
+     void accept(const Candidate& c, const LumaThumb& current, SyncState state) {
+         stats.state = state;
+         stats.match = {stream, c.entry.frame};
++        expectedFrame = c.entry.frame + 1;
+         stats.leadMs = int64_t(current.captureMs) - int64_t(c.entry.receivedMs);
+         ++stats.matched;
+         misses = 0;
+@@ -277,7 +333,7 @@ struct CleanSync {
+ 
+         const bool still = stats.r0 < staticResidual;
+         if (stats.state != SyncState::Search) {
+-            const uint32_t expected = stats.match.frame + 1;
++            const uint32_t expected = expectedFrame;
+             auto* e = find(expected);
+             if (e && (e->entry.flags & FLAG_CUT)) {
+                 cutThrough = expected;
+@@ -285,11 +341,15 @@ struct CleanSync {
+                 search();
+                 return nullptr;
+             }
+-            if (e && (still || e->badMotion())) {
+-                accept(*e, current, still ? SyncState::Coast : SyncState::Locked);
++            if (still) {
++                if (!e || (stats.r0 == 0.f && !e->staticMotion())) return nullptr;
++                accept(*e, current, SyncState::Coast);
++                return e;
++            }
++            if (e && e->badMotion()) {
++                accept(*e, current, SyncState::Locked);
+                 return e;
+             }
+-            if (still) return nullptr;
+ 
+             Candidate* best = nullptr;
+             float bestScore = INFINITY;
+@@ -313,7 +373,12 @@ struct CleanSync {
+                 accept(*best, current, SyncState::Locked);
+                 return best;
+             }
+-            if (++misses < 2) return nullptr;
++            if (++misses == 1) {
++                // The next thumbnail pair uses the next source frame even when
++                // this pair had no usable sideband. Keep the last actual match for logs.
++                ++expectedFrame;
++                return nullptr;
++            }
+             ++stats.slips;
+             search();
+         }
+@@ -328,17 +393,19 @@ struct CleanSync {
+         if (still) return nullptr;
+         Candidate* best = nullptr;
+         float bestScore = INFINITY;
++        float runnerUpScore = INFINITY;
+         for (auto& c : candidates) {
+             const auto& e = c.entry;
+             if (!c.fresh || e.stream != stream || e.frame <= cutThrough || c.badMotion()) continue;
+             const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
+-            if (score < bestScore || (score == bestScore && e.previous == searchFrame && streak != 0)) {
++            if (score < bestScore) {
++                runnerUpScore = bestScore;
+                 bestScore = score;
+                 best = &c;
+-            }
++            } else runnerUpScore = std::min(runnerUpScore,score);
+         }
+         stats.rhoBest = best ? bestScore : -1;
+-        if (!best || bestScore > searchThreshold) {
++        if (!best || bestScore > searchThreshold || runnerUpScore - bestScore < searchMargin) {
+             streak = searchFrame = 0;
+             return nullptr;
+         }
+@@ -393,6 +460,8 @@ struct Input::Impl {
+     Entry meta{};
+     unsigned mvHoldPairsRemaining = 0;
+     CleanSync sync;
++    std::array<unsigned,3> warnedMapping{};
++    std::array<unsigned,5> warnedExtent{};
+     Mode configured = readMode();
+     bool hudReset = true;
+     unsigned descriptorSize = 0;
+@@ -410,7 +479,7 @@ struct Input::Impl {
+         if (mapping) CloseHandle(mapping);
+         if (mutex) CloseHandle(mutex);
+     }
+-    bool connect(ULONGLONG now) {
++    bool connect(ULONGLONG now, unsigned captureW, unsigned captureH, uint32_t stream) {
+         if (view) return true;
+         if (now < retryAt) return false;
+         retryAt = now + 250;
+@@ -419,22 +488,38 @@ struct Input::Impl {
+         if (mutex && mapping) {
+             view = static_cast<const uint8_t*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,slotBytes*slots));
+             if (!view) {
++                const auto error = GetLastError();
+                 // A running Phase 1 sender may still own the smaller mapping.
+                 // Release the handle so its replacement can create 16 slots.
+                 CloseHandle(mapping);
+                 mapping = nullptr;
++                const std::array<unsigned,3> key{stream,captureW,captureH};
++                if (warnedMapping != key) {
++                    warnedMapping = key;
++                    log::warn("aux-sync",std::format("mailbox map failed win32={} stream={} capture={}x{} requiredSlots={}",
++                        error,stream,captureW,captureH,slots));
++                }
+             }
+         }
+         return view != nullptr;
+     }
+ 
+-    bool lockMailbox(uint64_t now) {
+-        if (!connect(now)) return false;
++    bool lockMailbox(uint64_t now, unsigned captureW, unsigned captureH, uint32_t stream) {
++        if (!connect(now,captureW,captureH,stream)) return false;
+         const auto lock = WaitForSingleObject(mutex, 0);
+         if (lock == WAIT_ABANDONED) ReleaseMutex(mutex);
+         return lock == WAIT_OBJECT_0;
+     }
+ 
++    void warnExtent(const Entry& e, unsigned captureW, unsigned captureH) {
++        if (!e.stream || (e.displayW == captureW && e.displayH == captureH)) return;
++        const std::array<unsigned,5> key{e.stream,captureW,captureH,e.displayW,e.displayH};
++        if (warnedExtent == key) return;
++        warnedExtent = key;
++        log::warn("aux-sync",std::format("mailbox capture extent mismatch stream={} wire={}x{} capture={}x{}",
++            e.stream,e.displayW,e.displayH,captureW,captureH));
++    }
++
+     bool canUpload(unsigned parity) const {
+         if (!uploadFence[parity]) return true;
+         const auto completed = uploadFence[parity]->GetCompletedValue();
+@@ -555,26 +640,29 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+             p.hudReset = true;
+         }
+         if (reset || !current || !previous || current.stream != previous.stream ||
+-            current.frame <= previous.frame || !p.canUpload(parity) || !p.lockMailbox(now)) return {};
++            current.frame <= previous.frame || !p.canUpload(parity) || !p.lockMailbox(now,width,height,current.stream)) return {};
+         const auto* base = p.view + (current.frame % slots)*slotBytes;
+         Entry e;
+         std::memcpy(&e, base, sizeof(e));
+         Selection result;
+-        if (validEntry(e, width, height, p.width, p.height, now) && e.stream == current.stream &&
+-            e.frame == current.frame && e.previous == previous.frame && !(e.flags & FLAG_CUT) &&
++        const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
++        if (matchingMarker && matchesCapture(e,width,height,p.width,p.height) &&
++            e.previous == previous.frame && !(e.flags & FLAG_CUT) &&
+             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
+             const auto* payload = base + sizeof(e);
+             const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
+             result = p.stage(e, payload, parity, bad);
+         }
+         ReleaseMutex(p.mutex);
++        if (matchingMarker) p.warnExtent(e,width,height);
+         return result;
+     }
+ 
+     p.sync.prepare();
+-    if (p.lockMailbox(now)) {
+-        p.sync.snapshot(p.view, width, height, p.width, p.height, now);
++    if (p.lockMailbox(now,width,height,p.sync.stream)) {
++        const auto mismatch = p.sync.snapshot(p.view,width,height,p.width,p.height,now);
+         ReleaseMutex(p.mutex);
++        p.warnExtent(mismatch,width,height);
+     } else {
+         for (auto& c : p.sync.candidates) c.fresh = false;
+     }
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 6342199..c96feb2 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -1237,16 +1237,15 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+     }
+     if (!createComputePasses()) return false;
+ 
+-    wchar_t auxOption[2]{};
+     if (fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow() &&
+         (desc_.frameGenerationBackend==engine::FrameGenerationBackend::Fsr ||
+          desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss ||
+          desc_.frameGenerationBackend==engine::FrameGenerationBackend::Anr) &&
+-        GetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",auxOption,2)==1 && auxOption[0]==L'1') {
++        aux::guidanceEnabled()) {
+         auto candidate=std::make_unique<aux::Input>();
+         if (candidate->initialize(context_.device(),workW_,workH_)) {
+             auxInput_=std::move(candidate);
+-            log::info("aux-guidance","ready for marked P010/NV12 capture pairs");
++            log::info("aux-guidance","ready for P010/NV12 capture pairs");
+         } else log::warn("aux-guidance","auxiliary textures unavailable; using configured optical flow");
+     }
+     initialized_ = true;
+@@ -6604,6 +6603,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             continue;
+         }
+         auto* flist=ring_->acquireNext(slot,st); if(!flist)return false;
++        if(sub==1)gpuTimer_.mark(flist,GpuStage::FgBatch);
+         // 边缘神盾: the refined vectors, same current->previous work-pixel units as baseFlow_.
+         if (useExternalDepth && sub == 1) {
+             if (auxMode == aux::Mode::Raw) auxInput_->record(flist, parity);
+@@ -6650,7 +6650,6 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         // image truth; keep this conversion at the consumer, not in shared flow.
+         fe.mvecScaleX=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workW_):1.0f;
+         fe.mvecScaleY=(useExternalMv||haveFlow||desc_.fgMotionProbe)&&desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Anr?-1.0f/static_cast<float>(workH_):1.0f;
+-        if(sub==1)gpuTimer_.mark(flist,GpuStage::FgBatch);
+         const auto timingStage=static_cast<GpuStage>(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage);
+         cpuTrace.mark("fgPrepare");
+         if(previewCheckpoint&&!reset)previewCheckpoint();
+diff --git a/src/source/CaptureCardSource.cpp b/src/source/CaptureCardSource.cpp
+index 76a6423..1bf7393 100644
+--- a/src/source/CaptureCardSource.cpp
++++ b/src/source/CaptureCardSource.cpp
+@@ -876,9 +876,21 @@ static void commitCaptureSample(const CaptureMediaLayout& layout,const uint8_t*
+ static bool copyCapturePixels(const CaptureMediaLayout& layout,const uint8_t* data,size_t bytes,AVFrame& frame,bool flipRows){
+     auto* upload=pipeline::captureUploadFrame(&frame);
+     const bool flip=layout.bottomUp!=flipRows;
++    static const bool auxEnabled = pipeline::aux::guidanceEnabled();
+     const auto sampleProxy=[&]{
+         if(layout.packing==CapturePacking::V210)pipeline::sampleCaptureV210Proxy(frame,data,layout.stride,flip);
+         else pipeline::sampleCaptureUploadProxy(frame,data,layout.stride,flip);
++        if (upload && auxEnabled) {
++            upload->auxMarker = {};
++            upload->auxLuma.valid = false;
++            const bool p010 = layout.packing == CapturePacking::P010 && frame.format == AV_PIX_FMT_P010LE;
++            const bool nv12 = frame.format == AV_PIX_FMT_NV12 && (layout.packing == CapturePacking::Nv12 ||
++                layout.packing == CapturePacking::Nv21 || layout.packing == CapturePacking::I420 || layout.packing == CapturePacking::Yv12);
++            if (p010 || nv12) {
++                const auto* top = flip ? data + size_t(layout.height-1)*layout.stride : data;
++                pipeline::sampleCaptureAuxLuma(*upload,top,flip ? -int(layout.stride) : int(layout.stride),p010);
++            }
++        }
+     };
+     // F1 (2.2.3 plan): a repeat of the picture this frame's target already holds
+     // needs no copy: a still screen, a map or "no signal" wrote the same 12-25 MB
+diff --git a/src/source/CaptureCompressedDecoder.cpp b/src/source/CaptureCompressedDecoder.cpp
+index cb469d4..ce1ba25 100644
+--- a/src/source/CaptureCompressedDecoder.cpp
++++ b/src/source/CaptureCompressedDecoder.cpp
+@@ -122,6 +122,8 @@ struct CaptureCompressedDecoder::Impl {
+             }
+         }
+         pipeline::sampleCaptureUploadProxy(*target, frame.data[0], size_t(frame.linesize[0]), false);
++        if (auto* upload = pipeline::captureUploadFrame(target); upload && pipeline::aux::guidanceEnabled())
++            pipeline::sampleCaptureAuxLuma(*upload,frame.data[0],frame.linesize[0],false);
+         return true;
+     }
+ 
+@@ -235,6 +237,11 @@ struct CaptureCompressedDecoder::Impl {
+             ++failures;
+             return false;
+         }
++        if (auto* upload = pipeline::captureUploadFrame(target); upload && pipeline::aux::guidanceEnabled()) {
++            upload->auxMarker = {};
++            upload->auxLuma.valid = false;
++            if (!upload->direct) pipeline::sampleCaptureAuxLuma(*upload,target->data[0],target->linesize[0],false);
++        }
+         copyFrameProperties(frame, target, targetFullRange != 0);
+         return true;
+     }
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 7e22703..e067411 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -6,6 +6,7 @@
+ #include <cstdio>
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <string>
+@@ -262,6 +263,55 @@ struct AuxMailbox {
+     }
+ };
+ 
++void testLumaThumb() {
++    const auto testExtent = [](int w, int h, bool time) {
++        const int nvStride = w+32, pStride = 2*w+64;
++        std::vector<uint8_t> nv12(nvStride*h,245), p010(pStride*h,245);
++        for (int y = 0; y < h; ++y) {
++            for (int x = 0; x < w; ++x) {
++                const auto value = uint8_t(((x*35+y*83) ^ ((x+y)*(x^y))) >> 2);
++                nv12[y*nvStride+x] = value;
++                p010[y*pStride+2*x] = 192;
++                p010[y*pStride+2*x+1] = value;
++            }
++        }
++        aux::LumaThumb n{}, p{};
++        aux::extractLumaThumb(nv12.data(),nvStride,w,h,false,n);
++        aux::extractLumaThumb(p010.data(),pStride,w,h,true,p);
++        bool exact = n.valid && p.valid && std::memcmp(n.y,p.y,sizeof(n.y)) == 0;
++        for (unsigned y = 0; y < aux::kThumbH; ++y) {
++            const unsigned top = y*h/aux::kThumbH, bottom = (y+1)*h/aux::kThumbH;
++            for (unsigned x = 0; x < aux::kThumbW; ++x) {
++                const unsigned left = x*w/aux::kThumbW, right = (x+1)*w/aux::kThumbW;
++                unsigned total = 0;
++                for (unsigned i = top; i < bottom; ++i)
++                    for (unsigned j = left; j < right; ++j) total += nv12[i*nvStride+j];
++                const unsigned count = (bottom-top)*(right-left);
++                exact &= n.y[y*aux::kThumbW+x] == (total+count/2)/count;
++            }
++        }
++        if (time) {
++            aux::extractLumaThumb(p010.data()+(h-1)*pStride,-pStride,w,h,true,p);
++            bool flipped = p.valid;
++            for (unsigned y = 0; y < aux::kThumbH; ++y)
++                flipped &= std::memcmp(p.y+y*aux::kThumbW,n.y+(aux::kThumbH-1-y)*aux::kThumbW,aux::kThumbW) == 0;
++            check("aux-luma: bottom-up cached P010 agrees with displayed row order",flipped);
++            std::array<double,60> ms;
++            for (auto& elapsed : ms) {
++                const auto start = std::chrono::steady_clock::now();
++                aux::extractLumaThumb(p010.data(),pStride,w,h,true,p);
++                elapsed = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
++            }
++            std::sort(ms.begin(),ms.end());
++            std::printf("aux-luma: 1440p cached P010 full box, n=%zu median=%.3f ms p95=%.3f ms target=0.250 ms\n",
++                        ms.size(),ms[ms.size()/2],ms[56]);
++        }
++        return exact;
++    };
++    check("aux-luma: 1440p NV12 and P010 match every scalar box sum",testExtent(2560,1440,true));
++    check("aux-luma: non-integral box extents match the scalar reference",testExtent(323,181,false));
++}
++
+ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     constexpr uint16_t w = 2560, h = 1440, rw = 1984, rh = 1116, gw = 320, gh = 180;
+     AuxMailbox box(L"sync");
+@@ -270,18 +320,8 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: isolated mailbox and GPU input", ready);
+     if (!ready) return;
+ 
+-    std::vector<uint8_t> nv12(w*h, 0), p010(w*h*2, 0);
+-    for (unsigned i = 0; i < 4; ++i) {
+-        const auto pos = (i < 2 ? 4 : 12) * w + (i % 2 == 0 ? 4 : 12);
+-        nv12[pos] = uint8_t(20 + 20*i);
+-        p010[2*pos] = 192;
+-        p010[2*pos + 1] = nv12[pos];
+-    }
+-    aux::LumaThumb a{}, b{};
+-    aux::extractLumaThumb(nv12.data(), w, w, h, false, a);
+-    aux::extractLumaThumb(p010.data(), 2*w, w, h, true, b);
+-    check("aux-sync: four interior taps agree for NV12 and P010", a.valid && b.valid && a.y[0] == 50 &&
+-          std::memcmp(a.y, b.y, sizeof(a.y)) == 0 && !aux::readMarker(nv12.data(), w, w, h, false));
++    std::vector<uint8_t> unmarked(384*8,0);
++    check("aux-sync: clean HDMI remains distinct from an optical marker", !aux::readMarker(unmarked.data(),384,384,8,false));
+ 
+     const auto texture = [](unsigned x, unsigned y) {
+         uint32_t n = x*374761393u + y*668265263u;
+@@ -315,6 +355,12 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     (void)sample(0, {}, true);
+     check("aux-sync: static SEARCH does not acquire", !moving(0,0).depthValid && input.syncStats().state == Search);
+     check("aux-sync: negative warp fails for positive motion", !moving(-1,1).depthValid && input.syncStats().rhoBest > .75f);
++    publish(1,0);
++    bool ambiguous = true;
++    for (unsigned i = 0; i < 4; ++i) {
++        ambiguous &= !moving(1,1).depthValid && input.syncStats().state == Search && input.syncStats().rhoBest < .02f;
++    }
++    check("aux-sync: constant-rate pan with tied candidates stays in SEARCH",ambiguous);
+     const auto lock0 = moving(2,2);
+     const bool positiveSign = input.syncStats().rhoBest < .02f;
+     const auto lock1 = moving(3,3);
+@@ -324,10 +370,22 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: no thumbnail leaves the locked capture history intact",
+           !input.select({},w,h,false,frame%2).depthValid && input.syncStats().state == Locked &&
+           input.syncStats().match.frame == frame);
++    const auto beforeRepeat = input.syncStats().match.frame;
++    publish(9,0);
++    const bool repeat0 = !sample(0).depthValid;
++    const bool repeat1 = !sample(0).depthValid;
++    check("aux-sync: exact repeats with moving sideband keep the same expectation",repeat0 && repeat1 &&
++          input.syncStats().match.frame == beforeRepeat && input.syncStats().slips == 0 && sample(9).mvValid);
+     check("aux-sync: static expected entry coasts", moving(0,0).mvValid && input.syncStats().state == Coast);
+     publish(0,0); // Dedup kept no capture for this static sideband frame.
+     check("aux-sync: advances across a fresh static gap", moving(5,5).mvValid &&
+           input.syncStats().state == Locked && input.syncStats().match.frame == frame);
++    const auto beforeLoss = input.syncStats().match.frame;
++    ++frame; // One capture pair whose sideband frame never arrived.
++    const bool singleLoss = !sample(6).depthValid && input.syncStats().state == Locked &&
++                            input.syncStats().match.frame == beforeLoss;
++    check("aux-sync: single sideband loss recovers on the next frame",singleLoss && moving(7,7).mvValid &&
++          input.syncStats().state == Locked && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
+ 
+     bool burst = true;
+     for (unsigned i = 0; i < 124; ++i) {
+@@ -532,6 +590,12 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+     test("HUD history latches zero MV and nearest depth in fused modes", history &&
+         (expected == aux::Mode::Raw ? halfMotion(mv,20) == 4.f && depthPixel(z,20) > .49f :
+                                      halfMotion(mv,20) == 0.f && depthPixel(z,20) == 0.f));
++    std::fill(cells.begin(),cells.end(),AuxCell{0,0,16384});
++    bool still = true;
++    for (unsigned i = 0; i < 12 && still; ++i) still = dispatch(fusion,expected,i == 11);
++    test("stationary frames preserve the fused HUD latch", still && halfMotion(mv,20) == 0.f &&
++        (expected == aux::Mode::Raw ? depthPixel(z,20) > .49f : depthPixel(z,20) == 0.f));
++    std::fill(cells.begin(),cells.end(),AuxCell{64,0,16384});
+     (void)select(true);
+     test("reset clears the HUD latch", previous && dispatch(fusion,expected) &&
+          halfMotion(mv,20) == 4.f && depthPixel(z,20) > .49f);
+@@ -620,6 +684,7 @@ int main() {
+     testAuxSelection(ctx);
+     gfx::ComPtr<ID3D12InfoQueue> info;
+     if (SUCCEEDED(ctx.device()->QueryInterface(IID_PPV_ARGS(&info)))) info->ClearStoredMessages();
++    testLumaThumb();
+     testCleanSync(ctx);
+     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
+     testAuxFuse(ctx,L"native",aux::Mode::Native);
+diff --git a/tools/aux_guidance/pc_check.cpp b/tools/aux_guidance/pc_check.cpp
+index 5038eb5..5f364a8 100644
+--- a/tools/aux_guidance/pc_check.cpp
++++ b/tools/aux_guidance/pc_check.cpp
+@@ -44,6 +44,10 @@ static void verifyCadence(const std::filesystem::path& dir) {
+ }
+ #ifdef AUX_FSR_CHECK
+ #include "fsr_check.h"
++#else
++namespace veyra::log {
++void warn(const char* tag,const std::string& message) { std::cerr << tag << ' ' << message << '\n'; }
++}
+ #endif
+ struct Probe {
+     ComPtr<ID3D12Device> dev;

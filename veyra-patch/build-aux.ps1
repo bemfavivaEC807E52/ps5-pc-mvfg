@@ -1,14 +1,15 @@
 [CmdletBinding()]
 param(
     [string]$DepsRoot = (Join-Path $PSScriptRoot '..\veyra-deps'),
-    [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\release'),
+    [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v225-build\release'),
     [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
-    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.4'),
-    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v224'),
+    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.5'),
+    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v225'),
+    [string]$BridgeDecoder = '',
     [ValidateRange(1, 2)][int]$Jobs = 2,
     [switch]$Stage,
     [switch]$StageOnly,
-    [string]$TempDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\temp')
+    [string]$TempDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v225-build\temp')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ $DepsRoot = [IO.Path]::GetFullPath($DepsRoot)
 $BuildDir = [IO.Path]::GetFullPath($BuildDir)
 $RuntimeDir = [IO.Path]::GetFullPath($RuntimeDir)
 $OfficialRoot = [IO.Path]::GetFullPath($OfficialRoot)
+$version = '2.2.5'
 $qt = Join-Path $DepsRoot 'Qt\6.8.3\msvc2022_64'
 $ffmpeg = Join-Path $DepsRoot 'ffmpeg'
 $openssl = Join-Path $DepsRoot 'openssl'
@@ -59,11 +61,31 @@ function Read-VerifiedManifest([string]$App, [string]$RelativePath) {
 }
 
 function Stage-App {
-    $bundle = Join-Path $OfficialRoot 'Veyra-2.2.4-NVIDIA-win64-portable'
+    $bundle = Join-Path $OfficialRoot "Veyra-$version-NVIDIA-win64-portable"
     $donor = Join-Path $bundle 'app'
     $app = Join-Path $RuntimeDir 'app'
+    $bridgeTools = Join-Path $PSScriptRoot 'tools\aux_guidance'
+    $explicitBridgeDecoder = -not [string]::IsNullOrWhiteSpace($BridgeDecoder)
+    if (!$explicitBridgeDecoder) {
+        $candidates = @(
+            (Join-Path $RuntimeDir 'bridge\vga2_decode.dll'),
+            (Join-Path $PSScriptRoot '..\..\ps5-pc-mvfg\pc-bridge\vga2_decode.dll'),
+            (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v224\bridge\vga2_decode.dll')
+        )
+        $BridgeDecoder = ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
+    }
+    if ($explicitBridgeDecoder -and !(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
+    if (!$BridgeDecoder) { Write-Warning 'Optional legacy bridge vga2_decode.dll not found; embedded C++ UDP decoder does not require it.' }
+    $builtFiles = 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe', 'virtualcam\veyra-virtualcam64.dll',
+                  'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll'
+    foreach ($relative in $builtFiles) {
+        if (!(Test-Path -LiteralPath (Join-Path $BuildDir $relative) -PathType Leaf)) { throw "Missing build output: $relative" }
+    }
     $package = Read-VerifiedManifest $donor 'package-manifest.json'
-    if ($package.version -ne '2.2.4' -or $package.gpuPackage -ne 'NVIDIA') { throw 'Unexpected official package' }
+    $currentVersion = (Get-Content -LiteralPath (Join-Path $bundle 'current-version.txt') -Raw).Trim()
+    if ($package.version -ne $version -or $currentVersion -ne $version -or $package.gpuPackage -ne 'NVIDIA') {
+        throw 'Unexpected official package'
+    }
     foreach ($manifest in 'release-runtime-manifest.json', 'vfg-runtime-manifest.json',
                          'runtime\experimental\release-runtime-manifest.json',
                          'licenses\FFMPEG-VEYRA-BUILD.json', 'licenses\FFMPEG-DEINTERLACE-BUILD.json') {
@@ -83,7 +105,7 @@ function Stage-App {
         $official = Join-Path $officialShaders $relative
         if ((Test-Path -LiteralPath $official -PathType Leaf) -and
             (Get-FileHash -LiteralPath $official).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
-            throw "Rebuilt shader differs from official v2.2.4: $relative"
+            throw "Rebuilt shader differs from official v${version}: $relative"
         }
     }
 
@@ -101,6 +123,7 @@ function Stage-App {
     Get-ChildItem -LiteralPath (Join-Path $openssl 'bin') -Filter '*.dll' -File |
         Copy-Item -Destination $app -Force
     Copy-Tree (Join-Path $openssl 'share\openssl') (Join-Path $app 'licenses\aux-openssl')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'src\pipeline\aux_codec\LICENSE-lz4.txt') -Destination (Join-Path $app 'licenses\LZ4-PS5-AUX.txt') -Force
 
     $stagedShaders = Join-Path $app 'shaders'
     $reference = @(Get-ChildItem -LiteralPath $officialShaders -Recurse -Filter '*.dxil' -File)
@@ -128,7 +151,20 @@ function Stage-App {
         [ordered]@{ path = $_.FullName.Substring($app.Length + 1).Replace('\','/'); size = $_.Length;
                     sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }
     })
-    $package | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $app 'package-manifest.json')
+    $json = $package | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText((Join-Path $app 'package-manifest.json'), $json, [Text.UTF8Encoding]::new($false))
+
+    $bridge = Join-Path $RuntimeDir 'bridge'
+    New-Item -ItemType Directory -Force -Path $bridge | Out-Null
+    Copy-Item -LiteralPath (Join-Path $bridgeTools 'bridge.py') -Destination $bridge -Force
+    if ($BridgeDecoder) {
+        Copy-Item -LiteralPath $BridgeDecoder -Destination (Join-Path $bridge 'vga2_decode.dll') -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $bridgeTools 'Launch-Veyra-PS5-Aux.ps1') -Destination $RuntimeDir -Force
+    $stagedPlayer = $package.files | Where-Object path -eq 'veyra_qml_ui.exe'
+    $builtPlayerHash = (Get-FileHash -LiteralPath (Join-Path $BuildDir 'veyra_qml_ui.exe')).Hash
+    if ($stagedPlayer.sha256 -ne $builtPlayerHash) { throw 'Staged Veyra executable differs from the build' }
+    Write-Host "Staged manifest covers $($package.files.Count) files; player SHA-256 $builtPlayerHash"
     Write-Host "Staged $($dxil.Count) rebuilt shaders; $($reference.Count) official shader hashes match"
     Write-Host "Veyra executable: $(Join-Path $app 'veyra_qml_ui.exe')"
 }
@@ -201,9 +237,14 @@ Push-Location $PSScriptRoot
 try {
     Invoke-Checked $cmake $options
     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
-        'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
+        'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_aux_udp_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
         'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests',
-        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests')
+        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests', 'veyra_portable_cleanup_tests',
+        'veyra_frame_analysis_tests', 'veyra_dlssg_lite_policy_tests', 'veyra_gpu_overlay_tests',
+        'veyra_capture_audio_tests', 'veyra_avermedia_carrier_tests', 'veyra_gamesub_paths_tests',
+        'veyra_video_overlay_layout_tests', 'veyra_ffx_version_select_tests', 'veyra_repair_fg_tests',
+        'veyra_presentation_pacing_tests', 'veyra_fg_motion_boundary_tests', 'veyra_srfg_depth_tests',
+        'veyra_hdmi_bitstream_tests', 'veyra_screenshot_alpha_tests')
     if ($Stage) {
         $targetList = & $ninja -C $BuildDir -t targets all
         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }

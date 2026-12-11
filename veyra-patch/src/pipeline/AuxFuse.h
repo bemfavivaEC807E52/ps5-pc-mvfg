@@ -9,11 +9,18 @@ cbuffer Params : register(b0) {
     uint workW, workH, gridW, gridH, renderW, renderH;
     float sourceNear;
     uint useFlow, resetHud, hasColor;
+    uint sparseCount;
+    float4 camRow0, camRow1, camRow2;
+    float2 camScale;
+    uint useCamCandidate;
+    float camPad;
 };
 ByteAddressBuffer cells : register(t0);
 Texture2D<float4> currentColor : register(t1);
 Texture2D<float4> previousColor : register(t2);
 Texture2D<float2> flow : register(t3);
+ByteAddressBuffer sparseIndexMap : register(t4);
+ByteAddressBuffer sparseBg : register(t5);
 RWTexture2D<float2> motion : register(u0);
 RWTexture2D<float> depth : register(u1);
 RWTexture2D<float> hudHistory : register(u2);
@@ -75,6 +82,41 @@ float spatialColorCost(float3 color, int2 gridCell) {
     return dot(abs(color - average * 0.2), rgbWeights);
 }
 
+float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+    // Use the matching background quadrant as the current-frame colour reference.
+    const uint background = ~mask & 15u;
+    if (background && !(background & (1u << quadrant))) {
+        const uint horizontal = quadrant ^ 1u;
+        const uint vertical = quadrant ^ 2u;
+        quadrant = background & (1u << horizontal) ? horizontal :
+            (background & (1u << vertical) ? vertical : quadrant ^ 3u);
+    }
+    const float2 localCenter = float2(quadrant & 1u, quadrant >> 1u) * 0.5 + 0.25;
+    const int2 samplePoint = clamp(int2((float2(gridCell) + localCenter) * float2(workW, workH) /
+        float2(gridW, gridH)), int2(0, 0), int2(workW, workH) - 1);
+    return dot(abs(color - currentColor.Load(int3(samplePoint, 0)).rgb), rgbWeights);
+}
+
+float3 cameraMotionAt(int2 p, float reversedZ) {
+    const float2 extent = float2(workW, workH);
+    const float2 centered = float2(p) + 0.5 - extent * 0.5;
+    // Match AuxCameraMotion's signed focal lengths and use the packed
+    // reversed-infinite depth directly. Zero is a direction at infinity.
+    const float4 ray = float4(centered / camScale, 1.0, reversedZ / sourceNear);
+    const float3 q = float3(dot(camRow0, ray), dot(camRow1, ray), dot(camRow2, ray));
+    const bool projectable = all(isfinite(q)) && q.z > 1e-3;
+    const float2 mv = camScale * (q.xy / (projectable ? q.z : 1.0)) - centered;
+    const float2 warped = float2(p) + mv;
+    const bool valid = projectable && all(isfinite(mv)) && all(abs(mv) <= extent) &&
+                       all(warped >= 0.0) && all(warped <= extent - 1.0);
+    return valid ? float3(mv, 1.0) : float3(0.0, 0.0, 0.0);
+}
+
+float bilateralScore(bool visible, float spatial, float temporal, float distance) {
+    return visible ? spatial + 0.02 * distance
+                   : spatial + 0.025 * distance + 0.25 * min(temporal, 0.20);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= workW || thread.y >= workH) return;
@@ -92,7 +134,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
     bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 && depthInterior;
     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
     float3 selected = geometric;
-    if (!interior && hasColor != 0) {
+    uint sparseSlot = 0;
+    [branch] if (sparseCount != 0) {
+        const uint cellIdx = center.y * gridW + center.x;
+        const uint word = sparseIndexMap.Load((cellIdx & ~1u) * 2u);
+        sparseSlot = (word >> ((cellIdx & 1u) * 16u)) & 65535u;
+    }
+    const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
+    bool selectedSparse = false;
+    if ((!interior || haveSparse) && hasColor != 0) {
         float3 colors[9];
         [unroll] for (int tap = 0; tap < 9; ++tap) {
             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
@@ -100,10 +150,44 @@ void main(uint3 thread : SV_DispatchThreadID) {
         }
         float temporal[9];
         float bestT = 1.0;
+        float farDepth = 1.0, nearDepth = 0.0, distanceToFar = 3.0;
+        int2 farCell = center;
         [loop] for (int warp = 0; warp < 9; ++warp) {
-            float tCost = voteRgb(p, cell(center + cellOffsets[warp]).xy, colors);
+            const int2 offset = cellOffsets[warp];
+            const float3 candidateValue = cell(center + offset);
+            float tCost = voteRgb(p, candidateValue.xy, colors);
             temporal[warp] = tCost;
             bestT = min(bestT, tCost);
+            if (useCamCandidate != 0) {
+                nearDepth = max(nearDepth, candidateValue.z);
+                const float distance = abs(offset.x) + abs(offset.y);
+                if (candidateValue.z < farDepth || (candidateValue.z == farDepth && distance < distanceToFar)) {
+                    farDepth = candidateValue.z;
+                    farCell = center + offset;
+                    distanceToFar = distance;
+                }
+            }
+        }
+        float3 camera = 0;
+        if (useCamCandidate != 0 && nearDepth - farDepth > max(3.0 / 65535.0, 0.08 * nearDepth))
+            camera = cameraMotionAt(p, farDepth);
+        const bool haveCamera = camera.z != 0.0;
+        float cameraT = haveCamera ? voteRgb(p, camera.xy, colors) : 1.0;
+        bestT = min(bestT, cameraT);
+
+        float3 sparse = 0;
+        float sparseT = 1.0;
+        uint quadrant = 0, mask = 0;
+        [branch] if (haveSparse) {
+            const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
+            const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
+            sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
+                (words.y & 65535u) / 65535.0);
+            mask = (words.y >> 16u) & 15u;
+            const bool2 bottomRight = frac(g + 0.5) >= 0.5;
+            quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
+            sparseT = voteRgb(p, sparse.xy, colors);
+            bestT = min(bestT, sparseT);
         }
 
         // Within the visible temporal band, use the matching current colour
@@ -120,8 +204,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             int2 gridCell = center + offset;
             float dist = abs(offset.x) + abs(offset.y);
             float sCost = spatialColorCost(colors[0], gridCell);
-            float score = visible ? sCost + 0.02 * dist
-                                  : sCost + 0.025 * dist + 0.25 * min(tCost, 0.20);
+            float score = bilateralScore(visible, sCost, tCost, dist);
             float temporalScore = tCost + 0.015 * dist;
             if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
                 bestScore = score;
@@ -130,10 +213,32 @@ void main(uint3 thread : SV_DispatchThreadID) {
             }
         }
         selected = cell(selectedCell);
+        bool selectedCamera = false;
+        if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
+            // Match the current colour against the cell supplying the far
+            // depth. The analytic vector and that depth win or lose together.
+            const float score = bilateralScore(visible, spatialColorCost(colors[0], farCell), cameraT, distanceToFar);
+            const float temporalScore = cameraT + 0.015 * distanceToFar;
+            selectedCamera = score < bestScore || (score == bestScore && temporalScore < bestTemporalScore);
+            if (selectedCamera) {
+                bestScore = score;
+                bestTemporalScore = temporalScore;
+                selected = float3(camera.xy, farDepth);
+            }
+        }
+        if (haveSparse && (!visible || sparseT <= bestT + 0.025)) {
+            // The mask breaks weak ties around a rim. Colour and temporal
+            // agreement remain stronger evidence than the coarse quadrants.
+            const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
+            const float score = bilateralScore(visible, sparseColorCost(colors[0], center, quadrant, mask),
+                sparseT, 0.0) + prior;
+            selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
+            if (selectedSparse) selected = sparse;
+        }
 
         // Optical flow has no depth sample. Rescue only when every native
-        // warp failed and flow gives a decisive match.
-        if (useFlow != 0 && !visible) {
+        // warp failed, no background pair won, and flow gives a decisive match.
+        if (useFlow != 0 && !visible && !selectedCamera && !selectedSparse) {
             float2 of = flow.Load(int3(p, 0));
             float flowTCost = voteRgb(p, of, colors);
             if (flowTCost < 0.04 && flowTCost + 0.04 < bestT && flowTCost < 0.5 * bestT) {
@@ -178,8 +283,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if (hasColor != 0) {
         float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
         float still = abs(yCur - previousLuma(p));
-        float warped = abs(yCur - previousLuma(float2(p) + geometric.xy));
-        float motionSq = dot(geometric.xy, geometric.xy);
+        const float2 surfaceMotion = selectedSparse ? selected.xy : geometric.xy;
+        float warped = abs(yCur - previousLuma(float2(p) + surfaceMotion));
+        float motionSq = dot(surfaceMotion, surfaceMotion);
         bool contradiction = motionSq > 1.5 * 1.5 && still < 0.01 && warped > 4.0 * still + 0.01;
         float previous = resetHud != 0 ? 0.0 : hudHistory[p];
         float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));

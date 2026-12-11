@@ -1,0 +1,69 @@
+From 952ebf21cfba3b8fb5ee47df8f2c80a727f38e18 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:36:05 +0800
+Subject: [PATCH 28/28] Use relative default paths in build-aux.ps1 and allow
+ optional legacy bridge DLL
+
+---
+ build-aux.ps1                      | 14 +++++++++-----
+ tools/aux_guidance/README.zh-CN.md |  2 +-
+ 2 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index 78cc904..74083bc 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -4,7 +4,7 @@ param(
+     [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v225-build\release'),
+     [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
+     [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.5'),
+-    [string]$RuntimeDir = 'J:\veyra-aux-runtime-v225',
++    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v225'),
+     [string]$BridgeDecoder = '',
+     [ValidateRange(1, 2)][int]$Jobs = 2,
+     [switch]$Stage,
+@@ -65,15 +65,17 @@ function Stage-App {
+     $donor = Join-Path $bundle 'app'
+     $app = Join-Path $RuntimeDir 'app'
+     $bridgeTools = Join-Path $PSScriptRoot 'tools\aux_guidance'
+-    if ([string]::IsNullOrWhiteSpace($BridgeDecoder)) {
++    $explicitBridgeDecoder = -not [string]::IsNullOrWhiteSpace($BridgeDecoder)
++    if (!$explicitBridgeDecoder) {
+         $candidates = @(
+             (Join-Path $RuntimeDir 'bridge\vga2_decode.dll'),
+             (Join-Path $PSScriptRoot '..\..\ps5-pc-mvfg\pc-bridge\vga2_decode.dll'),
+-            'J:\veyra-aux-runtime-v224\bridge\vga2_decode.dll'
++            (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v224\bridge\vga2_decode.dll')
+         )
+         $BridgeDecoder = ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
+     }
+-    if ([string]::IsNullOrWhiteSpace($BridgeDecoder) -or !(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
++    if ($explicitBridgeDecoder -and !(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
++    if (!$BridgeDecoder) { Write-Warning 'Optional legacy bridge vga2_decode.dll not found; embedded C++ UDP decoder does not require it.' }
+     $builtFiles = 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe', 'virtualcam\veyra-virtualcam64.dll',
+                   'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll'
+     foreach ($relative in $builtFiles) {
+@@ -155,7 +157,9 @@ function Stage-App {
+     $bridge = Join-Path $RuntimeDir 'bridge'
+     New-Item -ItemType Directory -Force -Path $bridge | Out-Null
+     Copy-Item -LiteralPath (Join-Path $bridgeTools 'bridge.py') -Destination $bridge -Force
+-    Copy-Item -LiteralPath $BridgeDecoder -Destination (Join-Path $bridge 'vga2_decode.dll') -Force
++    if ($BridgeDecoder) {
++        Copy-Item -LiteralPath $BridgeDecoder -Destination (Join-Path $bridge 'vga2_decode.dll') -Force
++    }
+     Copy-Item -LiteralPath (Join-Path $bridgeTools 'Launch-Veyra-PS5-Aux.ps1') -Destination $RuntimeDir -Force
+     $stagedPlayer = $package.files | Where-Object path -eq 'veyra_qml_ui.exe'
+     $builtPlayerHash = (Get-FileHash -LiteralPath (Join-Path $BuildDir 'veyra_qml_ui.exe')).Hash
+diff --git a/tools/aux_guidance/README.zh-CN.md b/tools/aux_guidance/README.zh-CN.md
+index c1cdbd9..752f68e 100644
+--- a/tools/aux_guidance/README.zh-CN.md
++++ b/tools/aux_guidance/README.zh-CN.md
+@@ -84,7 +84,7 @@ cmake --build out/aux-app --target veyra_qml_ui --parallel 2
+ 
+ 运行图形应用需齐备 Qt 插件、构建生成的着色器、FFmpeg DLL 和所选后端的运行组件。Windows 研究工作区使用 `build-aux.ps1` 生成 Release，开发运行目录采用发行包布局。
+ 
+-在 v2.2.5 移植分支中，运行 `pwsh -NoProfile -File .\build-aux.ps1` 构建 Release。构建完成后运行 `pwsh -NoProfile -File .\build-aux.ps1 -StageOnly`，使用同级 `veyra-official-v2.2.5` 中的 NVIDIA 标准包作为供体，将应用和桥接组件装入 `J:\veyra-aux-runtime-v225`。`-OfficialRoot` 接受包含 `Veyra-2.2.5-NVIDIA-win64-portable` 的上级目录，`-BridgeDecoder` 可指定 VGA2 原生解码器的来源。关闭当前 Veyra 后，从新运行目录执行 `Launch-Veyra-PS5-Aux.ps1`，接收器日志位于 `logs\bridge`。
++在 v2.2.5 移植分支中，运行 `pwsh -NoProfile -File .\build-aux.ps1` 构建 Release。构建完成后运行 `pwsh -NoProfile -File .\build-aux.ps1 -StageOnly`，使用同级 `veyra-official-v2.2.5` 中的 NVIDIA 标准包作为供体，将应用和桥接组件装入 `..\veyra-aux-runtime-v225`（可用 `-RuntimeDir` 自定义目标目录）。`-OfficialRoot` 接受包含 `Veyra-2.2.5-NVIDIA-win64-portable` 的上级目录，`-BridgeDecoder` 可指定可选的旧版桥接 VGA2 原生解码器路径。关闭当前 Veyra 后，从新运行目录执行 `Launch-Veyra-PS5-Aux.ps1`，默认启用内嵌 C++ UDP 接收器（传入 `-LegacyBridge` 可切回外部 Python 桥接，日志位于 `logs\bridge`）。
+ 
+ ## 逐帧接入和回退
+ 

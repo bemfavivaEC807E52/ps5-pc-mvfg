@@ -1,0 +1,326 @@
+#pragma once
+
+namespace luma_sync_test {
+
+constexpr uint16_t width = 320, height = 180;
+constexpr uint16_t gridW = 16, gridH = 9;
+using aux::LumaFingerprint;
+using aux::SyncState;
+
+enum class Curve { Pq, Filmic, LowContrast };
+
+double sceneLinear(unsigned scene, unsigned tile) {
+    constexpr unsigned strides[] = {47, 59, 73, 97};
+    return 0.03 + 7.0 * ((tile * strides[scene % 4] + 17 * scene) % 149) / 148.0;
+}
+
+uint8_t byteCode(double code) {
+    return uint8_t(std::lround(std::clamp(code,0.0,1.0) * 255));
+}
+
+uint8_t captureCode(double luminance, Curve curve) {
+    if (curve == Curve::LowContrast) return byteCode((204 + luminance) / 255);
+    if (curve == Curve::Filmic)
+        return byteCode((luminance * (2.51 * luminance + .03)) /
+                        (luminance * (2.43 * luminance + .59) + .14));
+    const auto power = std::pow(luminance / 100,2610.0 / 16384);
+    return byteCode(std::pow((3424.0 / 4096 + 2413.0 / 128 * power) /
+                             (1 + 2392.0 / 128 * power),2523.0 / 32));
+}
+
+LumaFingerprint ps5Fingerprint(unsigned scene) {
+    LumaFingerprint fp{};
+    for (unsigned i = 0; i < fp.size(); ++i) {
+        const auto linear = sceneLinear(scene,i);
+        fp[i] = byteCode(linear / (1 + linear));
+    }
+    return fp;
+}
+
+aux::LumaThumb captureThumb(unsigned scene, Curve curve, bool hud = false) {
+    aux::LumaThumb thumb{};
+    thumb.valid = true;
+    for (unsigned y = 0; y < aux::kThumbH; ++y) {
+        for (unsigned x = 0; x < aux::kThumbW; ++x) {
+            const auto tile = (y / 10) * gridW + x / 10;
+            const bool corner = y >= 60 && (x < 50 || x >= 120);
+            thumb.y[y * aux::kThumbW + x] = hud && corner ? uint8_t(tile % 3 ? 5 : 251)
+                : captureCode(sceneLinear(scene,tile),curve);
+        }
+    }
+    return thumb;
+}
+
+struct RankRun {
+    veyra::testing::AuxVga3Fixture wire;
+    aux::Input input;
+    std::array<AuxCell, gridW * gridH> cells;
+    bool ready;
+
+    explicit RankRun(gfx::D3D12DeviceContext& ctx)
+        : ready(wire && input.initialize(ctx.device(),width,height)) {
+        cells.fill(AuxCell{64,0,16384});
+    }
+
+    uint64_t publish(uint32_t frame, const LumaFingerprint& fp, uint32_t flags = 0) {
+        return wire.publish(width,height,gridW,gridH,1,frame,flags,cells,&fp);
+    }
+
+    aux::Selection select(aux::LumaThumb thumb, uint64_t capture, bool reset = false) {
+        thumb.captureUs = capture;
+        return input.select({},width,height,reset,0,&thumb,false);
+    }
+};
+
+} // namespace luma_sync_test
+
+void testLumaFingerprintSync(gfx::D3D12DeviceContext& ctx) {
+    using namespace luma_sync_test;
+    constexpr uint64_t lead = 24'000;
+    const auto scene0 = ps5Fingerprint(0), scene1 = ps5Fingerprint(1);
+    const auto pq = captureThumb(0,Curve::Pq,true);
+    const auto filmic = captureThumb(1,Curve::Filmic,true);
+    veyra::testing::AuxFixtureEnv toggle(L"VEYRA_AUX_LUMA_SYNC");
+    check("luma-sync: default fingerprint mode environment",toggle.set(nullptr));
+    {
+        RankRun run(ctx);
+        check("luma-sync: VGA3 fixture initializes",run.ready);
+        if (run.ready) {
+            (void)run.select(pq,aux::qpcUs(),true);
+            const auto neighbor = run.publish(9,scene1);
+            const auto captured = run.publish(10,scene0);
+            const auto first = run.select(pq,captured + lead);
+            const auto stats = run.input.syncStats();
+            std::printf("luma-sync: PQ/Reinhard static HUD rank=%.5f R0=%.5f leadMs=%.1f fpHits=%llu fpLocked=%llu\n",
+                stats.fpCorrelation,stats.r0,stats.leadMs,static_cast<unsigned long long>(stats.fpHits),
+                static_cast<unsigned long long>(stats.fpLocked));
+            check("luma-sync: static PQ with HUD locks on first qualifying capture",neighbor && captured && first.mvValid &&
+                stats.state == SyncState::Locked && stats.match.frame == 10 && stats.r0 == 0 &&
+                stats.fpCorrelation >= .98f && stats.fpLocked == 1);
+
+            const auto repeat = run.publish(11,scene0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(17));
+            const auto tiedRepeat = run.publish(12,scene0);
+            const auto second = run.select(pq,repeat + lead + 15'000);
+            const auto locked = run.input.syncStats();
+            check("luma-sync: static expected confirmation leaves learned lead unchanged",
+                repeat && tiedRepeat && tiedRepeat < repeat + lead + 15'000 && second.mvValid &&
+                locked.state == SyncState::Locked && locked.match.frame == 11 && locked.fpHits == 2 &&
+                locked.depthHoldCount == 0 && locked.learnedLeadMs == stats.learnedLeadMs &&
+                std::abs(locked.leadMs - 39.0) < .001);
+
+            const auto advanced = run.select(pq,tiedRepeat + lead);
+            const auto cutAt = run.publish(13,scene1,aux::FLAG_CUT);
+            const auto cut = run.select(filmic,cutAt + lead);
+            const auto cutState = run.input.syncStats();
+            const auto next = run.publish(14,scene1);
+            const auto nextNeighbor = run.publish(15,scene0);
+            const auto recovered = run.select(filmic,nextNeighbor + lead);
+            const auto recoveredState = run.input.syncStats();
+            std::printf("luma-sync: Filmic/Reinhard post-cut HUD rank=%.5f R0=%.5f frame=%u fpLocked=%llu\n",
+                recoveredState.fpCorrelation,recoveredState.r0,recoveredState.match.frame,
+                static_cast<unsigned long long>(recoveredState.fpLocked));
+            check("luma-sync: first static Filmic capture after cut locks on its own side",
+                advanced.mvValid && cutAt && next && nextNeighbor &&
+                cut.cut && !cut.depthValid && cutState.state == SyncState::Search && recovered.mvValid &&
+                recoveredState.state == SyncState::Locked && recoveredState.match.frame == 14 &&
+                recoveredState.r0 == 0 && recoveredState.fpCorrelation >= .97f && recoveredState.fpLocked == 2);
+        }
+    }
+
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            const auto neighbor = run.publish(14,scene1);
+            const auto taken = run.publish(15,scene0);
+            const auto seed = run.select(pq,taken + lead,true);
+            const auto stats = run.input.syncStats();
+            check("luma-sync: first capture establishes phase with depth only",neighbor && taken && seed.depthValid &&
+                !seed.mvValid && stats.state == SyncState::Locked && stats.match.frame == 15 && stats.fpLocked == 1);
+        } else check("luma-sync: first-capture fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            const auto alone = run.publish(21,scene0);
+            const auto cold = run.select(pq,alone + lead,true);
+            const auto coldStats = run.input.syncStats();
+            check("luma-sync: lone candidate on stream start cannot lock",alone && !cold.depthValid &&
+                coldStats.state == SyncState::Search && !coldStats.hasLearnedLead && coldStats.fpLocked == 0);
+
+            const auto flat = run.publish(22,{});
+            const auto oneScored = run.select(pq,flat + lead);
+            check("luma-sync: a flat neighbor does not count as a scored candidate",flat && !oneScored.depthValid &&
+                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpLocked == 0);
+
+            const auto second = run.publish(23,scene1);
+            const auto acquired = run.select(pq,second + lead);
+            const auto trained = run.input.syncStats();
+            check("luma-sync: two scored candidates can establish a genuine peak",second && acquired.mvValid &&
+                trained.state == SyncState::Locked && trained.match.frame == 21 && trained.fpLocked == 1);
+
+            std::this_thread::sleep_for(std::chrono::microseconds(aux::maxAgeUs + 20'000));
+            const auto resumed = run.publish(44,scene0);
+            const auto afterGap = run.select(pq,resumed + lead,true);
+            const auto gap = run.input.syncStats();
+            check("luma-sync: lone candidate after UDP expiry cannot re-lock",resumed && !afterGap.depthValid &&
+                gap.state == SyncState::Search && gap.fpLocked == trained.fpLocked &&
+                gap.learnedLeadMs == trained.learnedLeadMs);
+        } else check("luma-sync: lone candidate fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            run.cells.fill(AuxCell{0,0,16384});
+            const auto neighbor = run.publish(59,scene1);
+            const auto first = run.publish(60,scene0);
+            (void)run.select(pq,first + lead,true);
+            const auto trained = run.input.syncStats();
+            bool passed = neighbor && first && trained.state == SyncState::Locked && trained.match.frame == 60;
+            uint32_t frame = 60;
+            for (unsigned onset = 0; onset < 3; ++onset) {
+                const bool alternate = (onset & 1) != 0;
+                const auto& thumb = alternate ? filmic : pq;
+                const auto& fp = alternate ? scene1 : scene0;
+                const auto hitsBefore = run.input.syncStats().fpHits;
+                const auto lagging = run.publish(frame + 1,fp);
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                const auto middle = run.publish(frame + 2,fp);
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                frame += 3;
+                const auto timed = run.publish(frame,fp);
+                const auto selected = run.select(thumb,timed + lead);
+                const auto stats = run.input.syncStats();
+                std::printf("luma-sync: dedup onset=%u expected=%u matched=%u learned=%.3f measured=%.3f\n",
+                    onset + 1,frame,stats.match.frame,stats.learnedLeadMs,stats.leadMs);
+                passed &= lagging && middle && timed && timed - lagging < 65'000 && selected.mvValid &&
+                    stats.state == SyncState::Coast && stats.match.frame == frame &&
+                    stats.learnedLeadMs == trained.learnedLeadMs && stats.slips == 0 && stats.fpHits == hitsBefore;
+                if (onset == 2) break;
+                const auto changed = run.publish(++frame,alternate ? scene0 : scene1);
+                const auto selectedChange = run.select(alternate ? pq : filmic,changed + lead);
+                passed &= changed && selectedChange.mvValid && run.input.syncStats().state == SyncState::Locked &&
+                    run.input.syncStats().match.frame == frame;
+            }
+            check("luma-sync: repeated 3-slot dedup gaps re-anchor without lag or lead drift",passed);
+        } else check("luma-sync: dedup timing fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            run.cells.fill(AuxCell{0,0,16384});
+            const auto neighbor = run.publish(69,scene1);
+            const auto first = run.publish(70,scene0);
+            (void)run.select(pq,first + lead,true);
+            const auto trained = run.input.syncStats();
+            const auto lagged = run.publish(71,scene0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+            const auto older = run.publish(72,scene0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+            const auto lone = run.publish(73,scene0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto nearer = run.publish(74,scene0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto timed = run.publish(75,scene0);
+            const auto afterStall = run.select(pq,timed + lead);
+            const auto stats = run.input.syncStats();
+            std::printf("luma-sync: stall expected=75 matched=%u learned=%.3f olderAgeUs=%llu loneAgeUs=%llu\n",
+                stats.match.frame,stats.learnedLeadMs,static_cast<unsigned long long>(timed - older),
+                static_cast<unsigned long long>(timed - lone));
+            check("luma-sync: one scored candidate after 5-frame stall does not block re-anchor",
+                neighbor && first && trained.state == SyncState::Locked && trained.match.frame == 70 &&
+                lagged && older && lone && nearer && timed && timed - older > 65'000 && timed - lone < 65'000 &&
+                afterStall.mvValid && stats.state == SyncState::Coast && stats.match.frame == 75 &&
+                stats.clear == trained.clear && stats.slips == 0 && stats.learnedLeadMs == trained.learnedLeadMs);
+        } else check("luma-sync: stall timing fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            aux::LumaThumb black{};
+            black.valid = true;
+            (void)run.select(black,aux::qpcUs(),true);
+            const auto neighbor = run.publish(19,scene1);
+            const auto taken = run.publish(20,scene0);
+            const auto result = run.select(black,taken + lead);
+            check("luma-sync: solid black cannot acquire a visual lock",neighbor && taken && !result.depthValid &&
+                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpHits == 0);
+        } else check("luma-sync: black fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            (void)run.select(pq,aux::qpcUs(),true);
+            const auto earlier = run.publish(30,scene0);
+            const auto later = run.publish(31,scene0);
+            const auto tied = run.select(pq,later + lead);
+            check("luma-sync: indistinguishable cold candidates require a unique peak",earlier && later &&
+                !tied.depthValid && run.input.syncStats().state == SyncState::Search &&
+                run.input.syncStats().fpLocked == 0);
+        } else check("luma-sync: ambiguous fixture initializes",false);
+    }
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            (void)run.select(pq,aux::qpcUs(),true);
+            const auto prior = run.publish(39,scene1);
+            const auto future = run.publish(40,scene0);
+            const auto result = run.select(pq,future > 0 ? future - 1 : 0);
+            check("luma-sync: cold match requires a nonnegative lead",prior && future > prior + 1 && !result.depthValid &&
+                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpLocked == 0);
+        } else check("luma-sync: timing fixture initializes",false);
+    }
+    for (const int offset : {-2,-1,1,2}) {
+        RankRun run(ctx);
+        if (!run.ready) {
+            check("luma-sync: phase fixture initializes",false);
+            continue;
+        }
+        constexpr uint32_t start = 100;
+        const auto sceneFor = [](uint32_t frame) { return unsigned(frame - start + 1); };
+        const auto thumbFor = [&](uint32_t frame) { return captureThumb(sceneFor(frame),Curve::LowContrast); };
+        (void)run.select(thumbFor(start),aux::qpcUs(),true);
+        const auto neighbor = run.publish(start - 1,ps5Fingerprint(0));
+        const auto first = run.publish(start,ps5Fingerprint(sceneFor(start)));
+        bool passed = neighbor && first && run.select(thumbFor(start),first + lead).mvValid;
+
+        // An unconfirmed capture advances the expected phase without
+        // committing another packet. Build room for a backward correction.
+        for (int gap = 0; gap < -offset; ++gap) {
+            const auto absence = run.select(thumbFor(start + 8 + unsigned(gap)),aux::qpcUs() + lead);
+            passed &= !absence.mvValid;
+        }
+        uint32_t published = start;
+        uint32_t actual = 0;
+        for (unsigned vote = 1; vote <= 3; ++vote) {
+            const auto expected = start + vote + unsigned(std::max(0,-offset));
+            actual = uint32_t(int64_t(expected) + offset);
+            uint64_t latest = 0;
+            while (published < std::max(actual,expected)) {
+                ++published;
+                latest = run.publish(published,ps5Fingerprint(sceneFor(published)));
+                passed &= latest != 0;
+            }
+            const auto result = run.select(thumbFor(actual),latest + lead);
+            passed &= result.mvValid == (vote == 3);
+        }
+        const auto stats = run.input.syncStats();
+        std::printf("luma-sync: phase offset=%+d R0=%.5f frame=%u rank=%.5f slips=%llu fpHits=%llu\n",
+            offset,stats.r0,stats.match.frame,stats.fpCorrelation,static_cast<unsigned long long>(stats.slips),
+            static_cast<unsigned long long>(stats.fpHits));
+        check("luma-sync: three visual wins correct a low-motion phase slip",passed &&
+            stats.state == SyncState::Locked && stats.match.frame == actual && stats.slips == 1 && stats.fpHits == 2);
+    }
+    check("luma-sync: environment override applied",toggle.set(L"0"));
+    {
+        RankRun run(ctx);
+        if (run.ready) {
+            (void)run.select(pq,aux::qpcUs(),true);
+            const auto neighbor = run.publish(49,scene1);
+            const auto taken = run.publish(50,scene0);
+            const auto disabled = run.select(pq,taken + lead);
+            check("luma-sync: environment override restores static legacy SEARCH",neighbor && taken && !disabled.depthValid &&
+                run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpHits == 0);
+        } else check("luma-sync: override fixture initializes",false);
+    }
+}

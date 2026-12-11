@@ -1,0 +1,170 @@
+From 0e23cca1bd285b40c5994ba92dc0b7bc5c07cbc1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:17:40 +0800
+Subject: [PATCH 17/28] Build and stage the Veyra 2.2.5 PS5 Aux portable
+ runtime
+
+---
+ build-aux.ps1                               | 46 +++++++++++++++++----
+ tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1 | 39 +++++++++++++++++
+ tools/aux_guidance/README.zh-CN.md          |  2 +
+ 3 files changed, 78 insertions(+), 9 deletions(-)
+ create mode 100644 tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
+
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index a26cb4b..82ab0ba 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -1,14 +1,15 @@
+ [CmdletBinding()]
+ param(
+     [string]$DepsRoot = (Join-Path $PSScriptRoot '..\veyra-deps'),
+-    [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\release'),
++    [string]$BuildDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v225-build\release'),
+     [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
+-    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.4'),
+-    [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\veyra-aux-runtime-v224'),
++    [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.5'),
++    [string]$RuntimeDir = 'J:\veyra-aux-runtime-v225',
++    [string]$BridgeDecoder = 'J:\veyra-aux-runtime-v224\bridge\vga2_decode.dll',
+     [ValidateRange(1, 2)][int]$Jobs = 2,
+     [switch]$Stage,
+     [switch]$StageOnly,
+-    [string]$TempDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v224-build\temp')
++    [string]$TempDir = (Join-Path $PSScriptRoot '..\scratch-tmp\v225-build\temp')
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+@@ -17,6 +18,7 @@ $DepsRoot = [IO.Path]::GetFullPath($DepsRoot)
+ $BuildDir = [IO.Path]::GetFullPath($BuildDir)
+ $RuntimeDir = [IO.Path]::GetFullPath($RuntimeDir)
+ $OfficialRoot = [IO.Path]::GetFullPath($OfficialRoot)
++$version = '2.2.5'
+ $qt = Join-Path $DepsRoot 'Qt\6.8.3\msvc2022_64'
+ $ffmpeg = Join-Path $DepsRoot 'ffmpeg'
+ $openssl = Join-Path $DepsRoot 'openssl'
+@@ -59,11 +61,21 @@ function Read-VerifiedManifest([string]$App, [string]$RelativePath) {
+ }
+ 
+ function Stage-App {
+-    $bundle = Join-Path $OfficialRoot 'Veyra-2.2.4-NVIDIA-win64-portable'
++    $bundle = Join-Path $OfficialRoot "Veyra-$version-NVIDIA-win64-portable"
+     $donor = Join-Path $bundle 'app'
+     $app = Join-Path $RuntimeDir 'app'
++    $bridgeTools = Join-Path $PSScriptRoot 'tools\aux_guidance'
++    if (!(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
++    $builtFiles = 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe', 'virtualcam\veyra-virtualcam64.dll',
++                  'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll'
++    foreach ($relative in $builtFiles) {
++        if (!(Test-Path -LiteralPath (Join-Path $BuildDir $relative) -PathType Leaf)) { throw "Missing build output: $relative" }
++    }
+     $package = Read-VerifiedManifest $donor 'package-manifest.json'
+-    if ($package.version -ne '2.2.4' -or $package.gpuPackage -ne 'NVIDIA') { throw 'Unexpected official package' }
++    $currentVersion = (Get-Content -LiteralPath (Join-Path $bundle 'current-version.txt') -Raw).Trim()
++    if ($package.version -ne $version -or $currentVersion -ne $version -or $package.gpuPackage -ne 'NVIDIA') {
++        throw 'Unexpected official package'
++    }
+     foreach ($manifest in 'release-runtime-manifest.json', 'vfg-runtime-manifest.json',
+                          'runtime\experimental\release-runtime-manifest.json',
+                          'licenses\FFMPEG-VEYRA-BUILD.json', 'licenses\FFMPEG-DEINTERLACE-BUILD.json') {
+@@ -83,7 +95,7 @@ function Stage-App {
+         $official = Join-Path $officialShaders $relative
+         if ((Test-Path -LiteralPath $official -PathType Leaf) -and
+             (Get-FileHash -LiteralPath $official).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+-            throw "Rebuilt shader differs from official v2.2.4: $relative"
++            throw "Rebuilt shader differs from official v${version}: $relative"
+         }
+     }
+ 
+@@ -128,7 +140,18 @@ function Stage-App {
+         [ordered]@{ path = $_.FullName.Substring($app.Length + 1).Replace('\','/'); size = $_.Length;
+                     sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }
+     })
+-    $package | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $app 'package-manifest.json')
++    $json = $package | ConvertTo-Json -Depth 10
++    [IO.File]::WriteAllText((Join-Path $app 'package-manifest.json'), $json, [Text.UTF8Encoding]::new($false))
++
++    $bridge = Join-Path $RuntimeDir 'bridge'
++    New-Item -ItemType Directory -Force -Path $bridge | Out-Null
++    Copy-Item -LiteralPath (Join-Path $bridgeTools 'bridge.py') -Destination $bridge -Force
++    Copy-Item -LiteralPath $BridgeDecoder -Destination (Join-Path $bridge 'vga2_decode.dll') -Force
++    Copy-Item -LiteralPath (Join-Path $bridgeTools 'Launch-Veyra-PS5-Aux.ps1') -Destination $RuntimeDir -Force
++    $stagedPlayer = $package.files | Where-Object path -eq 'veyra_qml_ui.exe'
++    $builtPlayerHash = (Get-FileHash -LiteralPath (Join-Path $BuildDir 'veyra_qml_ui.exe')).Hash
++    if ($stagedPlayer.sha256 -ne $builtPlayerHash) { throw 'Staged Veyra executable differs from the build' }
++    Write-Host "Staged manifest covers $($package.files.Count) files; player SHA-256 $builtPlayerHash"
+     Write-Host "Staged $($dxil.Count) rebuilt shaders; $($reference.Count) official shader hashes match"
+     Write-Host "Veyra executable: $(Join-Path $app 'veyra_qml_ui.exe')"
+ }
+@@ -203,7 +226,12 @@ try {
+     Invoke-Checked $cmake @('--build', $BuildDir, '--parallel', "$Jobs", '--target',
+         'veyra_qml_ui', 'veyra_guidance_tests', 'veyra_runtime_probe', 'veyra_dlssg_unlock_probe',
+         'veyra_fg_harness', 'veyra_fsr_upscale_probe', 'veyra_frame_analyzer', 'veyra_live_timing_tests',
+-        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests')
++        'veyra_capture_corruption_tests', 'veyra_dlssg_camera_tests', 'veyra_portable_cleanup_tests',
++        'veyra_frame_analysis_tests', 'veyra_dlssg_lite_policy_tests', 'veyra_gpu_overlay_tests',
++        'veyra_capture_audio_tests', 'veyra_avermedia_carrier_tests', 'veyra_gamesub_paths_tests',
++        'veyra_video_overlay_layout_tests', 'veyra_ffx_version_select_tests', 'veyra_repair_fg_tests',
++        'veyra_presentation_pacing_tests', 'veyra_fg_motion_boundary_tests', 'veyra_srfg_depth_tests',
++        'veyra_hdmi_bitstream_tests', 'veyra_screenshot_alpha_tests')
+     if ($Stage) {
+         $targetList = & $ninja -C $BuildDir -t targets all
+         if ($LASTEXITCODE -ne 0) { throw 'Unable to list shader targets' }
+diff --git a/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1 b/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
+new file mode 100644
+index 0000000..790e2b5
+--- /dev/null
++++ b/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
+@@ -0,0 +1,39 @@
++$ErrorActionPreference = 'Stop'
++
++$runtimeDir = $PSScriptRoot
++$launcherExe = Join-Path $runtimeDir 'Veyra.exe'
++$bridgeDir = Join-Path $runtimeDir 'bridge'
++$bridgePy = Join-Path $bridgeDir 'bridge.py'
++$logDir = Join-Path $runtimeDir 'logs\bridge'
++
++if (Get-Process -Name 'veyra_qml_ui' -ErrorAction SilentlyContinue) {
++    Add-Type -AssemblyName System.Windows.Forms
++    [System.Windows.Forms.MessageBox]::Show(
++        'Close the running Veyra window before starting Veyra 2.2.5 PS5 Aux.',
++        'Veyra is running', [System.Windows.Forms.MessageBoxButtons]::OK,
++        [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
++    exit 1
++}
++
++$receiverPattern = '(?i)(?:^|\s)"?{0}"?\s+receive(?:\s|$)' -f [regex]::Escape($bridgePy)
++$receiver = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='py.exe'" |
++    Where-Object { $_.CommandLine -match $receiverPattern }
++if (!$receiver) {
++    $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
++    if (!$python) { $python = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
++    if (!$python) { throw 'Python is required to start the auxiliary guidance receiver.' }
++    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
++    $bridgeProcess = Start-Process -FilePath $python.Source `
++        -ArgumentList @('-u', '-B', ('"{0}"' -f $bridgePy), 'receive', '--bind', '192.168.137.1', '--peer', '192.168.137.220', '--port', '45941') `
++        -WorkingDirectory $bridgeDir -WindowStyle Hidden -PassThru `
++        -RedirectStandardOutput (Join-Path $logDir 'bridge_live.log') `
++        -RedirectStandardError (Join-Path $logDir 'bridge_live.err.log')
++    if ($bridgeProcess.WaitForExit(1000)) {
++        throw "Auxiliary receiver exited with code $($bridgeProcess.ExitCode). See $logDir\bridge_live.err.log."
++    }
++}
++
++$env:VEYRA_AUX_GUIDANCE = '1'
++if (!$env:VEYRA_AUX_MODE) { $env:VEYRA_AUX_MODE = 'hybrid' }
++if (!$env:VEYRA_AUX_NR) { $env:VEYRA_AUX_NR = '1' }
++Start-Process -FilePath $launcherExe -WorkingDirectory $runtimeDir -WindowStyle Normal
+diff --git a/tools/aux_guidance/README.zh-CN.md b/tools/aux_guidance/README.zh-CN.md
+index 1e4bdaf..c1cdbd9 100644
+--- a/tools/aux_guidance/README.zh-CN.md
++++ b/tools/aux_guidance/README.zh-CN.md
+@@ -84,6 +84,8 @@ cmake --build out/aux-app --target veyra_qml_ui --parallel 2
+ 
+ 运行图形应用需齐备 Qt 插件、构建生成的着色器、FFmpeg DLL 和所选后端的运行组件。Windows 研究工作区使用 `build-aux.ps1` 生成 Release，开发运行目录采用发行包布局。
+ 
++在 v2.2.5 移植分支中，运行 `pwsh -NoProfile -File .\build-aux.ps1` 构建 Release。构建完成后运行 `pwsh -NoProfile -File .\build-aux.ps1 -StageOnly`，使用同级 `veyra-official-v2.2.5` 中的 NVIDIA 标准包作为供体，将应用和桥接组件装入 `J:\veyra-aux-runtime-v225`。`-OfficialRoot` 接受包含 `Veyra-2.2.5-NVIDIA-win64-portable` 的上级目录，`-BridgeDecoder` 可指定 VGA2 原生解码器的来源。关闭当前 Veyra 后，从新运行目录执行 `Launch-Veyra-PS5-Aux.ps1`，接收器日志位于 `logs\bridge`。
++
+ ## 逐帧接入和回退
+ 
+ 1. 受控生产者在一帧内生成画面、运动和深度。测试渲染器将帧号同时写入颜色图块和回读记录，三个 staging 槽轮换。拷贝完成后用事件查询和非阻塞 Map 读回，槽忙时舍弃本次导出。按 GPU 提供的行距分别取运动、深度及亮度。实时模式把已完成的网格放入三项有界队列，独立线程向发送进程交接，发送进程随即发出 UDP。生产者可复用 `bridge.transmit(sock, address, frame, packed_grid)`。PS5 商业游戏上的连续生产者仍缺少能提供这三个同步输出的接口。

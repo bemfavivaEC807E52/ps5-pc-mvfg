@@ -3,6 +3,7 @@
 // Verifies ZeroGuidanceProvider: textures exist at the working extent, GPU
 // contents are all zero, metadata (provenance/sequence/epoch/reset flag) is
 // honest, and the reset boundary flag behaves.
+#include "AuxVga3Fixture.h"
 #include <cstdio>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include "veyra/gfx/D3D12DeviceContext.h"
 #include "veyra/guidance/ZeroGuidanceProvider.h"
 #include "veyra/pipeline/AuxGuidance.h"
+#include "AuxMailbox.h"
 #include <d3d12sdklayers.h>
 
 using namespace veyra;
@@ -35,8 +37,7 @@ void check(const char* name, bool ok) {
     else { std::printf("  [PASS] %s\n", name); }
 }
 
-// Diagnostic readback of a texture's first row region through a staging
-// texture (test-only path).
+// Diagnostic readback of a texture's top-left region (test-only path).
 bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
     DXGI_FORMAT format, uint32_t w, uint32_t h, std::vector<uint8_t>& out,
     D3D12_RESOURCE_STATES initial = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
@@ -104,12 +105,14 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
     ctx.directQueue()->Signal(ctx.fence(), v);
     if (!ctx.waitForFenceValue(v)) { return false; }
 
-    out.resize(rowBytes);
-    D3D12_RANGE wr{0, rowBytes};
+    out.resize(rowBytes*h);
+    const D3D12_RANGE read{0, rowPitch*(h-1) + rowBytes};
     uint8_t* mapped = nullptr;
-    if (FAILED(staging->Map(0, &wr, reinterpret_cast<void**>(&mapped)))) { return false; }
-    std::memcpy(out.data(), mapped, rowBytes);
-    staging->Unmap(0, nullptr);
+    if (FAILED(staging->Map(0, &read, reinterpret_cast<void**>(&mapped)))) { return false; }
+    for (unsigned y = 0; y < h; ++y)
+        std::memcpy(out.data() + y*rowBytes, mapped + y*rowPitch, rowBytes);
+    const D3D12_RANGE noWrite{0,0};
+    staging->Unmap(0, &noWrite);
     return true;
 }
 
@@ -229,44 +232,8 @@ void testAuxSelection(gfx::D3D12DeviceContext& ctx) {
 }
 
 namespace aux = pipeline::aux;
-
-struct AuxCell {
-    int16_t mx = 0, my = 0;
-    uint16_t z = 16384;
-};
-static_assert(sizeof(AuxCell) == 6);
-
-struct AuxMailbox {
-    std::wstring channel;
-    HANDLE mutex = nullptr, mapping = nullptr;
-    uint8_t* view = nullptr;
-
-    explicit AuxMailbox(const wchar_t* name) {
-        channel = L"Local\\VeyraAuxV1.Test.Phase2." + std::to_wstring(GetCurrentProcessId()) + L"." + name;
-        constexpr DWORD bytes = static_cast<DWORD>(aux::slots * aux::slotBytes);
-        mutex = CreateMutexW(nullptr, FALSE, (channel + L".Lock").c_str());
-        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes,
-                                     (channel + L".Frames").c_str());
-        if (mapping) view = static_cast<uint8_t*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes));
-    }
-
-    ~AuxMailbox() {
-        if (view) UnmapViewOfFile(view);
-        if (mapping) CloseHandle(mapping);
-        if (mutex) CloseHandle(mutex);
-    }
-
-    void publish(uint16_t w, uint16_t h, uint16_t rw, uint16_t rh, uint16_t gw, uint16_t gh,
-                 uint32_t stream, uint32_t frame, uint32_t flags, const std::vector<AuxCell>& cells,
-                 uint64_t received = veyra::pipeline::aux::qpcUs()) {
-        const uint32_t bytes = uint32_t(cells.size()*sizeof(AuxCell));
-        const aux::Entry e{{'V','G','M','2'}, stream, frame, frame-1, 25000ull*frame,
-                           rw, rh, w, h, gw, gh, .05f, 1.1f, received, flags, bytes, 0};
-        auto* slot = view + (frame % aux::slots)*aux::slotBytes;
-        std::memcpy(slot, &e, sizeof(e));
-        std::memcpy(slot + sizeof(e), cells.data(), bytes);
-    }
-};
+using veyra::testing::AuxCell;
+using veyra::testing::AuxMailbox;
 
 void testLumaThumb() {
     const auto testExtent = [](int w, int h, bool time) {
@@ -315,6 +282,43 @@ void testLumaThumb() {
     };
     check("aux-luma: 1440p NV12 and P010 match every scalar box sum",testExtent(2560,1440,true));
     check("aux-luma: non-integral box extents match the scalar reference",testExtent(323,181,false));
+
+    constexpr int w = 2560, h = 1440, nvStride = w+19, pStride = 2*w+31;
+    std::vector<uint8_t> nv12(size_t(nvStride)*h), p010(size_t(pStride)*h);
+    uint32_t noise = 0x82142ed9;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            noise = noise*1664525u+1013904223u;
+            const unsigned tile = unsigned(x/16+y/16)%4;
+            const uint16_t value = tile==0 ? 0x0000 : tile==1 ? 0xff00 :
+                                   tile==2 ? 0xffff : uint16_t(noise>>16);
+            nv12[size_t(y)*nvStride+x] = uint8_t(value>>8);
+            p010[size_t(y)*pStride+2*x] = uint8_t(value);
+            p010[size_t(y)*pStride+2*x+1] = uint8_t(value>>8);
+        }
+    }
+    for (const bool flipped : {false,true}) {
+        aux::LumaThumb nvThumb{}, pThumb{};
+        const int top = flipped ? h-1 : 0;
+        const int direction = flipped ? -1 : 1;
+        aux::extractLumaThumb(nv12.data()+size_t(top)*nvStride,direction*nvStride,w,h,false,nvThumb);
+        aux::extractLumaThumb(p010.data()+size_t(top)*pStride,direction*pStride,w,h,true,pThumb);
+        bool exact = nvThumb.valid && pThumb.valid;
+        for (unsigned y = 0; y < aux::kThumbH; ++y) {
+            for (unsigned x = 0; x < aux::kThumbW; ++x) {
+                unsigned sum = 0;
+                for (unsigned dy = 0; dy < 16; ++dy) {
+                    const size_t row = size_t(top+direction*int(16*y+dy))*pStride;
+                    for (unsigned dx = 0; dx < 16; ++dx) sum += p010[row+2*(16*x+dx)+1];
+                }
+                const auto expected = (sum+128)>>8;
+                const auto pos = y*aux::kThumbW+x;
+                exact &= nvThumb.y[pos] == expected && pThumb.y[pos] == expected;
+            }
+        }
+        check(flipped ? "aux-luma: negative-stride NV12/P010 match edge and noise boxes" :
+                        "aux-luma: positive-stride NV12/P010 match edge and noise boxes",exact);
+    }
 }
 
 bool submitAuxDepth(gfx::D3D12DeviceContext& ctx, aux::Input& input, unsigned parity);
@@ -851,9 +855,9 @@ gfx::ComPtr<ID3D12Resource> sampledTexture(gfx::D3D12DeviceContext& ctx, unsigne
     return commands.submit(ctx) ? texture : nullptr;
 }
 
-float halfMotion(const std::vector<uint8_t>& pixels, unsigned x) {
+float halfMotion(const std::vector<uint8_t>& pixels, unsigned x, unsigned component = 0) {
     uint16_t bits;
-    std::memcpy(&bits,pixels.data()+4*x,2);
+    std::memcpy(&bits,pixels.data()+4*x+2*component,2);
     const int exp = (bits >> 10) & 31;
     const float value = std::ldexp(float(bits & 1023) + (exp ? 1024.f : 0.f), (exp ? exp : 1) - 25);
     return (bits & 32768) ? -value : value;
@@ -1015,6 +1019,139 @@ void testAuxNrHud(gfx::D3D12DeviceContext& ctx) {
           read() && std::abs(depthPixel(z,7)-16440.f/65535.f) < .000001f);
 }
 
+void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
+    constexpr uint16_t w = 320, h = 180, gw = 20, gh = 12;
+    constexpr float fov = 1.1f, sourceNear = .05f;
+    const double sx = 0.5*w/(std::tan(double(fov)*0.5)*w/h);
+    const double sy = -0.5*h/std::tan(double(fov)*0.5);
+    const double cy = std::cos(.36), syaw = std::sin(.36), cp = std::cos(-.08), sp = std::sin(-.08);
+    const std::array<std::array<double,3>,3> rot{{
+        {cy,syaw*sp,syaw*cp}, {0,cp,-sp}, {-syaw,cy*sp,cy*cp}}};
+    const std::array<double,3> trans{.08,-.04,-.02};
+    const auto project = [&](double x, double y, uint16_t z) {
+        const double rx = (x + .5 - .5*w)/sx, ry = (y + .5 - .5*h)/sy;
+        const double iz = z/(65535.0*sourceNear);
+        std::array<double,3> q{};
+        for (unsigned r = 0; r < 3; ++r) q[r] = rot[r][0]*rx + rot[r][1]*ry + rot[r][2] + iz*trans[r];
+        return std::array<double,2>{sx*q[0]/q[2] + .5*w - .5, sy*q[1]/q[2] + .5*h - .5};
+    };
+    const uint16_t nearZ = 26214, farZ = 384;
+    const auto backgroundDepth = [&](unsigned y, unsigned x) -> uint16_t {
+        if (y < 4) return 0;
+        if (y < 9) return farZ;
+        return uint16_t(2800 + 35*x);
+    };
+    std::vector<AuxCell> cells(gw*gh);
+    for (unsigned y = 0; y < gh; ++y) {
+        for (unsigned x = 0; x < gw; ++x) {
+            auto& cell = cells[y*gw+x];
+            // The packed silhouette extends past the visible foreground.
+            if (x >= 6 && x < 10) {
+                cell = {4*16,0,nearZ};
+                continue;
+            }
+            cell.z = backgroundDepth(y,x);
+            const double px = (x + .5)*w/gw - .5, py = (y + .5)*h/gh - .5;
+            const auto dst = project(px,py,cell.z);
+            cell.mx = int16_t(std::lround(16*(dst[0] - px)));
+            cell.my = int16_t(std::lround(16*(dst[1] - py)));
+        }
+    }
+    const auto gray10 = [](unsigned value) { return 0xc0000000u | value | (value << 10) | (value << 20); };
+    const uint32_t foreground = 0xc0000000u | 975u | (120u << 10) | (810u << 20);
+    std::vector<uint32_t> previous(w*h), current(w*h);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            previous[y*w+x] = x >= 100 && x < 152 ? foreground :
+                gray10(unsigned(std::lround(430 + 240*std::sin(.29*x + .04*y) + 130*std::cos(.17*y - .09*x))));
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            if (x >= 96 && x < 148) {
+                current[y*w+x] = foreground;
+                continue;
+            }
+            const auto dst = project(x,y,backgroundDepth(y*gh/h,x*gw/w));
+            const double u = std::clamp(dst[0],0.0,double(w-1)), v = std::clamp(dst[1],0.0,double(h-1));
+            const unsigned u0 = unsigned(u), v0 = unsigned(v), u1 = std::min(u0+1,unsigned(w-1)), v1 = std::min(v0+1,unsigned(h-1));
+            const auto channel = [&](unsigned shift) {
+                const auto sample = [&](unsigned px, unsigned py) { return double((previous[py*w+px] >> shift) & 1023); };
+                return uint32_t(std::lround(std::lerp(std::lerp(sample(u0,v0),sample(u1,v0),u-u0),
+                                                       std::lerp(sample(u0,v1),sample(u1,v1),u-u0),v-v0))) << shift;
+            };
+            current[y*w+x] = 0xc0000000u | channel(0) | channel(10) | channel(20);
+        }
+    }
+    auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,previous);
+    auto next = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,current);
+    const aux::FusionInputs colors{next.Get(),prior.Get(),nullptr};
+    SetEnvironmentVariableW(L"VEYRA_AUX_MODE",L"hybrid");
+    struct Readback { std::vector<uint8_t> mv, z; aux::CameraMotion fit; bool ready = false, cutCleared = false; };
+    const auto run = [&](const wchar_t* name, bool enabled, bool estimate) {
+        SetEnvironmentVariableW(L"VEYRA_AUX_CAMERA_FUSE",enabled ? nullptr : L"0");
+        AuxMailbox box(name);
+        aux::Input input(box.channel.c_str());
+        Readback result;
+        if (!prior || !next || !box.view || !input.initialize(ctx.device(),w,h) || input.cameraFuseEnabled() != enabled)
+            return result;
+        const auto select = [&](uint32_t frame, uint32_t flags, bool reset) {
+            box.publish(w,h,w,h,gw,gh,1,frame,flags,cells);
+            return input.select({1,frame},w,h,reset,frame%2,nullptr,estimate);
+        };
+        (void)select(1,0,true);
+        TestCommands commands;
+        result.ready = select(2,0,false).mvValid && commands.begin(ctx) &&
+            input.record(commands.list.Get(),0,colors) == aux::Mode::Hybrid && commands.submit(ctx);
+        if (!result.ready) return result;
+        input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
+        result.fit = input.cameraMotion();
+        result.cutCleared = select(3,aux::FLAG_CUT,false).cut && !input.cameraMotion().valid;
+        result.ready = readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,result.mv,D3D12_RESOURCE_STATE_COMMON) &&
+            readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,result.z,D3D12_RESOURCE_STATE_COMMON);
+        return result;
+    };
+    const auto enabled = run(L"camera-fuse-on",true,true);
+    const auto disabled = run(L"camera-fuse-off",false,true);
+    const auto invalid = run(L"camera-fuse-invalid",true,false);
+    SetEnvironmentVariableW(L"VEYRA_AUX_CAMERA_FUSE",nullptr);
+    check("aux-camera-fuse: fitted pair, A/B override and invalid-fit baseline use the same color branch",
+          enabled.ready && disabled.ready && invalid.ready && enabled.fit.valid && disabled.fit.valid && !invalid.fit.valid);
+    if (!enabled.ready || !disabled.ready || !invalid.ready) return;
+    check("aux-camera-fuse: disabled and invalid fit produce byte-identical motion and depth",
+          disabled.mv == invalid.mv && disabled.z == invalid.z);
+    check("aux-camera-fuse: a cut clears the fit before the next FG record",enabled.cutCleared);
+    const unsigned inside = 75*w + 121;
+    check("aux-camera-fuse: foreground interior preserves motion and foreground depth exactly",
+          halfMotion(enabled.mv,inside) == 4.f && halfMotion(enabled.mv,inside,1) == 0.f &&
+          depthPixel(enabled.z,inside) == depthPixel(disabled.z,inside) && depthPixel(enabled.z,inside) < .21f);
+
+    const auto checkRim = [&](unsigned fromY, unsigned toY, uint16_t z, const char* label) {
+        unsigned selected = 0;
+        double maxSelectedError = 0;
+        const float expectedDepth = std::clamp((1000.f/999.9f)*(1.f - .1f*(z/65535.f)/sourceNear),0.f,1.f);
+        for (unsigned y = fromY; y < toY; ++y) {
+            for (unsigned x = 151; x < 158; ++x) {
+                const unsigned index = y*w+x;
+                const auto dst = project(x,y,z);
+                const auto error = [&](const auto& readback) {
+                    return std::hypot(halfMotion(readback.mv,index) - (dst[0]-x),
+                                      halfMotion(readback.mv,index,1) - (dst[1]-y));
+                };
+                const double e = error(enabled);
+                if (e < .25 && error(disabled) >= .25 && std::abs(depthPixel(enabled.z,index)-expectedDepth) < 1e-6f) {
+                    ++selected;
+                    maxSelectedError = std::max(maxSelectedError,e);
+                }
+            }
+        }
+        std::printf("aux-camera-fuse: %s selected=%u maxErrorPx=%.6f\n",label,selected,maxSelectedError);
+        check(label, selected >= 10);
+    };
+    checkRim(30,46,0,"sky rim uses sub-pixel rotation with infinite background depth");
+    checkRim(76,105,farZ,"finite rim uses sub-pixel rigid motion with the supplying background depth");
+}
+
+#include "AuxSparseGpuTests.h"
+
 void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
     constexpr uint16_t w = 64, h = 32, gw = 8, gh = 4;
     SetEnvironmentVariableW(L"VEYRA_AUX_MODE",name);
@@ -1166,6 +1303,8 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
          halfMotion(mv,20) == 4.f && depthPixel(z,20) > .49f);
 }
 
+#include "AuxLumaSyncTests.h"
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1271,8 +1410,11 @@ int wmain(int argc, wchar_t** argv) {
     testNoiseAwareSync(ctx);
     testLagHysteresis(ctx);
     testLeadPriorAndReplay(ctx);
+    testLumaFingerprintSync(ctx);
     testAuxNrExtentsAndFence(ctx);
     testAuxCameraLifecycle(ctx);
+    testAuxFuseCamera(ctx);
+    testAuxSparseBackground(ctx);
     testAuxNrHud(ctx);
     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
     testAuxFuse(ctx,L"native",aux::Mode::Native);

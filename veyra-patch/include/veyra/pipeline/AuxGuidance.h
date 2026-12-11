@@ -2,6 +2,7 @@
 // External motion and depth, synchronized to captured pictures.
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <memory>
 
 #include "veyra/pipeline/AuxCameraMotion.h"
@@ -17,6 +18,19 @@ constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
 constexpr uint64_t maxAgeUs = 400'000;
 constexpr uint32_t FLAG_CUT = 0x01u;
 constexpr uint32_t FLAG_MV_INVALID = 0x02u;
+constexpr uint32_t FLAG_HAS_LUMA_FP = 0x04u;
+constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
+constexpr unsigned lumaFpW = 16, lumaFpH = 9, maxSparse = 4096;
+using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
+
+struct SparseBgCell {
+    uint32_t index;
+    int16_t x, y;
+    uint16_t depth;
+    uint8_t quadMask;
+    uint8_t reserved = 0;
+};
+static_assert(sizeof(SparseBgCell) == 12 && offsetof(SparseBgCell, depth) == 8);
 
 struct Marker {
     uint32_t stream = 0, frame = 0;
@@ -75,6 +89,8 @@ struct SyncStats {
     uint64_t slips = 0, matched = 0, mvFallback = 0, depthHoldCount = 0;
     uint64_t checked = 0, clear = 0, own = 0;
     uint64_t minus2 = 0, minus1 = 0, plus1 = 0, plus2 = 0;
+    uint64_t fpHits = 0, fpLocked = 0;
+    float fpCorrelation = -1;
 };
 
 struct SyncReplayStats {
@@ -94,11 +110,12 @@ struct FusionInputs {
     ID3D12Resource* flow = nullptr;
 };
 
-// The render thread only tries the local shared-memory mutex; it never waits
-// for the network. A busy upload slot falls back until its own fence completes.
+// The render thread takes nonblocking UDP snapshots or tries the legacy
+// mailbox mutex. A busy upload slot falls back until its fence completes.
 class Input {
 public:
-    explicit Input(const wchar_t* channel = L"Local\\VeyraAuxV1");
+    // An explicit channel selects the shared-memory transport.
+    explicit Input(const wchar_t* channel = nullptr);
     ~Input();
     Input(const Input&) = delete;
     Input& operator=(const Input&) = delete;
@@ -107,6 +124,7 @@ public:
                      const LumaThumb* thumbnail = nullptr, bool estimateFgCameraMotion = true);
     Mode mode(const FusionInputs& inputs) const;
     Mode configuredMode() const;
+    bool cameraFuseEnabled() const;
     const SyncStats& syncStats() const;
     Mode record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs = {});
     Mode recordNr(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs = {}, bool useMotion = true);

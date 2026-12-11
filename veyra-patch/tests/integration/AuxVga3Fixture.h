@@ -1,0 +1,209 @@
+#pragma once
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include "AuxMailbox.h"
+#include "veyra/pipeline/AuxUdpReceiver.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <span>
+#include <thread>
+
+namespace veyra::testing {
+
+class AuxFixtureEnv {
+public:
+    explicit AuxFixtureEnv(const wchar_t* name) : name_(name) {
+        const auto capacity = GetEnvironmentVariableW(name, nullptr, 0);
+        if (capacity) {
+            previous_.resize(capacity);
+            previous_.resize(GetEnvironmentVariableW(name, previous_.data(), capacity));
+        }
+    }
+    AuxFixtureEnv(const AuxFixtureEnv&) = delete;
+    AuxFixtureEnv& operator=(const AuxFixtureEnv&) = delete;
+    ~AuxFixtureEnv() { set(previous_.empty() ? nullptr : previous_.c_str()); }
+
+    bool set(const wchar_t* value) const { return SetEnvironmentVariableW(name_, value) != FALSE; }
+
+private:
+    const wchar_t* name_;
+    std::wstring previous_;
+};
+
+// Send loopback datagrams to the registry-backed AuxUdpReceiver used by Input.
+// Raw strips keep fixture encoding independent of the donor LZ4 implementation.
+class AuxVga3Fixture {
+    using LumaFingerprint = pipeline::aux::LumaFingerprint;
+    using SparseBgCell = pipeline::aux::SparseBgCell;
+    using Bytes = std::vector<uint8_t>;
+
+public:
+    AuxVga3Fixture() {
+        auto probe = pipeline::aux::AuxUdpReceiver::listen(L"127.0.0.1:0", L"127.0.0.1");
+        if (!probe) return;
+        const auto port = probe->port();
+        probe.reset();
+        const std::wstring endpoint = L"127.0.0.1:" + std::to_wstring(port);
+        receiver_ = pipeline::aux::AuxUdpReceiver::acquire(endpoint, L"127.0.0.1");
+        if (!receiver_) return;
+
+        socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (socket_ == INVALID_SOCKET) return;
+        address_.sin_family = AF_INET;
+        address_.sin_addr.S_un.S_addr = htonl(INADDR_LOOPBACK);
+        address_.sin_port = htons(port);
+        ready_ = bind_.set(endpoint.c_str()) && peer_.set(L"127.0.0.1");
+    }
+    AuxVga3Fixture(const AuxVga3Fixture&) = delete;
+    AuxVga3Fixture& operator=(const AuxVga3Fixture&) = delete;
+    ~AuxVga3Fixture() { if (socket_ != INVALID_SOCKET) closesocket(socket_); }
+
+    explicit operator bool() const { return ready_; }
+
+    uint64_t publish(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                     uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                     const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
+        if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
+        if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
+        if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
+        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse);
+        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags));
+        for (const auto& packet : packets) {
+            const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
+                0, reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
+            if (sent != int(packet.size())) return 0;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto snapshot = receiver_->snapshot(frame % pipeline::aux::slots);
+            if (snapshot && snapshot.entry.stream == stream && snapshot.entry.frame == frame)
+                return snapshot.entry.receivedUs;
+            std::this_thread::yield();
+        }
+        return 0;
+    }
+
+    static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
+                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
+        Bytes wire(8);
+        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u)));
+        putBe(wire, 2, uint16_t(sparse.size()));
+        if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
+        const auto primary = wire.size();
+        for (unsigned top = 0; top < gridH; top += 32) {
+            const auto rows = std::min(32u, unsigned(gridH) - top);
+            const auto count = gridW * rows;
+            const auto start = wire.size();
+            wire.resize(start + 8 + count * 6);
+            putBe(wire, start, uint32_t(count * 6));
+            auto* planes = wire.data() + start + 8;
+            for (unsigned y = 0; y < rows; ++y) {
+                std::array<uint16_t,3> previous{};
+                for (unsigned x = 0; x < gridW; ++x) {
+                    const auto& c = cells[(top + y) * gridW + x];
+                    const std::array<uint16_t,3> current{uint16_t(c.mx), uint16_t(c.my), c.z};
+                    for (unsigned lane = 0; lane < current.size(); ++lane) {
+                        const auto delta = uint16_t(current[lane] - previous[lane]);
+                        const auto value = uint16_t((unsigned(delta) << 1u) ^ (0u - (delta >> 15u)));
+                        putPlanes(planes, count, y * gridW + x, lane, value);
+                    }
+                    previous = current;
+                }
+            }
+        }
+        putBe(wire, 4, uint32_t(wire.size() - primary));
+        if (!sparse.empty()) {
+            const auto start = wire.size();
+            const auto count = sparse.size();
+            wire.resize(start + 8 + count * 9);
+            putBe(wire, start, uint32_t(count * 9));
+            auto* planes = wire.data() + start + 8;
+            uint32_t previous = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& c = sparse[i];
+                putPlanes(planes, count, i, 0, uint16_t(c.index - previous));
+                putPlanes(planes, count, i, 1, uint16_t(c.x));
+                putPlanes(planes, count, i, 2, uint16_t(c.y));
+                putPlanes(planes, count, i, 3, c.depth);
+                planes[8 * count + i] = c.quadMask;
+                previous = c.index;
+            }
+        }
+        return wire;
+    }
+
+    static std::vector<Bytes> makePackets(std::span<const uint8_t> wire, uint16_t renderW,
+                                          uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                                          uint32_t stream, uint32_t frame, uint8_t flags,
+                                          unsigned version = 3) {
+        constexpr size_t metaSize = 52, headerSize = 60, chunkSize = 1140;
+        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3"};
+        Bytes meta(metaSize);
+        std::memcpy(meta.data(), magic[version], 4);
+        meta[4] = uint8_t(version);
+        meta[5] = flags;
+        putBe(meta, 6, uint16_t(headerSize));
+        putBe(meta, 8, stream);
+        putBe(meta, 12, frame);
+        putBe(meta, 16, frame - 1);
+        putBe(meta, 20, frame * 25'000ull);
+        putBe(meta, 28, renderW);
+        putBe(meta, 30, renderH);
+        putBe(meta, 32, renderW);
+        putBe(meta, 34, renderH);
+        putBe(meta, 36, gridW);
+        putBe(meta, 38, gridH);
+        putBe(meta, 40, std::bit_cast<uint32_t>(.05f));
+        putBe(meta, 44, std::bit_cast<uint32_t>(1.15f));
+        putBe(meta, 48, uint32_t(wire.size()));
+        const uint32_t crc = ~crc32(crc32(0xffffffffu, meta), wire);
+        const auto count = uint16_t((wire.size() + chunkSize - 1) / chunkSize);
+        std::vector<Bytes> packets(count);
+        for (uint16_t i = 0; i < count; ++i) {
+            auto& packet = packets[i];
+            packet = meta;
+            packet.resize(headerSize);
+            putBe(packet, 52, crc);
+            putBe(packet, 56, i);
+            putBe(packet, 58, count);
+            const auto offset = size_t(i) * chunkSize;
+            const auto part = wire.subspan(offset, std::min(chunkSize, wire.size() - offset));
+            packet.insert(packet.end(), part.begin(), part.end());
+        }
+        return packets;
+    }
+
+private:
+    template<class UInt>
+    static void putBe(Bytes& wire, size_t offset, UInt value) {
+        for (size_t i = 0; i < sizeof(UInt); ++i)
+            wire[offset + i] = uint8_t(value >> (8 * (sizeof(UInt) - 1 - i)));
+    }
+
+    static void putPlanes(uint8_t* planes, size_t count, size_t i, unsigned lane, uint16_t v) {
+        planes[(lane * 2) * count + i] = uint8_t(v);
+        planes[(lane * 2 + 1) * count + i] = uint8_t(v >> 8u);
+    }
+
+    static uint32_t crc32(uint32_t crc, std::span<const uint8_t> bytes) {
+        for (const auto byte : bytes) {
+            crc ^= byte;
+            for (unsigned bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1u) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+        }
+        return crc;
+    }
+
+    AuxFixtureEnv bind_{L"VEYRA_AUX_UDP_BIND"}, peer_{L"VEYRA_AUX_UDP_PEER"};
+    std::shared_ptr<pipeline::aux::AuxUdpReceiver> receiver_;
+    SOCKET socket_ = INVALID_SOCKET;
+    sockaddr_in address_{};
+    bool ready_ = false;
+};
+
+} // namespace veyra::testing

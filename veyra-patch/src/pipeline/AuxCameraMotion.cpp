@@ -336,11 +336,13 @@ CameraMotion estimateCameraMotion(const Entry& e, const uint8_t* payload,
     if (count < minSamples) return {};
     std::nth_element(scratch, scratch + count/2, scratch + count);
     const double medianRenderMv = std::sqrt(scratch[count/2]);
+    CameraMotion result;
+    result.scaleX = static_cast<float>(projection.scaleX);
+    result.scaleY = static_cast<float>(projection.scaleY);
     if (medianRenderMv < 0.25) {
-        CameraMotion still;
-        still.valid = true;
-        still.inlierRatio = 1.0f;
-        return still;
+        result.valid = true;
+        result.inlierRatio = 1.0f;
+        return result;
     }
     double medianMv = medianRenderMv*scaleX;
     if (!uniformScale) {
@@ -378,7 +380,6 @@ CameraMotion estimateCameraMotion(const Entry& e, const uint8_t* payload,
     const double medianError = std::sqrt(scratch[inliers/2]);
     if (medianError > std::max(2.5, 0.025*medianMv)) return {};
 
-    CameraMotion result;
     result.valid = true;
     result.medianErrorPx = static_cast<float>(medianError);
     result.inlierRatio = static_cast<float>(inlierRatio);

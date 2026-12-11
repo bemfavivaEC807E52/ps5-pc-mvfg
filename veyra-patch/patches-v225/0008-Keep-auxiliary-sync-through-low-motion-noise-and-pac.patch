@@ -1,0 +1,229 @@
+From 7b29b970a45926aecbe7b809db630f920b8c658b Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Sat, 5 Dec 2026 23:02:05 +0800
+Subject: [PATCH 08/28] Keep auxiliary sync through low-motion noise and packet
+ gaps
+
+(cherry picked from commit 445f45e63642b5ff86ec764d0c79358435bd197b)
+(cherry picked from commit 40f8f2e5431f03dda279ebe62b0bece53480dda3)
+---
+ src/pipeline/AuxGuidance.cpp                | 21 +++---
+ tests/integration/GuidanceProviderTests.cpp | 79 ++++++++++++++++++---
+ 2 files changed, 82 insertions(+), 18 deletions(-)
+
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 9614b9a..b44d419 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -245,14 +245,14 @@ struct CleanSync {
+     LumaThumb previous{};
+     SyncStats stats{};
+     uint32_t stream = 0, cutThrough = 0, searchFrame = 0, expectedFrame = 0;
+-    unsigned streak = 0, misses = 0;
++    unsigned streak = 0, misses = 0, absentMisses = 0;
+     bool cut = false, streamChanged = false, holdDepth = false, slipped = false;
+ 
+     void search() {
+         stats.state = SyncState::Search;
+         stats.match = {stream, 0};
+         stats.leadMs = 0;
+-        searchFrame = streak = misses = 0;
++        searchFrame = streak = misses = absentMisses = 0;
+         expectedFrame = 0;
+     }
+ 
+@@ -324,7 +324,7 @@ struct CleanSync {
+             stats.hasLearnedLead = true;
+         }
+         ++stats.matched;
+-        misses = 0;
++        misses = absentMisses = 0;
+     }
+ 
+     Candidate* match(const LumaThumb& current) {
+@@ -356,7 +356,8 @@ struct CleanSync {
+         if (!previous.valid) return nullptr;
+ 
+         const bool still = stats.r0 < staticResidual;
+-        const float lockThreshold = stats.r0 < 0.015f ? 0.96f : 0.85f;
++        const bool lowMotion = stats.r0 < 0.015f;
++        const float gapThreshold = lowMotion ? 0.96f : 0.85f;
+         if (stats.state != SyncState::Search) {
+             const uint32_t expected = expectedFrame;
+             auto* e = find(expected);
+@@ -396,17 +397,21 @@ struct CleanSync {
+                 if (score < bestScore) { bestScore = score; best = &c; }
+             }
+             if (best) stats.rhoBest = bestScore;
+-            if (e && withinLead(*e,current,85.0) && stats.rhoExpected >= 0 && stats.rhoExpected <= lockThreshold &&
+-                stats.rhoExpected - bestScore < slipMargin) {
++            // With little visual change, lighting and temporal noise can raise
++            // the residual even when the expected candidate is still the best.
++            if (e && stats.rhoExpected >= 0 && withinLead(*e,current,lowMotion ? 65.0 : 85.0) &&
++                (lowMotion || stats.rhoExpected <= 0.85f) &&
++                (!best || stats.rhoExpected - bestScore < slipMargin)) {
+                 accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
+                 return e;
+             }
+-            if (best && withinLead(*best,current,85.0) && bestScore <= lockThreshold && gapStatic(expected, best->entry.frame)) {
++            if (best && withinLead(*best,current,85.0) && bestScore <= gapThreshold && gapStatic(expected, best->entry.frame)) {
+                 accept(*best, current, SyncState::Locked);
+                 return best;
+             }
+             ++expectedFrame;
+-            if (++misses <= 2) {
++            const bool exhausted = e ? ++misses >= 3 : ++absentMisses > 8;
++            if (!exhausted) {
+                 holdDepth = true;
+                 return nullptr;
+             }
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 3037146..3130a19 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -340,14 +340,14 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+         std::fill(cells.begin(), cells.end(), AuxCell{q4, 0, 16384});
+         box.publish(w,h,rw,rh,gw,gh,stream,frame,flags,cells,received ? received : captureMs-40);
+     };
+-    const auto sample = [&](unsigned dx, aux::Marker marker = {}, bool reset = false) {
++    const auto sample = [&](unsigned dx, aux::Marker marker = {}, bool reset = false, unsigned lumaBias = 0) {
+         position += dx;
+         aux::LumaThumb t{};
+         t.valid = true;
+         t.captureMs = captureMs;
+         for (unsigned y = 0; y < aux::kThumbH; ++y)
+             for (unsigned x = 0; x < aux::kThumbW; ++x)
+-                t.y[y*aux::kThumbW+x] = texture(x+position,y);
++                t.y[y*aux::kThumbW+x] = uint8_t(std::min(255u,unsigned(texture(x+position,y))+lumaBias));
+         return input.select(marker,w,h,reset,frame%2,&t);
+     };
+     const auto moving = [&](int mv, unsigned dx, uint32_t flags = 0) {
+@@ -413,6 +413,23 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+         readBefore && readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,320,1,depthAfter,D3D12_RESOURCE_STATE_COMMON) &&
+         depthBefore == depthAfter && moving(16,16).mvValid && input.syncStats().depthHoldCount == holdsBeforeLoss + 3);
+ 
++    const auto absent = [&](unsigned count) {
++        bool allHeld = true;
++        for (unsigned i = 0; i < count; ++i) {
++            ++frame;
++            // Change luma by less than the motion floor on a still picture.
++            // Each capture pair advances even though no sideband arrived.
++            const auto s = sample(0,{},false,(i+1)%2);
++            allHeld &= held(s) && input.syncStats().state == Locked &&
++                       input.syncStats().r0 > 0.f && input.syncStats().r0 < .004f;
++        }
++        return allHeld;
++    };
++    const bool fiveAbsent = absent(5);
++    check("aux-sync: five absent frames hold depth and restore MV on the sixth",fiveAbsent && moving(20,20).mvValid &&
++          input.syncStats().state == Locked && input.syncStats().slips == 0 &&
++          input.syncStats().depthHoldCount == holdsBeforeLoss + 8);
++
+     const auto fallbackBeforeBurst = input.syncStats().mvFallback;
+     bool burst = true;
+     for (unsigned i = 0; i < 124; ++i) {
+@@ -432,13 +449,14 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+         hold &= s.depthValid && !s.mvValid && s.mvHoldActive;
+     }
+     check("aux-sync: ten-pair MV hold then recovery keeps depth", hold && moving(3,3).mvValid && input.syncStats().slips == 0);
++    const auto holdsBeforeContradiction = input.syncStats().depthHoldCount;
+     const auto fail0 = moving(-9,9);
+     const bool firstMiss = held(fail0) && input.syncStats().state == Locked;
+     const auto fail1 = moving(-10,10);
+     const auto fail2 = moving(-17,17);
+     check("aux-sync: third contradiction drops depth and preserves learned lead",firstMiss && held(fail1) &&
+           !fail2.depthValid && input.syncStats().state == Search && input.syncStats().slips == 1 &&
+-          input.syncStats().depthHoldCount == holdsBeforeLoss + 5 && input.syncStats().hasLearnedLead &&
++          input.syncStats().depthHoldCount == holdsBeforeContradiction + 2 && input.syncStats().hasLearnedLead &&
+           std::abs(input.syncStats().learnedLeadMs-40) < .001);
+ 
+     const auto distract = [&](int dx, uint32_t flags, uint32_t otherFrame, uint64_t received) {
+@@ -466,6 +484,18 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     const auto after400 = GetTickCount64();
+     publish(2,0,after400-401);
+     check("aux-sync: stale entry cannot be selected", !sample(2).depthValid);
++    const bool outageReady = moving(6,6).mvValid && submitAuxDepth(ctx,input,frame%2);
++    const auto holdsBeforeOutage = input.syncStats().depthHoldCount;
++    const auto slipsBeforeOutage = input.syncStats().slips;
++    // Remove future candidate fixtures so the simulated outage has no packets.
++    std::memset(box.view,0,aux::slots*aux::slotBytes);
++    const bool eightAbsent = absent(8);
++    ++frame;
++    const auto ninth = sample(0,{},false,1);
++    check("aux-sync: ninth absent frame drops depth and re-enters SEARCH",outageReady && eightAbsent &&
++          !ninth.depthValid && input.syncStats().state == Search && input.syncStats().slips == slipsBeforeOutage+1 &&
++          input.syncStats().depthHoldCount == holdsBeforeOutage+8);
++
+     ++stream;
+     publish(1,0);
+     check("aux-sync: optical marker still seeds before pairing", !sample(1,{stream,frame}).depthValid);
+@@ -482,26 +512,39 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: low-motion fixture initializes",ready);
+     if (!ready) return;
+     const uint64_t now = GetTickCount64();
+-    unsigned shift = 0, frame = 0, stream = 1, lead = 40;
+-    const auto picture = [&](unsigned step, bool reset = false) {
++    int shift = 0;
++    unsigned frame = 0, stream = 1, lead = 40;
++    const auto picture = [&](int step, bool reset = false, unsigned flicker = 0) {
+         shift += step;
+         aux::LumaThumb t{};
+         t.valid = true;
+         t.captureMs = now;
+         for (unsigned y = 0; y < aux::kThumbH; ++y)
+-            for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift);
++            for (unsigned x = 0; x < aux::kThumbW; ++x) t.y[y*aux::kThumbW+x] = uint8_t(x+shift+flicker*(y%2));
+         return input.select({},320,180,reset,frame%2,&t);
+     };
+-    const auto pair = [&](unsigned step, int16_t q4) {
+-        box.publish(320,180,320,180,8,4,stream,++frame,0,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),now-lead);
+-        return picture(step);
++    const auto publish = [&](unsigned sequence, int16_t q4) {
++        box.publish(320,180,320,180,8,4,stream,sequence,0,std::vector<AuxCell>(32,AuxCell{q4,0,16384}),now-lead);
++    };
++    const auto pair = [&](int step, int16_t q4, unsigned flicker = 0) {
++        publish(++frame,q4);
++        return picture(step,false,flicker);
+     };
+     (void)picture(0);
+     (void)pair(6,192);
+     (void)pair(9,288);
+     const auto lock = pair(12,384);
+-    const auto low = pair(2,8); // Two 8-bit codes R0, one quarter thumbnail pixel of warp.
+     const auto& stats = input.syncStats();
++    lead = 60;
++    const auto shimmer = pair(1,-7,1); // R0 = 1.5/255, rho = (1.5 + 7/32)/1.5.
++    std::printf("aux-sync: low-motion shimmer R0=%.5f rhoE=%.3f rhoBest=%.3f lead=%lld ms\n",
++                stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<long long>(stats.leadMs));
++    check("aux-sync: best expected frame stays locked through low-motion shimmer",lock.mvValid && shimmer.mvValid &&
++          std::abs(stats.r0-.006f) < .0002f && std::abs(stats.rhoExpected-1.15f) < .01f &&
++          stats.rhoExpected == stats.rhoBest && stats.state == aux::SyncState::Locked &&
++          stats.leadMs == 60 && stats.learnedLeadMs == 40.0 && stats.slips == 0);
++    lead = 40;
++    const auto low = pair(2,8,1); // Two 8-bit codes R0, one quarter thumbnail pixel of warp.
+     std::printf("aux-sync: adaptive low motion R0=%.5f rhoE=%.3f learnedLead=%.1f ms\n",
+                 stats.r0,stats.rhoExpected,stats.learnedLeadMs);
+     check("aux-sync: R0 about 0.008 with rho about 0.88 remains locked",lock.mvValid && low.mvValid &&
+@@ -517,6 +560,22 @@ void testNoiseAwareSync(gfx::D3D12DeviceContext& ctx) {
+     const auto second = pair(10,320);
+     check("aux-sync: full-mailbox warm lock immediately rebases the lead",!first.depthValid && second.mvValid &&
+           stats.state == aux::SyncState::Locked && stats.learnedLeadMs == 150.0);
++    const bool contradictionReady = second.mvValid && submitAuxDepth(ctx,input,frame%2);
++    bool contradiction = contradictionReady;
++    // A future match beats the first two expected entries. On the third pair,
++    // the picture reverses direction and the same entry becomes the contradiction.
++    publish(frame+3,48);
++    for (unsigned i = 0; i < 3; ++i) {
++        if (i < 2) publish(frame+1,-48);
++        ++frame;
++        const auto s = picture(i == 0 ? 1 : i == 1 ? 2 : -2,false,(i+1)%2);
++        contradiction &= stats.r0 > .004f && stats.r0 < .015f && stats.rhoExpected-stats.rhoBest >= .15f &&
++            !s.mvValid && (i < 2 ? s.depthValid && s.reusePreviousDepth && stats.state == aux::SyncState::Locked :
++                                    !s.depthValid && stats.state == aux::SyncState::Search);
++    }
++    std::printf("aux-sync: low-motion contradiction R0=%.5f rhoE=%.3f rhoBest=%.3f slips=%llu\n",
++                stats.r0,stats.rhoExpected,stats.rhoBest,static_cast<unsigned long long>(stats.slips));
++    check("aux-sync: a stronger low-motion candidate still causes a slip after three contradictions",contradiction && stats.slips == 1);
+     ++stream;
+     lead = 40;
+     check("aux-sync: only a new stream clears learned timing",!pair(9,288).depthValid &&

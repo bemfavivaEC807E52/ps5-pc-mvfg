@@ -1,6 +1,8 @@
 #include "veyra/pipeline/AuxGuidance.h"
+#include "veyra/pipeline/AuxUdpReceiver.h"
 #include "veyra/Log.h"
 #include "AuxFuse.h"
+#include "AuxLumaFingerprint.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -85,21 +88,34 @@ template<bool p010>
 void boxLuma16(const uint8_t* luma, ptrdiff_t stride, uint8_t* out) {
     constexpr unsigned cellBytes = p010 ? 32 : 16;
     const auto zero = _mm_setzero_si128();
-    for (unsigned y = 0; y < kThumbH; ++y) {
-        for (unsigned x = 0; x < kThumbW; ++x) {
-            auto sum = zero;
-            const auto* block = luma + ptrdiff_t(16*y)*stride + cellBytes*x;
-            for (unsigned dy = 0; dy < 16; ++dy) {
-                const auto* row = block + ptrdiff_t(dy)*stride;
-                auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row));
-                if constexpr (p010) {
-                    const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row+16));
-                    pixels = _mm_packus_epi16(_mm_srli_epi16(pixels,8),_mm_srli_epi16(right,8));
-                }
-                sum = _mm_add_epi16(sum,_mm_sad_epu8(pixels,zero));
-            }
-            *out++ = uint8_t((_mm_extract_epi16(sum,0) + _mm_extract_epi16(sum,4) + 128) >> 8);
+    const auto tileHalves = [&](const uint8_t* cell) {
+        auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cell));
+        if constexpr (p010) {
+            const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cell+16));
+            pixels = _mm_packus_epi16(_mm_srli_epi16(pixels,8),_mm_srli_epi16(right,8));
         }
+        return _mm_sad_epu8(pixels,zero);
+    };
+    const auto tilePair = [&](const uint8_t* cell) {
+        const auto left = tileHalves(cell), right = tileHalves(cell+cellBytes);
+        const auto sums = _mm_add_epi64(_mm_unpacklo_epi64(left,right),_mm_unpackhi_epi64(left,right));
+        return _mm_shuffle_epi32(sums,_MM_SHUFFLE(2,0,2,0));
+    };
+    static_assert(kThumbW%8==0);
+    for (unsigned y = 0; y < kThumbH; ++y) {
+        // At most 16*16*255 = 65280 per thumbnail cell.
+        alignas(16) uint16_t accum[kThumbW]{};
+        for (unsigned dy = 0; dy < 16; ++dy) {
+            const auto* row = luma + ptrdiff_t(16*y+dy)*stride;
+            for (unsigned x = 0; x < kThumbW; x += 8) {
+                const auto* cell = row + cellBytes*x;
+                const auto a = _mm_unpacklo_epi64(tilePair(cell),tilePair(cell+2*cellBytes));
+                const auto b = _mm_unpacklo_epi64(tilePair(cell+4*cellBytes),tilePair(cell+6*cellBytes));
+                auto* target = reinterpret_cast<__m128i*>(accum+x);
+                _mm_store_si128(target,_mm_add_epi16(_mm_load_si128(target),_mm_packs_epi32(a,b)));
+            }
+        }
+        for (const auto sum : accum) *out++ = uint8_t((unsigned(sum)+128)>>8);
     }
 }
 } // namespace
@@ -151,6 +167,7 @@ constexpr double leadWindowMs = 65.0;
 constexpr unsigned maxAbsentPairs = 8, shiftWins = 3;
 constexpr float searchThreshold = 0.75f, searchMargin = 0.08f, slipMargin = 0.15f;
 constexpr float warmSearchThreshold = 0.80f, warmSearchMargin = 0.05f;
+constexpr float fingerprintThreshold = 0.88f, fingerprintMargin = 0.04f;
 
 Mode readMode() {
     wchar_t value[16]{};
@@ -183,10 +200,12 @@ bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
     return false;
 }
 
-bool validEntry(const Entry& e, uint64_t now) {
+bool validEntry(const Entry& e, uint64_t now, bool embedded = false) {
+    const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
+        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
     return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
-        !(e.flags & ~(FLAG_CUT | FLAG_MV_INVALID)) && !e.reserved &&
+        !(e.flags & ~allowedFlags) && !e.reserved &&
         e.displayW && e.displayH && e.renderW && e.renderH &&
         e.gridW && e.gridH && e.gridW<=maxGridW && e.gridH<=maxGridH && e.gridW<=e.renderW && e.gridH<=e.renderH &&
         uint32_t(e.renderW)*e.displayH==uint32_t(e.renderH)*e.displayW &&
@@ -200,6 +219,7 @@ bool matchesCapture(const Entry& e, unsigned width, unsigned height, unsigned wo
 
 struct Candidate {
     Entry entry{};
+    AuxUdpReceiver::Snapshot udpSnapshot;
     uint8_t* payload = nullptr;
     bool fresh = false;
     bool sanityKnown = false, sanityRejected = false;
@@ -277,6 +297,10 @@ struct CleanSync {
     unsigned nextLeadError = 0;
     bool cut = false, postCut = false, streamChanged = false;
     bool holdDepth = false, depthOnly = false, slipped = false;
+    const bool lumaSync = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"VEYRA_AUX_LUMA_SYNC",value,2) != 1 || value[0] != L'0';
+    }();
 
     void search() {
         stats.state = SyncState::Search;
@@ -298,25 +322,37 @@ struct CleanSync {
         for (unsigned i = 0; i < slots; ++i) candidates[i].payload = data.data() + i*maxPayload;
     }
 
-    // Under the mailbox lock, copy only entries that changed. All payload
-    // scans and warps run on private memory after releasing the producer.
-    Entry snapshot(const uint8_t* view, unsigned w, unsigned h, unsigned workW, unsigned workH, uint64_t now) {
+    // Copy only changed candidates. The legacy caller holds the mailbox lock.
+    // UDP snapshots verify the sequence across the header and cell reads.
+    Entry snapshot(const uint8_t* view, const AuxUdpReceiver* udp, unsigned w, unsigned h,
+                   unsigned workW, unsigned workH, uint64_t now) {
         Entry mismatch{};
         for (unsigned i = 0; i < slots; ++i) {
             auto& c = candidates[i];
-            const auto* base = view + i*slotBytes;
-            Entry e;
-            std::memcpy(&e, base, sizeof(e));
-            c.fresh = validEntry(e, now) && e.frame % slots == i;
+            const auto* base = view ? view + i*slotBytes : nullptr;
+            AuxUdpReceiver::Snapshot snapshot;
+            Entry e{};
+            if (udp) {
+                snapshot = udp->snapshot(i);
+                e = snapshot.entry;
+            } else std::memcpy(&e, base, sizeof(e));
+            c.fresh = validEntry(e, now, udp != nullptr) && e.frame % slots == i;
             if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
                 c.fresh = false;
                 if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
                     mismatch = e;
             }
             if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
+            if (udp) {
+                if (!udp->copy(i, snapshot, {c.payload,e.bytes})) {
+                    c.fresh = false;
+                    c.entry = {};
+                    continue;
+                }
+            } else std::memcpy(c.payload, base + sizeof(e), e.bytes);
             c.entry = e;
+            c.udpSnapshot = snapshot;
             c.sanityKnown = c.sanityRejected = false;
-            std::memcpy(c.payload, base + sizeof(e), e.bytes);
         }
         return mismatch;
     }
@@ -341,6 +377,49 @@ struct CleanSync {
     bool eligible(Candidate& c) const {
         return c.fresh && c.entry.stream == stream && !(c.entry.flags & FLAG_CUT) &&
                c.entry.frame > cutThrough && !c.badMotion();
+    }
+
+    struct FingerprintVote {
+        Candidate* best = nullptr;
+        float score = -2.f, runnerUp = -2.f, expectedScore = -2.f;
+        unsigned scored = 0;
+
+        bool decisive() const {
+            return scored >= 2 && score >= fingerprintThreshold && score - runnerUp >= fingerprintMargin;
+        }
+    };
+
+    FingerprintVote fingerprintVote(const LumaThumb& current, uint32_t expected = 0) {
+        FingerprintVote vote;
+        if (!lumaSync) return vote;
+        RankedFingerprint captureRank{};
+        for (auto& c : candidates) {
+            if (!(c.entry.flags & FLAG_HAS_LUMA_FP) || !c.udpSnapshot || !c.fresh ||
+                (expected && (c.entry.frame <= stats.match.frame ||
+                              std::abs(int64_t(c.entry.frame) - expected) > 2))) continue;
+            const auto ms = lead(c,current);
+            if (ms < 0.0 || ms > 350.0 || !withinLead(c,current) || !eligible(c)) continue;
+            if (!captureRank.norm)
+                captureRank = rankFingerprint(boxLumaFingerprint(current));
+            if (!captureRank.norm) return {};
+            const auto candidateRank = rankFingerprint(c.udpSnapshot.lumaFp);
+            if (!candidateRank.norm) continue;
+            const auto score = rankZncc(captureRank,candidateRank);
+            ++vote.scored;
+            if (c.entry.frame == expected) vote.expectedScore = score;
+            if (score > vote.score) {
+                vote.runnerUp = vote.score;
+                vote.score = score;
+                vote.best = &c;
+            } else vote.runnerUp = std::max(vote.runnerUp,score);
+        }
+        return vote;
+    }
+
+    void recordFingerprint(float score, bool acquire) {
+        stats.fpCorrelation = score;
+        ++stats.fpHits;
+        if (acquire) ++stats.fpLocked;
     }
 
     Candidate* closestPrior(const LumaThumb& current, uint32_t after) {
@@ -403,7 +482,7 @@ struct CleanSync {
     Candidate* match(const LumaThumb& current) {
         cut = streamChanged = holdDepth = depthOnly = slipped = false;
         stats.r0 = previous.valid ? residual(current, previous) : 0;
-        stats.rhoExpected = stats.rhoBest = -1;
+        stats.rhoExpected = stats.rhoBest = stats.fpCorrelation = -1;
         const Candidate* newest = nullptr;
         for (const auto& c : candidates) {
             if (!c.fresh) continue;
@@ -428,7 +507,11 @@ struct CleanSync {
             search();
             if (streamChanged) return nullptr;
         }
-        if (!previous.valid) return nullptr;
+        // Keep the legacy first-pair seed. A VGA3 visual match can also
+        // establish its phase without a previous capture, using depth only.
+        if (!previous.valid && std::none_of(candidates.begin(),candidates.end(),[&](const Candidate& c) {
+            return lumaSync && c.fresh && (c.entry.flags & FLAG_HAS_LUMA_FP);
+        })) return nullptr;
 
         const bool still = stats.r0 < staticResidual;
         const bool active = stats.r0 >= activeResidual;
@@ -440,7 +523,9 @@ struct CleanSync {
                 return nullptr;
             }
             auto* prior = closestPrior(current, still ? stats.match.frame : expected - 1);
-            if (still && prior && prior->lowMedianMotion()) {
+            auto fingerprint = !active ? fingerprintVote(current,expected) : FingerprintVote{};
+            const auto canShiftByFingerprint = [&] { return fingerprint.decisive() && fingerprint.best != e; };
+            if (still && prior && prior->lowMedianMotion() && !canShiftByFingerprint()) {
                 // Never cross a cut while re-anchoring to a newer still pair.
                 if (cutBefore(prior->entry.frame)) return nullptr;
                 accept(*prior, current, SyncState::Coast);
@@ -464,10 +549,15 @@ struct CleanSync {
             const bool checked = active && stats.rhoExpected >= 0.f;
             const bool contradiction = best && best != e && stats.rhoExpected - bestScore >= slipMargin;
             const bool clear = checked && contradiction && bestScore <= lockThreshold;
+            const bool geometryExpected = e && stats.rhoExpected >= 0.f &&
+                withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
+                (!active || stats.rhoExpected <= lockThreshold) && !contradiction;
+            if (active && !clear && !geometryExpected) fingerprint = fingerprintVote(current,expected);
+            auto* phaseMatch = clear ? best : canShiftByFingerprint() ? fingerprint.best : nullptr;
             if (checked) ++stats.checked;
-            if (clear) {
+            if (phaseMatch) {
                 ++stats.clear;
-                const auto offset = int64_t(best->entry.frame) - expected;
+                const auto offset = int64_t(phaseMatch->entry.frame) - expected;
                 if (offset == -2) ++stats.minus2;
                 if (offset == -1) ++stats.minus1;
                 if (offset == 1) ++stats.plus1;
@@ -476,17 +566,24 @@ struct CleanSync {
                 phaseWins = direction == phaseDirection ? phaseWins + 1 : 1;
                 phaseDirection = direction;
                 if (phaseWins >= shiftWins) {
-                    if (cutBefore(best->entry.frame)) return nullptr;
+                    if (cutBefore(phaseMatch->entry.frame)) return nullptr;
                     ++stats.slips;
                     slipped = true;
-                    accept(*best,current,SyncState::Locked,true,true);
-                    return best;
+                    accept(*phaseMatch,current,SyncState::Locked,true,true);
+                    if (!clear) recordFingerprint(fingerprint.score,false);
+                    return phaseMatch;
                 }
             } else {
                 phaseWins = 0;
             }
-            if (e && stats.rhoExpected >= 0.f && withinLead(*e,current,active ? 85.0 : leadWindowMs) &&
-                (!active || stats.rhoExpected <= lockThreshold) && !contradiction) {
+            if (!phaseMatch && e && fingerprint.expectedScore >= fingerprintThreshold) {
+                if (cutBefore(e->entry.frame)) return nullptr;
+                // Similar pictures can confirm the expected phase without measuring a new lead.
+                accept(*e,current,SyncState::Locked,false);
+                recordFingerprint(fingerprint.expectedScore,false);
+                return e;
+            }
+            if (!phaseMatch && geometryExpected) {
                 if (checked) ++stats.own;
                 accept(*e, current, SyncState::Locked,stats.rhoExpected <= searchThreshold);
                 return e;
@@ -503,7 +600,7 @@ struct CleanSync {
             });
             if (!hitch) ++expectedFrame;
             if (prior && !hitch) stats.state = SyncState::Coast;
-            if (!clear && prior && !still) {
+            if (!phaseMatch && prior && !still) {
                 if (cutBefore(prior->entry.frame)) return nullptr;
                 // Timing keeps depth anchored while the visual lane waits for
                 // evidence. This does not commit a new frame offset or learn lead.
@@ -523,6 +620,15 @@ struct CleanSync {
             }
         }
         if (cut) { consumeCut(cutThrough); return nullptr; }
+        const auto fingerprint = fingerprintVote(current);
+        if (fingerprint.decisive()) {
+            if (cutBefore(fingerprint.best->entry.frame)) return nullptr;
+            accept(*fingerprint.best,current,SyncState::Locked,true);
+            recordFingerprint(fingerprint.score,true);
+            depthOnly = !previous.valid;
+            return fingerprint.best;
+        }
+        if (!previous.valid) return nullptr;
         if (auto* prior = closestPrior(current, cutThrough)) {
             if (still && prior->lowMedianMotion()) {
                 accept(*prior,current,SyncState::Coast);
@@ -639,7 +745,10 @@ public:
         for (unsigned i = 0; i < slots; ++i) {
             if (!(header.changed & (1u << i))) continue;
             const auto& c = sync.candidates[i];
-            append(&c.entry,sizeof(c.entry));
+            // VAUXD01 contains only motion, so preserve its legacy flag contract.
+            Entry stored = c.entry;
+            stored.flags &= FLAG_CUT | FLAG_MV_INVALID;
+            append(&stored,sizeof(stored));
             for (unsigned offset = 0; offset < c.entry.bytes; offset += 6) append(c.payload+offset,sizeof(Motion));
             previous_[i] = c.entry;
         }
@@ -795,9 +904,28 @@ bool replaySyncDump(const wchar_t* path, SyncReplayStats& result) {
     return frames && !file.bad();
 }
 
+struct alignas(16) AuxDispatchParams {
+    uint32_t w, h, gw, gh, rw, rh;
+    float nearM;
+    uint32_t flow, resetHud, hasColor;
+    uint32_t sparseCount = 0, padding = 0;
+    float camRows[3][4]{};
+    float camScale[2]{};
+    uint32_t useCamCandidate = 0;
+    float camPad = 0;
+};
+static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
+static_assert(offsetof(AuxDispatchParams,camRows) == 48);
+static_assert(offsetof(AuxDispatchParams,camScale) == 96);
+static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
+static_assert(sizeof(AuxDispatchParams) == 112);
+
 struct Input::Impl {
     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
     std::wstring mapName, lockName;
+    std::shared_ptr<AuxUdpReceiver> udp;
+    std::array<SparseBgCell, maxSparse> sparseScratch;
+    bool useDefaultTransport = false;
     HANDLE mapping = nullptr, mutex = nullptr;
     const uint8_t* view = nullptr;
     ULONGLONG retryAt = 0;
@@ -808,6 +936,11 @@ struct Input::Impl {
         ComPtr<ID3D12Resource> motion, depth, hud;
     } fg, nr;
     static constexpr unsigned descriptorsPerOutput = 9;
+    static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
+    static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
+    static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
+    static_assert(sparseIndexOffset % 16 == 0 && sparseEntryOffset % 16 == 0);
+    static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,quadMask) == 10);
     Marker last{};
     Entry meta{};
     unsigned mvHoldPairsRemaining = 0;
@@ -817,6 +950,10 @@ struct Input::Impl {
     std::array<unsigned,3> warnedMapping{};
     std::array<unsigned,5> warnedExtent{};
     Mode configured = readMode();
+    bool cameraFuse = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"VEYRA_AUX_CAMERA_FUSE",value,2) != 1 || value[0] != L'0';
+    }();
     float fgFovY = 0;
     CameraMotion stagedCamera[2]{}, fgCamera;
     std::array<uint8_t, maxPayload> markerCameraPayload;
@@ -829,6 +966,8 @@ struct Input::Impl {
     ComPtr<ID3D12Fence> uploadFence[2];
     uint64_t readThrough[2]{};
     uint8_t* mapped[2]{};
+    unsigned sparseCounts[2]{};
+    bool sparseEnabled = false;
     // These bits belong to the next graph submission for this upload parity.
     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
     bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -895,7 +1034,22 @@ struct Input::Impl {
         stagedCamera[0] = stagedCamera[1] = fgCamera = {};
     }
 
-    void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode, const FusionInputs& inputs);
+    void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode,
+                  const FusionInputs& inputs, const CameraMotion* camera = nullptr);
+
+    // The primary cell data and its sparse regions share the existing per-parity
+    // upload fence. A frame without sparse entries leaves both regions untouched.
+    void stageSparse(unsigned parity, std::span<const SparseBgCell> sparse) {
+        if (!sparseEnabled || sparse.empty()) return;
+        auto* indices = reinterpret_cast<uint16_t*>(mapped[parity] + sparseIndexOffset);
+        auto* entries = mapped[parity] + sparseEntryOffset;
+        const auto roundedCells = (unsigned(meta.gridW) * meta.gridH + 1u) & ~1u;
+        std::fill_n(indices, roundedCells, uint16_t{0});
+        for (unsigned i = 0; i < sparse.size(); ++i)
+            indices[sparse[i].index] = uint16_t(i + 1);
+        std::memcpy(entries, sparse.data(), sparse.size_bytes());
+        sparseCounts[parity] = unsigned(sparse.size());
+    }
 
     Selection stage(const Entry& e, const uint8_t* payload, unsigned parity, bool badMotion) {
         Selection result;
@@ -909,38 +1063,63 @@ struct Input::Impl {
         } else result.mvValid = true;
         std::memcpy(mapped[parity], payload, e.bytes);
         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
+        sparseCounts[0] = sparseCounts[1] = 0;
         meta = e;
         return result;
     }
 };
 
-Input::Input(const wchar_t* channel) : p_(std::make_unique<Impl>(channel)) {}
+Input::Input(const wchar_t* channel)
+    : p_(std::make_unique<Impl>(channel ? channel : L"Local\\VeyraAuxV1")) {
+    p_->useDefaultTransport = !channel;
+}
 Input::~Input() = default;
 
 bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, unsigned nrW, unsigned nrH) {
     if (!device || !width || !height || width>8192 || height>8192 ||
         bool(nrW) != bool(nrH) || nrW>8192 || nrH>8192) return false;
     auto& p = *p_;
+    if (p.useDefaultTransport) {
+        wchar_t bind[22]{}, peer[16]{};
+        const auto bindSize = GetEnvironmentVariableW(L"VEYRA_AUX_UDP_BIND", bind, DWORD(std::size(bind)));
+        if (bindSize) {
+            if (bindSize >= std::size(bind) ||
+                GetEnvironmentVariableW(L"VEYRA_AUX_UDP_PEER", peer, DWORD(std::size(peer))) >= std::size(peer)) {
+                log::warn("aux-udp", "IPv4 bind or peer exceeds the supported length");
+                return false;
+            }
+            p.udp = AuxUdpReceiver::acquire(bind, peer);
+            if (!p.udp) return false;
+            p.sync.prepare();
+        }
+    }
     p.device = device;
+    wchar_t sparseSetting[2]{};
+    p.sparseEnabled = p.udp && p.configured != Mode::Raw &&
+        (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
-    D3D12_ROOT_PARAMETER params[4]{};
+    D3D12_ROOT_PARAMETER params[6]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants={0,0,10};
+    params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[1].Descriptor={0,0};
     params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[2].DescriptorTable={1,&uav};
     params[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[3].DescriptorTable={1,&srv};
+    params[4].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[4].Descriptor={4,0};
+    params[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[5].Descriptor={5,0};
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sampler.MaxAnisotropy = 1;
     sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    D3D12_ROOT_SIGNATURE_DESC sig{4,params,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_ROOT_SIGNATURE_DESC sig{UINT(std::size(params)),params,1,&sampler,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob;
     if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
         FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root)))) return false;
@@ -994,7 +1173,9 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     };
     if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
-    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width=maxPayload+4; desc.Height=1;
+    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width=p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
+    desc.Height=1;
     desc.DepthOrArraySize=desc.MipLevels=1; desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     const D3D12_RANGE noRead{0,0};
     for (unsigned i=0;i<2;++i) {
@@ -1023,6 +1204,12 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     // If a discarded list never reached submitted(), its outputs are not ready.
     p.fgRecorded[parity] = p.nrRecorded[parity] = false;
     const auto now = qpcUs();
+    const auto stageSparse = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
+        if (!p.sparseEnabled || !selection.mvValid || !snapshot.sparseCount || snapshot.sparseCount > maxSparse) return;
+        auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
+        const auto index = snapshot.entry.frame % slots;
+        if (p.udp->copySparse(index, snapshot, cells)) p.stageSparse(parity, cells);
+    };
     if (current || !thumbnail || !thumbnail->valid) {
         if (current && p.sync.previous.valid) {
             p.sync.reset();
@@ -1031,12 +1218,22 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
             p.invalidateOutputs();
         }
         if (reset || !current || !previous || current.stream != previous.stream ||
-            current.frame <= previous.frame || !p.canUpload(parity) || !p.lockMailbox(now,width,height,current.stream)) return {};
-        const auto* base = p.view + (current.frame % slots)*slotBytes;
-        Entry e;
-        std::memcpy(&e, base, sizeof(e));
+            current.frame <= previous.frame || !p.canUpload(parity)) return {};
+        const unsigned index = current.frame % slots;
+        const uint8_t* payload = nullptr;
+        AuxUdpReceiver::Snapshot udpSnapshot;
+        Entry e{};
+        if (p.udp) {
+            udpSnapshot = p.udp->snapshot(index);
+            e = udpSnapshot.entry;
+        } else {
+            if (!p.lockMailbox(now,width,height,current.stream)) return {};
+            const auto* base = p.view + index*slotBytes;
+            std::memcpy(&e, base, sizeof(e));
+            payload = base + sizeof(e);
+        }
         Selection result;
-        const bool matchingMarker = validEntry(e,now) && e.stream == current.stream && e.frame == current.frame;
+        const bool matchingMarker = validEntry(e,now,bool(p.udp)) && e.stream == current.stream && e.frame == current.frame;
         if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
             e.previous == previous.frame &&
             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
@@ -1045,14 +1242,19 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
                 p.invalidateOutputs();
                 result.cut = true;
             } else {
-                const auto* payload = base + sizeof(e);
+                if (p.udp) {
+                    auto cells = std::span(p.markerCameraPayload).first(e.bytes);
+                    if (!p.udp->copy(index, udpSnapshot, cells)) return {};
+                    payload = cells.data();
+                }
                 const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
                 result = p.stage(e, payload, parity, bad);
-                if (estimateFgCameraMotion && result.mvValid)
+                stageSparse(udpSnapshot, result);
+                if (!p.udp && estimateFgCameraMotion && result.mvValid)
                     std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
             }
         }
-        ReleaseMutex(p.mutex);
+        if (!p.udp) ReleaseMutex(p.mutex);
         if (matchingMarker) p.warnExtent(e,width,height);
         if (estimateFgCameraMotion && result.depthValid && result.mvValid)
             p.stagedCamera[parity] = estimateCameraMotion(e,p.markerCameraPayload.data(),p.fg.width,p.fg.height);
@@ -1060,9 +1262,9 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     }
 
     p.sync.prepare();
-    if (p.lockMailbox(now,width,height,p.sync.stream)) {
-        const auto mismatch = p.sync.snapshot(p.view,width,height,p.fg.width,p.fg.height,now);
-        ReleaseMutex(p.mutex);
+    if (p.udp || p.lockMailbox(now,width,height,p.sync.stream)) {
+        const auto mismatch = p.sync.snapshot(p.view,p.udp.get(),width,height,p.fg.width,p.fg.height,now);
+        if (!p.udp) ReleaseMutex(p.mutex);
         p.warnExtent(mismatch,width,height);
     } else {
         for (auto& c : p.sync.candidates) c.fresh = false;
@@ -1091,6 +1293,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
 
     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
     if (p.sync.depthOnly) result.mvValid = false;
+    stageSparse(candidate->udpSnapshot, result);
     if (!result.mvValid) ++p.sync.stats.mvFallback;
     if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
         !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
@@ -1099,14 +1302,15 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
 }
 
 Mode Input::configuredMode() const { return p_->configured; }
+bool Input::cameraFuseEnabled() const { return p_->cameraFuse; }
 const SyncStats& Input::syncStats() const { return p_->sync.stats; }
 
 Mode Input::mode(const FusionInputs& inputs) const {
-    return p_->fg.fuse && inputs.current && inputs.previous && inputs.flow ? p_->configured : Mode::Raw;
+    return p_->fg.fuse && inputs.current && inputs.previous ? p_->configured : Mode::Raw;
 }
 
 void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& out,
-                           Mode active, const FusionInputs& inputs) {
+                           Mode active, const FusionInputs& inputs, const CameraMotion* camera) {
     auto* mv = out.motion.Get();
     auto* z = out.depth.Get();
     const D3D12_RESOURCE_BARRIER before[] = {change(mv,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -1116,12 +1320,26 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     list->SetDescriptorHeaps(1,heaps);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
-    struct Params { uint32_t w,h,gw,gh,rw,rh; float nearM; uint32_t flow,resetHud,hasColor; };
     const bool hasColor = inputs.current && inputs.previous;
-    const Params c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
-                   active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
-    list->SetComputeRoot32BitConstants(0,10,&c,0);
-    list->SetComputeRootShaderResourceView(1,upload[parity]->GetGPUVirtualAddress());
+    AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
+                        active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
+    if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
+    if (active != Mode::Raw && hasColor && camera && camera->valid) {
+        for (unsigned row = 0; row < 3; ++row) {
+            std::copy_n(camera->rot[row],3,c.camRows[row]);
+            c.camRows[row][3] = camera->trans[row];
+        }
+        c.camScale[0] = camera->scaleX;
+        c.camScale[1] = camera->scaleY;
+        c.useCamCandidate = 1;
+    }
+    list->SetComputeRoot32BitConstants(0,sizeof(c)/sizeof(uint32_t),&c,0);
+    const auto uploadAddress = upload[parity]->GetGPUVirtualAddress();
+    list->SetComputeRootShaderResourceView(1,uploadAddress);
+    if (active != Mode::Raw) {
+        list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
+        list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
+    }
     auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += out.descriptorBase*descriptorSize;
     list->SetComputeRootDescriptorTable(2,gpu);
@@ -1154,7 +1372,7 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
 Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs) {
     auto& p = *p_;
     const auto active = mode(inputs);
-    p.dispatch(list,parity,p.fg,active,inputs);
+    p.dispatch(list,parity,p.fg,active,inputs,p.cameraFuse ? &p.stagedCamera[parity] : nullptr);
     p.fgRecorded[parity] = true;
     p.fgFovY = p.meta.fovY;
     p.fgCamera = p.stagedCamera[parity];

@@ -1,0 +1,45 @@
+From 47266593feca80ec80237898499d48e88c57523e Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:17:40 +0800
+Subject: [PATCH 16/28] Log DXGI scanout timing alongside periodic stats
+
+---
+ src/engine/EngineController.cpp | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/engine/EngineController.cpp b/src/engine/EngineController.cpp
+index 7a02821..9755f89 100644
+--- a/src/engine/EngineController.cpp
++++ b/src/engine/EngineController.cpp
+@@ -7107,11 +7107,19 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     calibrate(ring.queue(),"graph");
+                     calibrate(presenter?presenter->presentationQueue():nullptr,"present");
+                 }
+-                if(veyra::log::verboseFrameLogs()&&Clock::now()>=nextTimingLog){const auto [retained,overwritten]=Logger::instance().frameTraceSize();
++                const bool timingLogDue=Clock::now()>=nextTimingLog;
++                if(timingLogDue&&scanoutTelemetry.supported){
++                    veyra::log::info("scanout-stats",std::format(
++                        "fps={:.6g} low1Fps={:.6g} displayLow1Fps={:.6g} displayed={} drops={} repeats={} fixedSlots={}",
++                        scanoutFpsOpt.value_or(-1.0),scanoutTelemetry.low1Fps.value_or(-1.0),
++                        scanoutTelemetry.displayLow1Fps.value_or(-1.0),scanoutTelemetry.displayedTotal,
++                        scanoutTelemetry.dropsTotal,scanoutTelemetry.repeatsTotal,scanoutTelemetry.fixedRefreshSlotCounters));
++                }
++                if(timingLogDue&&veyra::log::verboseFrameLogs()){const auto [retained,overwritten]=Logger::instance().frameTraceSize();
+                     veyra::log::info("frame-trace",std::format("retained={} capacity=8192 overwritten={} (records available in diagnostic preview)",retained,overwritten));}
+-                if(options.settings.multiplier>1&&Clock::now()>=nextTimingLog)
++                if(timingLogDue&&options.settings.multiplier>1)
+                     veyra::log::info("fg-validity",std::format("revision={} candidate={} valid={} invalid={} providerDisabled={} contentPolicy={} sourceTransportFps={} backend={} (invalid = disabled by the provider; no automatic content-rate/multiplier rewrite)",options.settings.revision,graphStats.fgSubmittedCandidates,graphStats.fgGeneratedFrames,graphStats.fgDisabledFrames,graphStats.fgProviderDisabled,int(options.settings.content),activeSource->info().averageFps,frameGenerationBackendName(options.settings.frameGenerationBackend)));
+-                if(!isCapture&&Clock::now()>=nextTimingLog){const double playbackSpeedNow=[&]{std::lock_guard lock(mutex_);return snapshot_.playbackSpeed;}();
++                if(timingLogDue&&!isCapture){const double playbackSpeedNow=[&]{std::lock_guard lock(mutex_);return snapshot_.playbackSpeed;}();
+                 // present-deviation / output-queue are folded into the
+                 // player-timing line below (sweep E5); the separate lines stay
+                 // available under VEYRA_VERBOSE_FRAME_LOGS for old tooling.
+@@ -7121,7 +7129,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                 veyra::log::info("output-queue",std::format("pendingFrames={} enhancementProcessingMs={:.3f} extraDelayEstimateMs={:.3f}",dashboard.pendingOutputFrames,dashboard.enhancementProcessing.mean.value_or(-1),dashboard.cpuTiming[size_t(diagnostics::CpuStage::EnhancementDelayEstimate)].mean.value_or(-1)));}
+                 uint64_t vramBudget=0,vramUsage=0;ctx.videoMemoryInfo(vramBudget,vramUsage);watchVram(vramUsage,vramBudget);
+                 veyra::log::info("player-timing",std::format("vramMiB={} budgetMiB={} revision={} decodeP95Ms={:.3f} graphSubmitP95Ms={:.3f} gpuReadyP95Ms={:.3f} presentP95Ms={:.3f} gpuColorP95Ms={:.3f} gpuSrP95Ms={:.3f} gpuFlowP95Ms={:.3f} gpuNrP95Ms={:.3f} gpuNrL1P95Ms={:.3f} gpuNrL2P95Ms={:.3f} gpuNrL3P95Ms={:.3f} gpuNrL4P95Ms={:.3f} gpuResidualP95Ms={:.3f} gpuFgBatchP95Ms={:.3f} gpuBlitP95Ms={:.3f} slotWaits={} slotWaitMs={:.3f} commandSubmits={} displaySubmits={} expiredGenerated={} previewSkipped={} playbackSpeed={:.3f} processed={} entryAbsP95Ms={:.3f} returnAbsP95Ms={:.3f} pendingFrames={} enhancementProcessingMs={:.3f}",vramUsage>>20,vramBudget>>20,options.settings.revision,decodeTimes.p95(),processCpuP95Ms,liveScheduler?completed.readyP95:gpuReadyTimes.p95(),presentP95,gpuP95(diagnostics::GpuStage::Color),gpuP95(diagnostics::GpuStage::Sr),gpuP95(diagnostics::GpuStage::Flow),gpuP95(diagnostics::GpuStage::Nr),gpuP95(diagnostics::GpuStage::NrLayer0),gpuP95(diagnostics::GpuStage::NrLayer1),gpuP95(diagnostics::GpuStage::NrLayer2),gpuP95(diagnostics::GpuStage::NrLayer3),gpuP95(diagnostics::GpuStage::Residual),gpuP95(diagnostics::GpuStage::FgBatch),gpuP95(diagnostics::GpuStage::Blit),slotWaitCount,slotWaitMilliseconds,commandSubmits,submitted,expired,measured.flow.counters.previewSkippedBeforeGraph,playbackSpeedNow,sourceFrames-statsSourceBase,presentEntryDeviation.p95(),lateP95Ms,dashboard.pendingOutputFrames,dashboard.enhancementProcessing.mean.value_or(-1)));nextTimingLog=Clock::now()+std::chrono::seconds(1);}
+-                if(isCapture&&Clock::now()>=nextTimingLog){
++                if(timingLogDue&&isCapture){
+                     logFrameFlow(measured.flow,"active");
+                     const auto rates=snapshot();
+                     // Adapter memory every second: a long session that slowly runs out of video

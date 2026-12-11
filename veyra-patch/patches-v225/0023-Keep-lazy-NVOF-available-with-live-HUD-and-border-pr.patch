@@ -1,0 +1,185 @@
+From bd8dbb67fe64e90deaf8bf409b92bad8c3fb8454 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:06:54 +0800
+Subject: [PATCH 23/28] Keep lazy NVOF available with live HUD and border
+ protection
+
+---
+ include/veyra/diagnostics/GpuTimer.h |  1 +
+ src/pipeline/EnhanceGraph.cpp        | 49 +++++++++++++++-------------
+ tests/integration/RepairFgTests.cpp  | 34 +++++++++++++++++--
+ 3 files changed, 60 insertions(+), 24 deletions(-)
+
+diff --git a/include/veyra/diagnostics/GpuTimer.h b/include/veyra/diagnostics/GpuTimer.h
+index 855f2d6..aa8e3b6 100644
+--- a/include/veyra/diagnostics/GpuTimer.h
++++ b/include/veyra/diagnostics/GpuTimer.h
+@@ -46,6 +46,7 @@ public:
+     }
+     void identity(pipeline::FrameIdentity id){if(active_>=0)pending_[active_].id=id;}
+     void mark(ID3D12GraphicsCommandList* list,GpuStage stage,bool end=false){if(active_<0)return;unsigned i=unsigned(stage);list->EndQuery(heap_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,active_*stride+i*2+unsigned(end));if(end)pending_[active_].mask|=1ull<<i;}
++    bool recorded(GpuStage stage)const{return active_>=0&&(pending_[active_].mask&(1ull<<unsigned(stage)))!=0;}
+     void resolve(ID3D12GraphicsCommandList* list){if(active_<0)return;const auto mask=pending_[active_].mask;if(!mask)return;
+         unsigned i=0;
+         while(i<stages){
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 56f4365..cfe8c47 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -86,6 +86,13 @@ namespace {
+ 
+ constexpr int64_t usPerSecond = 1000000;
+ float uintBits(uint32_t v) { return std::bit_cast<float>(v); }
++bool lazyAuxNvofEnabled() {
++    static const bool enabled=[] {
++        wchar_t value[2]{};
++        return GetEnvironmentVariableW(L"VEYRA_AUX_LAZY_NVOF",value,2)!=1||value[0]!=L'0';
++    }();
++    return enabled;
++}
+ // RTX Video SR passes. The final pass (SR input -> SR output) takes the second
+ // quality under double SR; the first pass (source -> first result) exists only
+ // there. Each pass runs its own family's runtime: NGX for the standard family,
+@@ -1226,17 +1233,6 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+     // then costs no reopen and warm-up.
+     if (desc_.nrSessionParking && nrEnabled_) LmxxfNrBackend::releaseParked("not reused by the new graph");
+     if (supersededAt("after-ngx-features")) return false;
+-    if (!initBorderGuard()) return false;
+-    if (!initFgAntiFlicker()) return false;
+-    failedBackend_=engine::FailedBackend::Infrastructure;
+-    if(desc_.hdrWorking()){
+-        const bool finalTemporal=fsrSrBackend_||xessSrBackend_||fsr4SrBackend_||(srBackend_&&srBackend_->created());
+-        const bool firstTemporal=firstFsrSrBackend_||firstXessSrBackend_||firstFsr4SrBackend_||(firstDlssSrBackend_&&firstDlssSrBackend_->created());
+-        if(finalTemporal&&!createSignedHdrRestore(srHdrRestore_,workW_,workH_))return false;
+-        if(firstTemporal&&!createSignedHdrRestore(firstSrHdrRestore_,desc_.firstSrWidth,desc_.firstSrHeight))return false;
+-    }
+-    if (!createComputePasses()) return false;
+-
+     const bool fgAuxEnabled = fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow();
+     const bool nrAuxEnabled = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && aux::nrGuidanceEnabled();
+     if (aux::guidanceEnabled() && (fgAuxEnabled || nrAuxEnabled)) {
+@@ -1247,6 +1243,16 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+             log::info("aux-guidance",std::format("ready for P010/NV12 capture pairs fg={} nr={}",fgAuxEnabled,nrAuxEnabled));
+         } else log::warn("aux-guidance","auxiliary textures unavailable; using configured optical flow");
+     }
++    if (!initBorderGuard()) return false;
++    if (!initFgAntiFlicker()) return false;
++    failedBackend_=engine::FailedBackend::Infrastructure;
++    if(desc_.hdrWorking()){
++        const bool finalTemporal=fsrSrBackend_||xessSrBackend_||fsr4SrBackend_||(srBackend_&&srBackend_->created());
++        const bool firstTemporal=firstFsrSrBackend_||firstXessSrBackend_||firstFsr4SrBackend_||(firstDlssSrBackend_&&firstDlssSrBackend_->created());
++        if(finalTemporal&&!createSignedHdrRestore(srHdrRestore_,workW_,workH_))return false;
++        if(firstTemporal&&!createSignedHdrRestore(firstSrHdrRestore_,desc_.firstSrWidth,desc_.firstSrHeight))return false;
++    }
++    if (!createComputePasses()) return false;
+     initialized_ = true;
+     failedBackend_=engine::FailedBackend::None;
+     if(coreCache_)coreCache_->publish(coreHost_);
+@@ -1659,12 +1665,13 @@ bool EnhanceGraph::borderGuardUsesOwnFastFlow() const
+     // (AMD/Intel or non-NVIDIA optical flow backend), or when explicitly requested via env.
+     static const bool forceBorderNvof = GetEnvironmentVariableW(L"VEYRA_TEST_BORDER_GUARD_NVOF", nullptr, 0) > 0;
+     static const bool forceBorderFast = GetEnvironmentVariableW(L"VEYRA_BORDER_GUARD_FAST", nullptr, 0) > 0;
+-    if (forceBorderNvof) return false;
++    if (forceBorderNvof || !fgEnabled_ || presentSinkFg() || !desc_.fgBorderGuard || desc_.stillImage || desc_.noFeatures)
++        return false;
++    if (auxInput_ && lazyAuxNvofEnabled()) return true;
+     const bool hasNvidiaOfa = (context_.adapter().vendorId == 0x10DE) &&
+         (desc_.opticalFlowBackend == engine::OpticalFlowBackend::Nvidia);
+     if (hasNvidiaOfa && !forceBorderFast) return false;
+-    return fgEnabled_ && !presentSinkFg() && desc_.fgBorderGuard &&
+-        desc_.borderGuardOwnHalfFlow && !desc_.stillImage && !desc_.noFeatures;
++    return desc_.borderGuardOwnHalfFlow;
+ }
+ 
+ bool EnhanceGraph::ensureComparisonReferences()
+@@ -5148,13 +5155,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     const bool skipNvofForAux=[&]{
+         if(!runMotion||!nvof_||!nvof_->initialized()||!prevValid_||reset||!auxSel.depthValid||!auxSel.mvValid||
+            auxSel.reusePreviousDepth||auxSel.cut)return false;
+-        static const bool enabled=[] {
+-            wchar_t value[2]{};
+-            return GetEnvironmentVariableW(L"VEYRA_AUX_LAZY_NVOF",value,2)!=1||value[0]!=L'0';
+-        }();
+-        if(!enabled||retainReferences||borderGuardFlow||dlaaRequested()||nrReusePass_||presentSinkFg()||
++        if(!lazyAuxNvofEnabled()||borderGuardFlow||dlaaRequested()||nrReusePass_||presentSinkFg()||
+            amdOf_||gpuDis_||desc_.fgMotionProbe||(srEnabled_&&desc_.srUsesFlow()&&temporalSrPass(desc_)))return false;
+-        if(fgEnabled_&&desc_.fgUsesFlow()&&(!fgAuxActive||hudProtect_))return false;
++        if(fgEnabled_&&desc_.fgUsesFlow()&&!fgAuxActive)return false;
+         const bool nrUsesFlow=nrEnabled_&&desc_.nrUsesFlow();
+         if(nrEnabled_&&std::any_of(nrInstances_.begin(),nrInstances_.end(),[](const auto& layer){
+             return layer->enabled&&(layer->stabilised||layer->temporalEnabled);
+@@ -6299,9 +6302,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     if(hudLock_&&!hudLock_->update(list,tracker_,parity,reset||!prevValid_))veyra::log::warn("hud-lock","update skipped");
+     if(subtitleHold_)subtitleHold_->update(list,tracker_,parity,reset||!prevValid_);
+     if(borderGuard_ && borderGuard_->usesOwnFastFlow()){
+-        gpuTimer_.mark(list,GpuStage::Flow);
++        // One timestamp pair per stage. An NVOF fallback already measured Flow.
++        const bool timeFastFlow=!gpuTimer_.recorded(GpuStage::Flow);
++        if(timeFastFlow)gpuTimer_.mark(list,GpuStage::Flow);
+         borderGuard_->recordFastFlow(list,tracker_,parity,reset||!prevValid_);
+-        gpuTimer_.mark(list,GpuStage::Flow,true);
++        if(timeFastFlow)gpuTimer_.mark(list,GpuStage::Flow,true);
+     }
+     auto* fgFrame=fgInput(parity);
+     if(presentSinkFg()){
+diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
+index ee32da5..bec1daa 100644
+--- a/tests/integration/RepairFgTests.cpp
++++ b/tests/integration/RepairFgTests.cpp
+@@ -195,7 +195,8 @@ int wmain(int argc,wchar_t** argv){
+     if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
+     if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
+     if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
+-    const bool lazyAux=mode=="sr3-aux";
++    const bool protectedAux=mode=="sr3-aux-protected";
++    const bool lazyAux=mode=="sr3-aux"||protectedAux;
+     const bool srNr3x=mode=="sr3"||lazyAux;
+     if(mode=="sr"||srNr3x){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
+     if(srNr3x)gd.fgMultiplier=3;
+@@ -208,6 +209,14 @@ int wmain(int argc,wchar_t** argv){
+         gd.auxTestMailbox=mailbox->channel;
+         gd.srMotion=engine::MotionSource::Zero;
+         gd.fgMotion=gd.nrMotion=engine::MotionSource::OpticalFlow;
++        if(protectedAux){
++            gd.fgBorderGuard=true;
++            gd.hudProtect=engine::HudProtectMode::Regions;
++            gd.subtitleHold=true;
++            gd.exclusion.enabled=true;
++            gd.exclusion.regions[0]={.74f,.08f,.88f,.20f,false,engine::ExclusionContent::Hud};
++            gd.exclusion.regions[1]={.04f,.04f,.12f,.12f,false,engine::ExclusionContent::FrameGeneration};
++        }
+         ok=ok&&mailbox->mutex&&mailbox->view&&
+             SetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",L"1")&&SetEnvironmentVariableW(L"VEYRA_AUX_NR",L"1")&&
+             SetEnvironmentVariableW(L"VEYRA_AUX_MODE",L"hybrid");
+@@ -278,9 +287,30 @@ int wmain(int argc,wchar_t** argv){
+             const uint64_t fenceAdvance=graph.nvofNextOutValue()-fenceBefore;
+             const bool shouldSkip=expectLazyNvof&&i>0&&i<auxFallbackFrame;
+             const bool shouldExecute=i>0&&!shouldSkip;
++            bool protectionValid=true;
++            if(protectedAux){
++                const auto timing=graph.gpuMetrics();
++                const auto& flow=timing.gpu[size_t(diagnostics::GpuStage::Flow)];
++                const auto measured=[&](diagnostics::GpuStage stage){
++                    const auto& sample=timing.gpu[size_t(stage)];
++                    return sample.state==diagnostics::SampleState::Measured&&sample.milliseconds&&
++                        sample.end>sample.begin&&sample.frequency>0;
++                };
++                const bool flowTiming=i==0||measured(diagnostics::GpuStage::Flow);
++                const bool hudTiming=measured(diagnostics::GpuStage::HudMask);
++                const bool compositionTiming=i<2||(measured(diagnostics::GpuStage::BorderGuard1)&&
++                    measured(diagnostics::GpuStage::BorderGuard2)&&measured(diagnostics::GpuStage::HudCompose1)&&
++                    measured(diagnostics::GpuStage::HudCompose2));
++                const auto& realLease=out.batch.frames[out.batch.count-1].lease;
++                const bool references=realLease&&realLease->referencesValid;
++                protectionValid=timing.identity.sourceFrameId==i+1&&flowTiming&&hudTiming&&compositionTiming&&references;
++                std::cout<<"AUX_PROTECTION frame="<<i<<" flowMs="<<flow.milliseconds.value_or(-1)
++                         <<" flowTiming="<<flowTiming<<" hudTiming="<<hudTiming<<" compositionTiming="<<compositionTiming
++                         <<" references="<<references<<" valid="<<protectionValid<<std::endl;
++            }
+             const bool frameValid=skipped==uint64_t(shouldSkip)&&executed==uint64_t(shouldExecute)&&fenceAdvance==executed&&
+                 out.historyReset==(i==0)&&out.hasGenerated==(i>=2)&&metrics.nrMotionFrames==i&&
+-                (i<2||out.fgSkippedForReset==0);
++                (i<2||out.fgSkippedForReset==0)&&protectionValid;
+             std::cout<<"AUX_NVOF frame="<<i<<" invalidMv="<<(i==auxFallbackFrame)<<" executed="<<executed
+                      <<" skipped="<<skipped<<" fenceAdvance="<<fenceAdvance<<" reset="<<out.historyReset
+                      <<" fgResetSkips="<<out.fgSkippedForReset<<" nrMotionFrames="<<metrics.nrMotionFrames

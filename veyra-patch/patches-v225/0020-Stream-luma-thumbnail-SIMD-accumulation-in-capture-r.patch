@@ -1,0 +1,110 @@
+From 02ae7c0106682a1e2dae773617b2699955bdb51a Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:53:10 +0800
+Subject: [PATCH 20/28] Stream luma thumbnail SIMD accumulation in capture row
+ order
+
+---
+ src/pipeline/AuxGuidance.cpp                | 37 ++++++++++++++-------
+ tests/integration/GuidanceProviderTests.cpp | 37 +++++++++++++++++++++
+ 2 files changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 3a5550a..2bdfa29 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -85,21 +85,34 @@ template<bool p010>
+ void boxLuma16(const uint8_t* luma, ptrdiff_t stride, uint8_t* out) {
+     constexpr unsigned cellBytes = p010 ? 32 : 16;
+     const auto zero = _mm_setzero_si128();
++    const auto tileHalves = [&](const uint8_t* cell) {
++        auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cell));
++        if constexpr (p010) {
++            const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cell+16));
++            pixels = _mm_packus_epi16(_mm_srli_epi16(pixels,8),_mm_srli_epi16(right,8));
++        }
++        return _mm_sad_epu8(pixels,zero);
++    };
++    const auto tilePair = [&](const uint8_t* cell) {
++        const auto left = tileHalves(cell), right = tileHalves(cell+cellBytes);
++        const auto sums = _mm_add_epi64(_mm_unpacklo_epi64(left,right),_mm_unpackhi_epi64(left,right));
++        return _mm_shuffle_epi32(sums,_MM_SHUFFLE(2,0,2,0));
++    };
++    static_assert(kThumbW%8==0);
+     for (unsigned y = 0; y < kThumbH; ++y) {
+-        for (unsigned x = 0; x < kThumbW; ++x) {
+-            auto sum = zero;
+-            const auto* block = luma + ptrdiff_t(16*y)*stride + cellBytes*x;
+-            for (unsigned dy = 0; dy < 16; ++dy) {
+-                const auto* row = block + ptrdiff_t(dy)*stride;
+-                auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row));
+-                if constexpr (p010) {
+-                    const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row+16));
+-                    pixels = _mm_packus_epi16(_mm_srli_epi16(pixels,8),_mm_srli_epi16(right,8));
+-                }
+-                sum = _mm_add_epi16(sum,_mm_sad_epu8(pixels,zero));
++        // At most 16*16*255 = 65280 per thumbnail cell.
++        alignas(16) uint16_t accum[kThumbW]{};
++        for (unsigned dy = 0; dy < 16; ++dy) {
++            const auto* row = luma + ptrdiff_t(16*y+dy)*stride;
++            for (unsigned x = 0; x < kThumbW; x += 8) {
++                const auto* cell = row + cellBytes*x;
++                const auto a = _mm_unpacklo_epi64(tilePair(cell),tilePair(cell+2*cellBytes));
++                const auto b = _mm_unpacklo_epi64(tilePair(cell+4*cellBytes),tilePair(cell+6*cellBytes));
++                auto* target = reinterpret_cast<__m128i*>(accum+x);
++                _mm_store_si128(target,_mm_add_epi16(_mm_load_si128(target),_mm_packs_epi32(a,b)));
+             }
+-            *out++ = uint8_t((_mm_extract_epi16(sum,0) + _mm_extract_epi16(sum,4) + 128) >> 8);
+         }
++        for (const auto sum : accum) *out++ = uint8_t((unsigned(sum)+128)>>8);
+     }
+ }
+ } // namespace
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index fcbaea1..2d5c4de 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -315,6 +315,43 @@ void testLumaThumb() {
+     };
+     check("aux-luma: 1440p NV12 and P010 match every scalar box sum",testExtent(2560,1440,true));
+     check("aux-luma: non-integral box extents match the scalar reference",testExtent(323,181,false));
++
++    constexpr int w = 2560, h = 1440, nvStride = w+19, pStride = 2*w+31;
++    std::vector<uint8_t> nv12(size_t(nvStride)*h), p010(size_t(pStride)*h);
++    uint32_t noise = 0x82142ed9;
++    for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++            noise = noise*1664525u+1013904223u;
++            const unsigned tile = unsigned(x/16+y/16)%4;
++            const uint16_t value = tile==0 ? 0x0000 : tile==1 ? 0xff00 :
++                                   tile==2 ? 0xffff : uint16_t(noise>>16);
++            nv12[size_t(y)*nvStride+x] = uint8_t(value>>8);
++            p010[size_t(y)*pStride+2*x] = uint8_t(value);
++            p010[size_t(y)*pStride+2*x+1] = uint8_t(value>>8);
++        }
++    }
++    for (const bool flipped : {false,true}) {
++        aux::LumaThumb nvThumb{}, pThumb{};
++        const int top = flipped ? h-1 : 0;
++        const int direction = flipped ? -1 : 1;
++        aux::extractLumaThumb(nv12.data()+size_t(top)*nvStride,direction*nvStride,w,h,false,nvThumb);
++        aux::extractLumaThumb(p010.data()+size_t(top)*pStride,direction*pStride,w,h,true,pThumb);
++        bool exact = nvThumb.valid && pThumb.valid;
++        for (unsigned y = 0; y < aux::kThumbH; ++y) {
++            for (unsigned x = 0; x < aux::kThumbW; ++x) {
++                unsigned sum = 0;
++                for (unsigned dy = 0; dy < 16; ++dy) {
++                    const size_t row = size_t(top+direction*int(16*y+dy))*pStride;
++                    for (unsigned dx = 0; dx < 16; ++dx) sum += p010[row+2*(16*x+dx)+1];
++                }
++                const auto expected = (sum+128)>>8;
++                const auto pos = y*aux::kThumbW+x;
++                exact &= nvThumb.y[pos] == expected && pThumb.y[pos] == expected;
++            }
++        }
++        check(flipped ? "aux-luma: negative-stride NV12/P010 match edge and noise boxes" :
++                        "aux-luma: positive-stride NV12/P010 match edge and noise boxes",exact);
++    }
+ }
+ 
+ bool submitAuxDepth(gfx::D3D12DeviceContext& ctx, aux::Input& input, unsigned parity);

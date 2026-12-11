@@ -1,0 +1,73 @@
+From 0a97356fa80701fe05bcccf109f0403f92b10fa5 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:41:29 +0800
+Subject: [PATCH 19/28] Stop stale bridge receivers before launching v2.2.5 PS5
+ Aux and make decoder lookup self-contained
+
+---
+ build-aux.ps1                               | 12 ++++++++++--
+ tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1 | 20 ++++++++++++++++++--
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index 82ab0ba..d506ee5 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -5,7 +5,7 @@ param(
+     [string]$VsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
+     [string]$OfficialRoot = (Join-Path $PSScriptRoot '..\veyra-official-v2.2.5'),
+     [string]$RuntimeDir = 'J:\veyra-aux-runtime-v225',
+-    [string]$BridgeDecoder = 'J:\veyra-aux-runtime-v224\bridge\vga2_decode.dll',
++    [string]$BridgeDecoder = '',
+     [ValidateRange(1, 2)][int]$Jobs = 2,
+     [switch]$Stage,
+     [switch]$StageOnly,
+@@ -65,7 +65,15 @@ function Stage-App {
+     $donor = Join-Path $bundle 'app'
+     $app = Join-Path $RuntimeDir 'app'
+     $bridgeTools = Join-Path $PSScriptRoot 'tools\aux_guidance'
+-    if (!(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
++    if ([string]::IsNullOrWhiteSpace($BridgeDecoder)) {
++        $candidates = @(
++            (Join-Path $RuntimeDir 'bridge\vga2_decode.dll'),
++            (Join-Path $PSScriptRoot '..\..\ps5-pc-mvfg\pc-bridge\vga2_decode.dll'),
++            'J:\veyra-aux-runtime-v224\bridge\vga2_decode.dll'
++        )
++        $BridgeDecoder = ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
++    }
++    if ([string]::IsNullOrWhiteSpace($BridgeDecoder) -or !(Test-Path -LiteralPath $BridgeDecoder -PathType Leaf)) { throw "Missing VGA2 decoder: $BridgeDecoder" }
+     $builtFiles = 'veyra_qml_ui.exe', 'veyra_frame_analyzer.exe', 'virtualcam\veyra-virtualcam64.dll',
+                   'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll'
+     foreach ($relative in $builtFiles) {
+diff --git a/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1 b/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
+index 790e2b5..22c14c6 100644
+--- a/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
++++ b/tools/aux_guidance/Launch-Veyra-PS5-Aux.ps1
+@@ -15,9 +15,25 @@ if (Get-Process -Name 'veyra_qml_ui' -ErrorAction SilentlyContinue) {
+     exit 1
+ }
+ 
++$bridgeVersion = (Get-Item -LiteralPath $bridgePy).LastWriteTimeUtc
+ $receiverPattern = '(?i)(?:^|\s)"?{0}"?\s+receive(?:\s|$)' -f [regex]::Escape($bridgePy)
+-$receiver = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='py.exe'" |
+-    Where-Object { $_.CommandLine -match $receiverPattern }
++$allReceivers = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='py.exe'" -ErrorAction SilentlyContinue |
++    Where-Object { $_.CommandLine -match '(?i)bridge\.py"?\s+receive(?:\s|$)' })
++foreach ($procInfo in $allReceivers) {
++    $isCurrent = $procInfo.CommandLine -match $receiverPattern
++    $isFresh = $procInfo.CreationDate -and ($procInfo.CreationDate.ToUniversalTime() -ge $bridgeVersion)
++    if ($isCurrent -and $isFresh) { continue }
++    $proc = Get-Process -Id $procInfo.ProcessId -ErrorAction SilentlyContinue
++    if (!$proc) { continue }
++    try { Stop-Process -InputObject $proc }
++    catch { if (!$proc.HasExited) { throw } }
++    if (!$proc.WaitForExit(3000)) {
++        throw "Stale auxiliary receiver $($procInfo.ProcessId) did not exit."
++    }
++}
++
++$receiver = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='py.exe'" -ErrorAction SilentlyContinue |
++    Where-Object { $_.CommandLine -match $receiverPattern })
+ if (!$receiver) {
+     $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+     if (!$python) { $python = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }

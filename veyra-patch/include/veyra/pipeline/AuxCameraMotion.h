@@ -11,6 +11,8 @@ struct CameraMotion {
     // Column-vector view transform: P_prev = rot * P_curr + trans.
     float rot[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     float trans[3] = {0, 0, 0}; // metres
+    // Centered working pixels per unit view ray. Y is negative (screen down).
+    float scaleX = 0, scaleY = 0;
     float medianErrorPx = 0;
     float inlierRatio = 0;
 };

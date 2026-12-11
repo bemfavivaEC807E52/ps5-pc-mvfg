@@ -39,10 +39,10 @@
 | 原生 MV 与深度定位、Hook 点位、Payload 工具链 | `ps5-mvfg`（Swordpdf 及贡献者） | 改造为**纯导出模块** `ps5-mvexport/`，剥离主机端插帧 |
 | PS5 Vulkan 驱动（`ps5vk`） | `ps5-mvfg` `driver/`（Mihawk-99） | 原样链接，零改动 |
 | 帧生成执行端 | `ps5-mvfg`（截至 v0.9）在 **PS5 自身 GPU 上**完成帧生成 | 将帧生成与神经渲染全部卸载至 **PC 独立显卡**，PS5 仅负责导出引导数据 |
-| 跨设备实时传输 | 无 | `VGA2` 协议：基于有线 UDP 的 LZ4 条带压缩传输 + PC 接收桥接器 + 共享内存邮箱 |
-| 采集、超分、光流、DLSS-FG、DLSSNR | `Veyra-NRVideo`（Likely7） | 补丁系列：新增外部引导读取、干净 HDMI 时序同步、混合运动融合与 FG/NR 双路分发 |
+| 跨设备实时传输 | 无 | `VGA3`（默认推荐）/ `VGA2`：基于有线 UDP 的 ZigZag 差分 + LZ4 条带、`16×9` 视觉亮度指纹与稀疏背景层传输；**Veyra v2.2.5 内嵌无锁 C++ UDP 接收与解码器**（保留独立 `pc-bridge/` 供旧版与调试使用） |
+| 采集、超分、光流、DLSS-FG、DLSSNR | `Veyra-NRVideo`（Likely7） | 补丁系列（主推 v2.2.5，保留 v2.2.4 / v2.2.3）：新增内嵌 UDP 接收、Rank-ZNCC 视觉指纹与干净 HDMI 时序同步、懒执行 NVOF、稀疏背景与解析式相机运动融合及 FG/NR 双路分发 |
 
-上游 `ps5-mvfg` 在 PS5 自身 GPU 上执行帧生成；**`ps5-pc-mvfg` 不在主机端做任何帧生成。** PS5 仅通过有线网口以 `VGA2` 协议实时发送原生运动矢量与反向深度，同时通过独立的**干净 HDMI** 信号输出原始游戏画面（不在画面里叠加任何光学条形码或水印标记）。PC 端自动对齐两路信号的时间戳，并将同一份原生几何与运动引导**同时送入 DLSS 帧生成（FG）与 DLSSNR 神经渲染（NR）**。
+上游 `ps5-mvfg` 在 PS5 自身 GPU 上执行帧生成；**`ps5-pc-mvfg` 不在主机端做任何帧生成。** PS5 仅通过有线网口以 `VGA3` 协议（向下兼容 `VGA2`）实时发送原生运动矢量、反向深度、`16 × 9` 亮度指纹及稀疏背景边缘层，同时通过独立的**干净 HDMI** 信号输出原始游戏画面（不在画面里叠加任何光学条形码或水印标记）。Veyra v2.2.5 直接在进程内用 C++ 接收并解码 UDP、自动对齐两路信号、在原生引导新鲜完整时按需跳过光流（**Lazy NVOF**），并将同一份原生几何与运动引导**同时送入 DLSS 帧生成（FG）与 DLSSNR 神经渲染（NR）**。
 
 ---
 
@@ -50,7 +50,7 @@
 
 - [PS5 原生运动矢量与深度可视化](#ps5-原生运动矢量与深度可视化)
 - [系统架构与技术设计](#系统架构与技术设计)
-- [有线网口传输协议（VGA2）与网卡调优](#有线网口传输协议vga2与网卡调优)
+- [有线网口传输协议（VGA3 / VGA2）与网卡调优](#有线网口传输协议vga3--vga2与网卡调优)
 - [全链路延迟拆解与实机性能数据](#全链路延迟拆解与实机性能数据)
 - [完整配置指南](#完整配置指南)
 - [仓库结构、编译与安装步骤](#仓库结构编译与安装步骤)
@@ -101,33 +101,32 @@ flowchart LR
   subgraph PS5["PS5 · GTA VI · 40 FPS · 原生渲染 1984×1116"]
     G["游戏渲染管线<br/>MV RG16F · 深度 R32F · 颜色"]
     H["ps5-mvexport<br/>超分虚表槽位 13 Hook<br/>（抓取 GPU 描述符）"]
-    C["mvexport.comp<br/>内联于 sceAgcDcbSetFlip<br/>320×180 最近深度下采样 + 坏矢量扫描"]
-    E["VGA2 编码器<br/>行内 XOR 差分 · LZ4 条带 · CRC32"]
+    C["mvexport.comp<br/>内联于 sceAgcDcbSetFlip<br/>320×180 最近深度 + 最远背景 + 坏矢量扫描"]
+    E["VGA3 / VGA2 编码器<br/>ZigZag 差分 · LZ4 条带 · 16×9 亮度指纹 · 稀疏背景 · CRC32"]
     VO["VideoOut<br/>120 Hz HDR 输出"]
     G --> H --> C --> E
     G --> VO
   end
 
   VO -- "HDMI · 干净原始画面" --> CAP["Elgato 4K Pro<br/>2560×1440 @ 120 Hz<br/>P010 HDR10 PQ"]
-  E -- "UDP :45941 · 网线直连" --> BR
+  E -- "UDP :45941 · 网线直连" --> UDP
 
-  subgraph PC["Windows PC · RTX 4090"]
-    BR["pc-bridge/bridge.py<br/>分片重组 · CRC 校验 · vga2_decode.dll"]
-    MB[("Local\VeyraAuxV1<br/>16 槽位 · 400 ms 共享内存邮箱")]
-    CS["CaptureCardSource<br/>160×90 CPU 亮度缩略图"]
-    SY["AuxGuidance<br/>干净 HDMI 时序同步追踪器"]
-    OF["NVIDIA 光流（NVOF）"]
-    FU["AuxFuse<br/>混合 MV 融合 · HUD 保护"]
+  subgraph PC["Windows PC · RTX 4090 · Veyra v2.2.5"]
+    UDP["内嵌 AuxUdpReceiver<br/>无锁 C++ 分片重组 · CRC 校验 · VGA3/VGA2 解码"]
+    CS["CaptureCardSource<br/>160×90 行序 SIMD 亮度缩略图"]
+    SY["AuxGuidance + AuxLumaFingerprint<br/>Rank-ZNCC 视觉指纹 + 干净 HDMI 时序同步"]
+    OF["懒执行 NVIDIA 光流（Lazy NVOF）<br/>原生引导覆盖完整时自动跳过"]
+    FU["AuxFuse<br/>解析式 6-DOF 背景 + 稀疏背景 + HUD 保护"]
     EG["Veyra EnhanceGraph<br/>RTX 视频超分（SR）"]
     NR["DLSSNR<br/>神经渲染（NR）"]
     FG["DLSS 帧生成（FG）<br/>3× · 40 → 120 FPS"]
     OUT["3840×2160 @ 240 Hz<br/>VRR · HDR10 显示输出"]
-    BR --> MB --> SY
+    UDP --> SY
     CAP --> CS --> SY --> FU
     OF --> FU
     CS --> EG --> NR --> FG --> OUT
     FU -- "融合 MV + 反向深度" --> NR
-    FU -- "融合 MV + 正向深度 + FOV" --> FG
+    FU -- "融合 MV + 正向深度 + FOV + 6-DOF 相机矩阵" --> FG
   end
 ```
 
@@ -146,7 +145,7 @@ flowchart LR
 | 最近深度胜出 | 采用反向深度（值越大越近），取每个网格内**最近有效采样点**的运动矢量与亮度作为代表 |
 | 哨兵值识别 | 游戏会在天空与黑边区域写入精确值 `(-10000, -10000)`，这些网格保留深度并标记为哨兵 |
 | 坏矢量扫描 | NaN/Inf 或 `\|mv\| > 512 px` 的采样记为**坏采样**；网格内矢量离散超过 `256 px` 记为**不一致**；异常网格将 MV 归零但保留最近深度 |
-| 单元输出 | 每格 8 字节：`int16 mvx_q4`、`int16 mvy_q4`、`uint16 depth_u16`，以及 2-bit 标志位 + 14-bit 亮度 |
+| 单元输出 | `VGA3` 模式下每格 16 字节（`vga3_codec.h`）：主层 `int16 mvx_q4`、`int16 mvy_q4`、`uint16 depth_u16`、2-bit 标志位 + 14-bit 亮度，外加深度断层轮廓处的**稀疏第二层背景采样**（记录该格内最远背景点的 `mvx`、`mvy`、`depth` 与有效掩码，每帧最多 4,096 格） |
 
 构建线程将下一帧的 PM4 命令流录制到 8 槽环形缓冲中；发送线程轮询 GPU 完成标记、刷新对应槽位 CPU 缓存、统计坏网格数量并设置帧级标志：
 
@@ -158,15 +157,17 @@ flowchart LR
 
 导出器每 120 帧向 `/data/ps5-framegen-logs/ps5-mvexport.txt` 写入一行运行遥测，包括游戏/导出帧率、坏网格分桶（`1–15 / 16–575 / ≥576`）、最长爆发长度、切镜次数、UDP 带宽以及编码/发送耗时。
 
-### 2. PC 桥接器（`pc-bridge/`）
+### 2. PC 接收端（内嵌 `AuxUdpReceiver.cpp` 与可选 `pc-bridge/`）
 
-`bridge.py receive` 监听 UDP `45941` 端口，将 `SO_RCVBUF` 设为 `4 MiB`，严格校验源端为指定 PS5 IP，完成分片重组与整帧 CRC32 校验后，调用原生 C17 动态库 **`vga2_decode.dll`**（缺失时自动回退至纯 Python 解码器）解压 `VGA2` 条带，并写入 Windows 共享内存邮箱 `Local\VeyraAuxV1`。整个 Python 桥接器仅依赖标准库。
+在 **Veyra v2.2.5** 中，UDP 分片重组、整帧 CRC32 校验与 `VGA3` / `VGA2` / `VGA1` 解码已**直接内嵌进 Veyra 进程**（`src/pipeline/AuxUdpReceiver.cpp` + `src/pipeline/aux_codec/Vga2Decoder.cpp`，内置链接 LZ4）。设置 `VEYRA_AUX_UDP_BIND` 后无需再启动外部 Python 桥接进程或共享内存邮箱，接收线程将解码后的帧通过进程内无锁环形队列直接交给 `AuxGuidance`。
+
+对于旧版 **v2.2.4 / v2.2.3** 或独立排障（`-LegacyBridge`），`pc-bridge/bridge.py receive` 依然完整保留：监听 UDP `45941`（`SO_RCVBUF = 4 MiB`），校验源 IP 与 CRC32，调用原生 C17 `vga2_decode.dll`（缺失时自动回退至支持 `VGA3`/`VGA2` 的纯 Python 解码器）解压并写入 `Local\VeyraAuxV1` 共享内存邮箱，仅依赖 Python 标准库。
 
 ### 3. 干净 HDMI 时序同步（`AuxGuidance.cpp`）
 
 干净 HDMI 画面里**没有任何帧号标记**，因此 PC 端必须基于画面内容将每一帧采集图像与对应的 PS5 原生数据精确配对。
 
-**采集端提取：** 补丁扩展了 `CaptureCardSource.cpp` 与 `CaptureUploadFrame.h`。对每一帧 P010 或 NV12 采集帧，Veyra 直接在已位于可缓存系统内存中的拷贝上于 **CPU 端计算 `160 × 90` 亮度缩略图**（避免从 Write-Combined GPU 上传内存回读造成的数毫秒停顿）。当采集分辨率恰好为 `2560 × 1440` 时，走 SSE2 `_mm_sad_epu8` **`16 × 16` 盒式滤波快路径**，耗时仅约 **中位数 `0.14 ms` / P95 `0.19 ms`**。若画面中存在可选光学帧标记（带 CRC-16 的 `192 × 8` 块）会优先精确配对；PS5 干净 HDMI 画面不含任何标记，因此全程使用亮度缩略图同步。
+**采集端提取：** 补丁扩展了 `CaptureCardSource.cpp` 与 `CaptureUploadFrame.h`。对每一帧 P010 或 NV12 采集帧，Veyra 直接在可缓存系统内存拷贝上以**行序流式 SIMD 累加**（`2560 × 1440` 下走 SSE2 `_mm_sad_epu8` `16 × 16` 盒式滤波快路径，中位数约 **`0.14 ms`** / P95 **`0.19 ms`**）计算 `160 × 90` 亮度缩略图。若画面存在可选光学帧标记则优先精确配对；PS5 干净 HDMI 画面不含任何标记，Veyra v2.2.5 将 **`VGA3` 携带的 `16 × 9` 亮度指纹 Rank-ZNCC 视觉同步**（`AuxLumaFingerprint.h`，带竞争候选校验与静止画面时序保持）与下方的运动重投影残差评分协同工作。
 
 **候选匹配：** `AuxGuidance` 维护 16 槽（覆盖 `400 ms` 窗口）邮箱数据的私有副本，并对每个候选 PS5 帧打分：
 
@@ -190,13 +191,14 @@ R0 = mean |Y_cur − Y_prev|                              （缩略图中心区�
 
 Veyra 每秒输出一条 `aux-sync` 状态日志，包含小数 `leadMs`、`learnedLeadMs`、活跃运动 `leadJitterMs`、`R0`、`rhoE`、`rhoBest`、`slips`、`matched`、`mvFallback`、`depthHoldCount`、`mode` 以及 `lag` 校验计数（`checked`、`clear`、`own`、`minus1`、`minus2`、`plus1`、`plus2`）。
 
-### 4. 混合运动融合（`AuxFuse.h`）
+### 4. 混合运动融合（`AuxFuse.h`）与懒执行 NVOF
 
 HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的运动矢量（`RG16F`）与深度（`R32F`）：
 
 - **内部平坦区**（周围 4 格运动差异 `≤ 0.75 px` 且深度差异 `≤ 8%`）：走边缘感知**双线性插值**，平滑无块状感。
-- **物体边缘与轮廓**：以最近网格为起点，对周围 `3 × 3` 原生网格结合 **9 点 RGB 时序重投影残差**与**当前帧联合双边色彩匹配**（专治遮挡后新露出的背景边缘），保持原生 `(MV, depth)` 成对选用，避免单帧零运动覆写误杀移动中的平滑天空或云层；在 `hybrid` 模式下，仅当 **NVIDIA 光流矢量** 相对原生候选达到严格改善门槛时才接管运动矢量，且**深度始终取自选中的原生网格**。
-- **HUD 矛盾保护**：若原生几何显示某像素正在运动（`> 1.5 px`）但实际显示像素静止不动，逐像素历史置信度递增（每次矛盾 `+0.125`，真实运动每帧 `-0.016`）；超过 `0.5` 即判定为界面叠层，强制赋予**零运动 + 最近深度**，避免小地图、准星与字幕出现拖影或撕裂。
+- **物体边缘、轮廓与稀疏背景（`VGA3`）**：以最近网格为起点，将周围 `3 × 3` 原生网格与**解析式 6-DOF 刚体背景运动**（`VEYRA_AUX_CAMERA_FUSE`）及 **`VGA3` 稀疏第二层背景候选**（`VEYRA_AUX_SPARSE_BG`）一起纳入 **9 点 RGB 时序重投影残差**与**当前帧联合双边色彩匹配**（专治遮挡后新露出的背景边缘），始终保持原生 `(MV, depth)` 成对选用；在 `hybrid` 模式下且当帧运行了 NVOF 时，仅当 NVIDIA 光流相对原生候选达到严格改善门槛才接管运动矢量，且**深度始终取自选中的原生网格**。
+- **懒执行 NVOF（`VEYRA_AUX_LAZY_NVOF=1`，v2.2.5 默认开启）**：当新鲜原生引导完整覆盖当前帧（已锁定、MV 健康且无下游强制依赖原始光流）时，Veyra **跳过该帧的 NVIDIA 光流计算**，同时保持实时 HUD 与边框保护有效——单帧可节省约 **`1.5–3.2 ms`** GPU 耗时（99 分钟实测总跳过率 **73.5%**，平稳游玩段达 **88–89%**）。遇到 MV 爆发、切镜重置或断流时立即无感唤起 NVOF 并保留上游 NVOF 校准参数。
+- **HUD 矛盾保护与 `HudLock` 预涂抹修复**：若原生几何显示某像素正在运动（`> 1.5 px`）但实际显示像素静止不动，逐像素历史置信度递增（每次矛盾 `+0.125`，真实运动每帧 `-0.016`）；超过 `0.5` 即判定为界面叠层，强制赋予**零运动 + 最近深度**。v2.2.5 补丁同时修复了上游 `HudLock` 在 `hudAllEffects` 禁用 `HudLockCompose` 时仍执行 `preFgInpaint` 导致生成帧前景人物/手持物糊块的问题。
 - **MV 爆发帧兜底**：当帧带有 `FLAG_MV_INVALID` 或未通过 PC 侧健康检查（`≥ 8` 格触顶 `±32767` 或 `≥ 1%` 格超 `512 px`）时，Veyra **保留原生深度与 FOV**，仅把运动矢量切回 NVOF，并在连续 10 对干净帧后再切回原生 MV（`mv-fallback … seed=0`）。NR 路径在回退期间仍保持内部区域深度的**双线性连续性**。
 
 **双路消费者同时驱动：** `AuxGuidance::Input` 为两条管线分别维护独立输出资源：
@@ -210,7 +212,7 @@ HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的�
 
 ---
 
-## 有线网口传输协议（VGA2）与网卡调优
+## 有线网口传输协议（VGA3 / VGA2）与网卡调优
 
 ### 数据包格式
 
@@ -218,9 +220,9 @@ HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的�
 
 | 偏移 | 字节 | 字段 | 说明 |
 |---:|---:|---|---|
-| 0 | 4 | magic | `VGA2`（压缩版）；`VGA1` 为旧版未压缩格式 |
-| 4 | 1 | version | `VGA2` 为 `2`，`VGA1` 为 `1` |
-| 5 | 1 | flags | `FLAG_CUT = 0x01`，`FLAG_MV_INVALID = 0x02` |
+| 0 | 4 | magic | `VGA3`（默认压缩 + 亮度指纹 + 稀疏背景）；`VGA2` 为旧版压缩格式；`VGA1` 为旧版未压缩格式 |
+| 4 | 1 | version | `VGA3` 为 `3`，`VGA2` 为 `2`，`VGA1` 为 `1` |
+| 5 | 1 | flags | `FLAG_CUT = 0x01`，`FLAG_MV_INVALID = 0x02`，`FLAG_HAS_LUMA_FP = 0x04`（`VGA3`），`FLAG_HAS_SPARSE_BG = 0x08`（`VGA3`） |
 | 6 | 2 | header length | 固定 `60` |
 | 8 | 4 | stream ID | 每次启动按 TSC 随机生成 |
 | 12 | 4 | frame B | 当前帧号 |
@@ -238,18 +240,24 @@ HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的�
 
 编码后的载荷按 **1,140 字节**分片，单个 UDP 数据报最大仅 **1,200 字节**，远低于 1,500 字节标准 MTU，从根源杜绝 IP 分片。
 
-### `VGA2` 载荷编码
+### `VGA3` 与 `VGA2` 载荷编码
 
 ```text
-payload := strip[0] … strip[5]           ; 180 行 / 每条带 32 行 = 5 个完整条带 + 1 个 20 行尾条带
-strip   := be32 raw_len · be32 comp_len · data
-           comp_len == 0  → data 为原始未压缩 raw_len 字节
-           comp_len  > 0  → data 为 LZ4 压缩块，解压后为 raw_len 字节
-raw     := 6 个字节平面 [mx_lo | mx_hi | my_lo | my_hi | d_lo | d_hi]，每平面 rows×320 字节
-           行内每个像素与左侧相邻像素做 XOR 差分编码（每行行首复位）
+VGA3 载荷 := be16 section_mask · be16 sparse_count · be32 primary_bytes
+             · luma_fp[144]           ; 16×9 uint8 量化超分前亮度指纹
+             · primary_strips[0..5]   ; 每条带 32 行，行内 ZigZag 差分 + LZ4 压缩
+             · [sparse_bg_block]      ; 可选 LZ4 压缩块（9 × sparse_count 字节，最多 4,096 格）：
+                                      ;   差分编码网格索引（u16）+ 背景 mvx/mvy/depth + 掩码
+
+VGA2 载荷 := strip[0] … strip[5]      ; 180 行 / 每条带 32 行 = 5 个完整条带 + 1 个 20 行尾条带
+strip     := be32 raw_len · be32 comp_len · data
+             comp_len == 0  → data 为原始未压缩 raw_len 字节
+             comp_len  > 0  → data 为 LZ4 压缩块，解压后为 raw_len 字节
+raw       := 6 个字节平面 [mx_lo | mx_hi | my_lo | my_hi | d_lo | d_hi]，每平面 rows×320 字节
+             VGA3 行内采用 ZigZag 差分编码；VGA2 采用 XOR 差分编码（均在行首复位）
 ```
 
-解码后的单个网格为 6 字节 `struct.Struct("<hhH")`：
+解码后的单个主层网格为 6 字节 `struct.Struct("<hhH")`：
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
@@ -257,11 +265,12 @@ raw     := 6 个字节平面 [mx_lo | mx_hi | my_lo | my_hi | d_lo | d_hi]，每
 | `mvy` | `int16` | 同上，+Y 向下 |
 | `depth` | `uint16` | `Reversed-Z × 65535`，`0` = 无穷远 |
 
-`vga2_decode.c` 在调用 `LZ4_decompress_safe` 前会对每个 LZ4 块执行结构合法性校验，拒绝零偏移或越界回溯偏移，并要求全部条带恰好消耗完声明的载荷长度。
+内嵌在 Veyra v2.2.5 中的 `Vga2Decoder.cpp` 与独立 `vga2_decode.c` 均会在调用 `LZ4_decompress_safe` 前对每个 LZ4 块执行结构合法性校验，拒绝零偏移或越界回溯偏移，并要求全部条带恰好消耗完声明的载荷长度。
 
 | 模式（`ps5-mv-udp.txt`） | 单帧网络体积 | 40 FPS 实测带宽 |
 |---|---|---|
-| `vga2`（默认推荐） | **约 `45–157 KB`**（随画面复杂度变化） | **约 `14–50 Mbit/s`** |
+| `vga3`（**默认推荐**） | **约 `57–82 KB`** 实测均值（含 `16×9` 亮度指纹与稀疏背景） | **约 `18–26 Mbit/s`** |
+| `vga2` | **约 `45–157 KB`**（随画面复杂度变化） | **约 `14–50 Mbit/s`** |
 | `vga1` / `raw320` | `345,600 B`（`320 × 180 × 6`） | 约 `110.6 Mbit/s` |
 | `raw160` | `86,400 B`（`160 × 90 × 6`） | 约 `27.6 Mbit/s` |
 
@@ -302,8 +311,8 @@ New-NetFirewallRule -DisplayName 'ps5-pc-mvfg VGA2' -Direction Inbound -Protocol
 在 PS5 创建 `/data/ps5-mv-udp.txt` 指定 PC 目标地址。该文件每秒热重载一次，修改立即生效，删除即停止发送：
 
 ```text
-# /data/ps5-mv-udp.txt  ——  <PC_IPv4> <端口> [vga2|vga1|raw320|raw160] [display_w display_h]
-192.168.137.1 45941 vga2
+# /data/ps5-mv-udp.txt  ——  <PC_IPv4> <端口> [vga3|vga2|vga1|raw320|raw160] [display_w display_h]
+192.168.137.1 45941 vga3
 ```
 
 `display_w display_h` 默认为 `2560 1440`，**必须与 Veyra 实际看到的采集卡分辨率一致**；否则 Veyra 会记录 `mailbox capture extent mismatch` 并忽略外部引导。
@@ -337,7 +346,7 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 |---|---|
 | 主机端 | **PS5 Slim**，GTA VI **40 FPS** 模式（VI-Patch），游戏原生内部渲染 **`1984 × 1116`**，**120 Hz HDR** 输出 |
 | 采集卡 | **Elgato 4K Pro**，**`2560 × 1440 @ 120 Hz`** 原生 **`P010` HDR10 PQ**，`hardwareTonemap=0` |
-| 引导链路 | PC ↔ PS5 网线直连，`VGA2` 协议，UDP 端口 `45941` |
+| 引导链路 | PC ↔ PS5 网线直连，`VGA3`（或 `VGA2`）协议，UDP 端口 `45941` |
 | PC 端 | **NVIDIA GeForce RTX 4090**，显示输出 **`3840 × 2160 @ 240 Hz` VRR HDR10** |
 
 ### 分阶段耗时与延迟拆解
@@ -366,15 +375,19 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 
 正式游玩务必按 **`F`** 进入全屏模式。窗口模式经过桌面窗口管理器（DWM）合成会额外引入一整帧甚至更高的排队延迟。
 
-### 实机连续游玩稳定性（9 分钟连续实测，`6K→4K` 超分 + `4K` NR + 3× FG）
+### 实机连续游玩稳定性（Veyra v2.2.5 + `VGA3` · 99 分钟连续实测，SR + NR + 3× FG 三项同开）
 
 | 指标 | 实测结果 |
 |---|---|
-| 日志错误 / 采集花屏次数 | 连续 **529 秒**内 **`0` / `0`** |
-| 原生同步覆盖率 | **`76.3%` `LOCKED + COAST`**，累计匹配 **`11,168` 帧** |
-| 同步滑移次数 | **`9` 次**（期间经历 **`53` 次**游戏切镜） |
-| 实际提交生成帧 | **`26,525` 帧**，提交速率 **`116–120 FPS`**（`fgReduced=0`） |
-| UDP 投递率 | **`99.99%+`** |
+| 连续游玩时长与 `[ERROR]` 次数 | **99 分钟**（`21:48` → `23:27`），**`0` 条错误** |
+| PS5 端 `VGA3` 导出 | **`256,920` 帧**（40.0 FPS 满速）· 均帧 **`81.7 KB`**（轻场景约 `57 KB`）· 编码 `901 µs` / 发送 `755 µs` · `udp_err=0`、`q_drops=0` |
+| PC 内嵌 C++ UDP 接收 | **`12,681,362` 包 / `167,150` 帧** · `badCrc=0`、`droppedFragments=0`、`decodeErrors=0`、`overflow=0` |
+| 视觉指纹与时序同步 | `fpHits=20,451`（Rank-ZNCC 正相关中位 **`0.927`**，峰值 **`0.992`**）；`aux-sync` 校验命中率 **`91.9%`**（`32,085 / 34,913`） |
+| 懒执行 NVOF（Lazy NVOF）跳过率 | 跳过 **`140,797` 帧**（全程 **`73.5%`**，平稳游玩时段 **`88–89%`**） |
+| 实际提交生成帧与相机拟合 | 提交 **`325,471`** 张生成帧 + `181,397` 张真帧（`343,089 / 343,114` 有效、`invalid=0`）；6-DOF 相机拟合误差 **`0.0705 px`** |
+| 全屏 40 → 120 稳态（关闭全屏 4K 实验性动态 HUD 锁定） | **`gpuReadyP95Ms = 13.54 ms`**、**`fgReduced = 0`**、提交 **`120.00 FPS`**、DXGI 上屏 **`120.0 FPS` / 真实 1% Low `115–118 FPS`** |
+
+*（此前 v2.2.4 + `VGA2` 9 分钟实测记录：529 秒内 0 错误 / 0 花屏，`LOCKED+COAST` 76.3%，提交 26,525 张生成帧、116–120 FPS，UDP 投递率 99.99%+。）*
 
 ---
 
@@ -434,12 +447,19 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 | 变量名 | 可选值 | 作用 |
 |---|---|---|
 | `VEYRA_AUX_GUIDANCE` | `1` | 外部原生引导总开关；不设置时，打完补丁的 Veyra 行为与上游完全一致 |
+| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<IP>:<端口>` / `<PS5_IP>` | **v2.2.5 内嵌 C++ UDP 接收器**：设置后（如 `0.0.0.0:45941` 与 `192.168.137.220`），Veyra 在进程内直接接收并解码 `VGA3`/`VGA2`/`VGA1`，无需启动外部 Python 桥接器 |
 | `VEYRA_AUX_MODE` | **`hybrid`**（默认）、`native`、`raw` | `hybrid`：边缘在原生 MV、NVOF 与静止候选间融合；`native`：仅在原生 MV 与静止间选择；`raw`：纯最近网格展开，不做融合。其他未识别值默认按 `hybrid` 处理 |
 | `VEYRA_AUX_NR` | `1`（默认）/ `0` | 是否同步向 DLSSNR 注入原生引导；设为 `0`（或加 `-DisableNrGuidance`）仅用于 FG |
+| `VEYRA_AUX_LAZY_NVOF` | `1`（默认）/ `0` | **v2.2.5**：原生引导新鲜完整时按需跳过 NVIDIA 光流计算（设为 `0` 强制每帧运行 NVOF） |
+| `VEYRA_AUX_LUMA_SYNC` | `1`（默认）/ `0` | **v2.2.5**：启用 `VGA3` `16 × 9` Rank-ZNCC 视觉亮度指纹同步（设为 `0` 仅用运动残差同步） |
+| `VEYRA_AUX_CAMERA_FUSE` / `VEYRA_AUX_SPARSE_BG` | `1`（默认）/ `0` | **v2.2.5**：分别控制解析式 6-DOF 刚体背景边缘融合与 `VGA3` 稀疏第二层背景融合开关 |
 | `VEYRA_AUX_DUMP` | *（默认不设置）* / `<路径>` | 可选诊断配对抓取（记录 QPC 采集时间戳、`160 × 90` 缩略图与邮箱快照；硬上限 2,400 帧 / 768 MiB；未设置时零开销）；可通过 `veyra_guidance_tests.exe --replay <路径>` 离线回放验证 |
 | `VEYRA_DLSSG_CAMERA_MATRICES` | `1`（默认）/ `0` | 可选 A/B 开关，控制是否向 DLSS-G 注入 CPU 6-DOF `ClipToPrevClip` / `PrevClipToClip` 相机矩阵（`0` 强制退回单位阵）；其余调试覆写：`VEYRA_DLSSG_MVEC_LEGACY=1`、`VEYRA_DLSSG_DEPTH_SEP=<浮点数>`、`VEYRA_DISABLE_CAPTURE_CORRUPTION_GATE=1` |
 
 **Veyra 界面设置：** 选择 Elgato 采集源的 **P010** 格式，开启**自动去重（content dedup）**，将帧生成运动来源设为**光流（Optical Flow）**，选择 **DLSS 帧生成 3×** 并开启 **DLSSNR**。外部引导仅在 FG 与 NR 处于基于光流的运动模式下挂载；挂载成功后日志会打印 `aux-guidance ready for P010/NV12 capture pairs fg=… nr=…`。
+
+> [!TIP]
+> **Veyra v2.2.5 HUD 保护性能建议：** 如需保护左下角小地图，建议仅保留**局部手绘区域保护框**，并将**HUD 自动锁定**、**动态 HUD 保护**、**游戏字幕防拖影**及**剔除所有效果**保持**关闭**。开启全屏 4K 动态 HUD 检测会额外增加约 `3–5 ms` 隐性 GPU 耗时，在复杂场景叠加 SR + NR + 3× FG 时容易触发保护性 `3× → 2×` 降档。
 
 **推荐 `qml-preferences.v1.json` 调优项**（位于 Veyra 用户数据目录，请在关闭 Veyra 后修改）：
 
@@ -475,15 +495,17 @@ ps5-pc-mvfg/
 ├── README.md · README.zh-CN.md       中英双语说明文档
 ├── docs/images/                      PS5 原生运动矢量与深度四分可视化实拍图（01–03）
 ├── ps5-mvexport/                     ── PS5 主机端源码 ──
-│   ├── mvexport_mod.cpp              游戏内模块：Hook、环形缓冲、VGA2 编码、遥测
-│   ├── mvexport.comp                 Vulkan 计算着色器：320×180 最近深度 + 坏矢量扫描
+│   ├── mvexport_mod.cpp              游戏内模块：Hook、环形缓冲、VGA3/VGA2 编码、遥测
+│   ├── mvexport.comp                 Vulkan 计算着色器：320×180 最近深度 + 最远背景 + 坏矢量扫描
+│   ├── vga3_codec.h                  VGA3 ZigZag 差分 + 16×9 亮度指纹 + 稀疏背景编码器
+│   ├── test_vga3_codec.cpp           VGA3 编解码宿主单元测试
 │   ├── mvexport_loader.c             冷启 / 热挂加载器与游戏内存补丁
 │   ├── ps5-mvexport-auto.c           常驻自启程序（带单次崩溃保护）
 │   ├── build_mvexport.sh             → ps5-mvexport.elf（依赖 Swordpdf/ps5-mvfg）
 │   ├── build_mvexport_auto.sh        → ps5-mvexport-auto.elf
 │   └── lz4.c · lz4.h                 LZ4（BSD-2-Clause，Yann Collet）
-├── pc-bridge/                        ── PC 传输桥接与探针 ──
-│   ├── bridge.py                     UDP 接收 → 重组 → VGA2 解码 → 共享内存邮箱
+├── pc-bridge/                        ── 独立 PC 桥接器（旧版/调试）与探针 ──
+│   ├── bridge.py                     UDP 接收 → 重组 → VGA3/VGA2 解码 → 共享内存邮箱
 │   ├── vga2_decode.c                 原生 C17 VGA2 条带编解码器
 │   ├── build_vga2_dll.ps1            → vga2_decode.dll
 │   ├── test_bridge.py                Python unittest 测试套件
@@ -491,23 +513,31 @@ ps5-pc-mvfg/
 │   ├── owned_capture.cpp             自研 D3D11 测试渲染器
 │   ├── pc_check.cpp · fsr_check.h    D3D12 引导探针与可选 FSR 中点验证
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
-├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.4 + 兼容 v2.2.3）──
-│   ├── veyra-v2.2.4-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.4 (d4f731f) 的合并补丁
-│   ├── patches-v224/0001…0015-*.patch    v2.2.4 完整 15 提交 `git am` 补丁序列（推荐）
+├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.5 + 保留 v2.2.4 / v2.2.3）──
+│   ├── veyra-v2.2.5-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.5 (4be50a1) 的合并补丁
+│   ├── patches-v225/0001…0028-*.patch    v2.2.5 完整 28 提交 `git am` 补丁序列（推荐）
+│   ├── veyra-v2.2.4-aux-guidance.patch   上一版 v2.2.4 (d4f731f) 合并补丁
+│   ├── patches-v224/0001…0015-*.patch    上一版 v2.2.4 15 提交 `git am` 补丁序列
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
 │   ├── patches/0001…0010-*.patch         旧版 v2.2.3 10 提交 `git am` 补丁序列
-│   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与运行期打包脚本
+│   ├── build-aux.ps1                      MSVC + CMake + Ninja 构建与 v2.2.5 运行期打包脚本
 │   ├── include/veyra/pipeline/AuxGuidance.h          ┐
 │   ├── include/veyra/pipeline/AuxCameraMotion.h      │
-│   ├── include/veyra/source/CaptureCorruptionGuard.h │ 核心新增源码的独立查阅副本
-│   ├── src/pipeline/AuxGuidance.cpp                  │ （与补丁后代码完全一致）
-│   ├── src/pipeline/AuxCameraMotion.cpp              │
+│   ├── include/veyra/pipeline/AuxUdpReceiver.h       │
+│   ├── include/veyra/source/CaptureCorruptionGuard.h │
+│   ├── src/pipeline/AuxGuidance.cpp                  │ v2.2.5 核心新增源码的独立查阅副本
+│   ├── src/pipeline/AuxCameraMotion.cpp              │ （与补丁后代码完全一致）
 │   ├── src/pipeline/AuxFuse.h                        │
+│   ├── src/pipeline/AuxLumaFingerprint.h             │
+│   ├── src/pipeline/AuxUdpReceiver.cpp               │
+│   ├── src/pipeline/aux_codec/Vga2Decoder.{h,cpp}    │
 │   ├── tests/integration/GuidanceProviderTests.cpp   │
+│   ├── tests/integration/AuxUdpTests.cpp             │
+│   ├── tests/integration/Aux*.h                      │
 │   ├── tests/unit/CaptureCorruptionTests.cpp         │
 │   └── tests/unit/DlssgCameraMotionTests.cpp         ┘
 └── scripts/
-    └── Launch-Veyra-PS5-Aux.ps1      自动拉起 bridge.py 并携带环境变量启动补丁版 Veyra
+    └── Launch-Veyra-PS5-Aux.ps1      以 v2.2.5 内嵌 UDP（或 `-LegacyBridge`）一键启动补丁版 Veyra
 ```
 
 ### (a) 编译 PS5 导出端（依赖 `Swordpdf/ps5-mvfg`）
@@ -546,26 +576,26 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) 为 Veyra-NRVideo 应用补丁并编译
 
-**推荐基于 Veyra v2.2.4（`d4f731f`，集成固定刷新锁节奏、200 ms 真实 DXGI 上屏 1% Low、假性调度降档修复、强化版 Elgato 4K Pro 1440p120 P010 采集坏帧首帧拦截与静默重连、修正版 DLSS-G 运动矢量缩放与深度分离阈值 + CPU 6-DOF 相机矩阵，以及 9 点 RGB / 联合双边 `AuxFuse` 剪影边缘融合）：**
+**推荐基于 Veyra v2.2.5（`4be50a1`，新增内嵌无锁 C++ UDP 接收与 `VGA3`/`VGA2` 解码器、Rank-ZNCC `16 × 9` 视觉亮度指纹同步、带 HUD/边框保护的懒执行 NVOF、解析式 6-DOF 刚体背景与稀疏背景双层边缘融合、行序流式 SIMD 缩略图、DXGI 扫描输出周期日志，以及修复上游 `HudLock` 在 `hudAllEffects` 启用时误涂抹前景人物的 Bug）：**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
-git checkout -b ps5-aux-v224 v2.2.4
+git checkout -b ps5-aux-v225 v2.2.5
 
-# 方式一：保留完整 15 个提交历史（推荐，Git Bash）
-git am ../ps5-pc-mvfg/veyra-patch/patches-v224/*.patch
+# 方式一：保留完整 28 个提交历史（推荐，Git Bash）
+git am ../ps5-pc-mvfg/veyra-patch/patches-v225/*.patch
 # 方式二：一次性应用合并补丁
-git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
+git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.5-aux-guidance.patch
 ```
 
-*（仓库中同步保留了面向旧版 v2.2.3 `a5934c8` 的 `veyra-v2.2.3-aux-guidance.patch` 与 `patches/` 序列。）*
+*（仓库中同步保留了上一版 v2.2.4 `d4f731f` 的 `patches-v224/` 与旧版 v2.2.3 `a5934c8` 的 `patches/` 序列。）*
 
 补丁会在 Veyra 根目录新增 `build-aux.ps1`，使用 Visual Studio 2022 Build Tools 中的 **MSVC 2022（toolset 14.44）+ Windows SDK 10.0.26100 + CMake + Ninja** 构建，开启 DLSS SR/FG、DLSSNR 与 NVOF 并关闭无关流媒体模块：
 
 ```powershell
-# 在打完补丁的 Veyra-NRVideo 根目录执行（v2.2.4 便携版采用根目录 Veyra.exe + app\veyra_qml_ui.exe 布局）
-.\build-aux.ps1 -DepsRoot ..\veyra-deps -OfficialRoot ..\veyra-official-v2.2.4 -RuntimeDir ..\veyra-aux-runtime-v224 -Stage
+# 在打完补丁的 Veyra-NRVideo 根目录执行（v2.2.5 便携版采用根目录 Veyra.exe + app\veyra_qml_ui.exe 布局）
+.\build-aux.ps1 -DepsRoot ..\veyra-deps -OfficialRoot ..\veyra-official-v2.2.5 -RuntimeDir ..\veyra-aux-runtime-v225 -Stage
 ```
 
 <details>
@@ -573,27 +603,27 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 
 配置前脚本会逐项检查：Qt `6.8.3\msvc2022_64`、含 `avfilter` 的 FFmpeg 开发包、OpenSSL、NVIDIA DLSS SDK（`nvsdk_ngx_s.lib`）、NVIDIA Optical Flow SDK `5.0.7`、AMD FidelityFX SDK `2.4.0`、`nv-codec-headers-13.0`、CUDA 驱动头文件、XeSS `3.0.2`、AMF SDK `1.5.3`、vcpkg `libass`（`x64-windows-static`）以及含 DirectML 的 ONNX Runtime。上述第三方 SDK **均不包含在本仓库中**。
 
-`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.4-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_dlssg_camera_tests`、`veyra_capture_corruption_tests`、`veyra_live_timing_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`、`veyra_frame_analyzer`。
+`-Stage` 会从你在 `-OfficialRoot` 解压的**官方** `Veyra-2.2.5-NVIDIA-win64-portable` 发布包（仅从官方 Releases 下载并核对 `SHA256SUMS.txt`）复制运行环境，并对内含 FFmpeg 及供应商运行库核对官方 SHA-256 清单。核心编译产出目标包括：`veyra_qml_ui`、`veyra_guidance_tests`、`veyra_aux_udp_tests`、`veyra_dlssg_camera_tests`、`veyra_capture_corruption_tests`、`veyra_live_timing_tests`、`veyra_repair_fg_tests`、`veyra_runtime_probe`、`veyra_dlssg_unlock_probe`、`veyra_fg_harness`、`veyra_fsr_upscale_probe`、`veyra_frame_analyzer`。
 
 </details>
 
 ### (d) 启动运行
 
 ```powershell
-.\scripts\Launch-Veyra-PS5-Aux.ps1 -RuntimeDir ..\veyra-aux-runtime -PeerIp 192.168.137.220
+.\scripts\Launch-Veyra-PS5-Aux.ps1 -RuntimeDir ..\veyra-aux-runtime-v225 -PeerIp 192.168.137.220
 ```
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-RuntimeDir` | `$env:VEYRA_RUNTIME_DIR` | 便携运行时根目录（含 v2.2.4 的 `Veyra.exe` 或 v2.2.3 的 `veyra_qml_ui.exe`） |
-| `-BridgeDir` | `pc-bridge/` | `bridge.py`（及 `vga2_decode.dll`）所在目录 |
-| `-LogDir` | `logs/` | 输出 `bridge_live.log` 与 `bridge_live.err.log` |
-| `-BindIp` / `-Port` | `0.0.0.0` / `45941` | UDP 监听地址与端口 |
-| `-PeerIp` | `192.168.137.220` | PS5 精确 IP 地址，其余来源数据报一律丢弃 |
+| `-RuntimeDir` | `$env:VEYRA_RUNTIME_DIR` | 便携运行时根目录（含 v2.2.5 / v2.2.4 的 `Veyra.exe` 或 v2.2.3 的 `veyra_qml_ui.exe`） |
+| `-BindIp` / `-Port` | `0.0.0.0` / `45941` | UDP 监听地址与端口（v2.2.5 写入 `VEYRA_AUX_UDP_BIND`，`-LegacyBridge` 时传给 `bridge.py`） |
+| `-PeerIp` | `192.168.137.220` | PS5 精确 IP 地址（`VEYRA_AUX_UDP_PEER`），其余来源数据报一律丢弃 |
 | `-AuxMode` | `hybrid` | 设置 `VEYRA_AUX_MODE`（`hybrid` / `native` / `raw`） |
 | `-DisableNrGuidance` | 关 | 开启后设置 `VEYRA_AUX_NR=0`，仅引导 FG |
+| `-LegacyBridge` | 关 | 切回外部 Python `pc-bridge/bridge.py` + 共享内存邮箱模式（适用于 v2.2.4 / v2.2.3 或独立排障） |
+| `-BridgeDir` / `-LogDir` | `pc-bridge/` / `logs/` | 仅在开启 `-LegacyBridge` 时使用 |
 
-启动脚本会自动检查磁盘上的 `bridge.py` 更新时间：若后台存在更旧版本接收进程会自动重启替换，若已是最新则直接复用。**启动先后顺序不限**，Veyra 每 250 ms 会自动重连共享内存邮箱。
+在 **v2.2.5** 默认模式下，启动脚本会自动关闭占用同一 UDP 端口的旧版 `bridge.py receive` 进程，并通过 `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` 启用 Veyra 内嵌 C++ UDP 接收器；传入 `-LegacyBridge`（或设置 `VEYRA_AUX_LEGACY_BRIDGE=1`）时则自动管理外部 `bridge.py` 进程。两种模式下**启动先后顺序均不限**。
 
 <details>
 <summary><b>常见日志排障对照表</b></summary>
@@ -629,7 +659,9 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.4-aux-guidance.patch
 
 | 测试套件 | 覆盖范围 | 结果 |
 |---|---|---|
-| `GuidanceProviderTests`（`veyra_guidance_tests`） | 光学标记解码、亮度缩略图（快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（锁帧/滑行/静止与切镜按 `lead` 取数及 2 px MV 守门/3 次胜出 `lag` 滞后/学习延迟/断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid` 融合及 9 点 RGB / 联合双边剪影边缘回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`150 / 150`** 通过 |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | 光学标记解码、亮度缩略图（行序 SIMD 快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（Rank-ZNCC 视觉亮度指纹同步 + 竞争候选/静止时序守门、锁帧/滑行/静止与切镜按 `lead` 取数、3 次胜出 `lag` 滞后、学习延迟、断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid`/稀疏背景/解析式相机融合及 9 点 RGB / 联合双边剪影边缘回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **全部通过**（v2.2.5） |
+| `AuxUdpTests` (`veyra_aux_udp_tests`) | 内嵌 C++ UDP 接收器（`AuxUdpReceiver`）与 `Vga2Decoder`（`VGA3`/`VGA2`/`VGA1` 条带解码、ZigZag/XOR 反差分、`16×9` 亮度指纹与稀疏背景解包、源 IP 过滤、CRC/坏分片、乱序重组、无锁环形队列交接） | RTX 4090 上 **全部通过**（v2.2.5） |
+| `test_vga3_codec.cpp` | PS5 `VGA3` ZigZag 差分编码、`16×9` 亮度指纹量化、稀疏背景抽样与容量边界宿主单元测试 | **全部通过** |
 | `DlssgCameraMotionTests`（`veyra_dlssg_camera_tests`） | CPU 6-DOF 刚体背景求解、多假设共识与严格 >50% 多数门槛、PTX 行主序 `ClipToPrevClip` / `PrevClipToClip` 重投影一致性、216 组混合深度/遮挡/噪声压测矩阵（0 误判）、切镜/重置/退化安全回退 | **`272 / 272`** 通过 |
 | `CaptureCorruptionTests`（`veyra_capture_corruption_tests`） | P010 卷绕接缝、奇数字节偏移色度噪点、归零/暗部溢出色度超色域荧光绿检测、静止画面相位基线追踪、重配暂停窗口及 BT.709/BT.2020 合法绿色零误报保护 | **`87 / 87`** 通过 |
 | `pc_check.cpp` | 复用与 Veyra 补丁完全一致的 `Input`、着色器与纹理，通过真实本机回环 UDP 与 D3D12 WARP 运行 | **`15 / 15`** 采集判定通过 + **`3` 组** GPU 回读（每组 4 像素坐标校验）通过 |

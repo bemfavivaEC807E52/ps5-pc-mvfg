@@ -1,0 +1,344 @@
+From 3c6ed5db22f6cfba6456fe8d200138dec29109ac Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:54:27 +0800
+Subject: [PATCH 22/28] Skip NVOF when fresh native guidance covers the frame
+
+---
+ include/veyra/pipeline/EnhanceGraph.h |  3 +
+ src/engine/EngineController.cpp       |  4 +-
+ src/pipeline/EnhanceGraph.cpp         | 74 ++++++++++++++++++-------
+ tests/integration/RepairFgTests.cpp   | 80 +++++++++++++++++++++++++--
+ 4 files changed, 135 insertions(+), 26 deletions(-)
+
+diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
+index 0ef3884..48273f4 100644
+--- a/include/veyra/pipeline/EnhanceGraph.h
++++ b/include/veyra/pipeline/EnhanceGraph.h
+@@ -678,6 +678,8 @@ struct EnhanceGraphDesc {
+     ID3D12Resource* srMotionProbe = nullptr;
+     // Same borrowed diagnostic contract as srMotionProbe, for FG only.
+     ID3D12Resource* fgMotionProbe = nullptr;
++    // Isolate external guidance fixtures from the live bridge mailbox.
++    std::wstring auxTestMailbox;
+     // Optional preview-only, bounded actual-size pool on this same snippet
+     // session. Admission stays at the normal-load configurations measured.
+     std::optional<uint32_t> nrAutoPoolLayer;
+@@ -828,6 +830,7 @@ public:
+         uint64_t pausedNrResidualReuses = 0;
+         uint64_t srEvaluateCount = 0;
+         uint64_t nvofExecuteCount = 0;
++        uint64_t nvofSkippedAux = 0;
+         uint64_t amdOfExecuteCount = 0;
+         uint64_t gpuDisExecuteCount = 0;
+         uint64_t nvofFrameFailures = 0;
+diff --git a/src/engine/EngineController.cpp b/src/engine/EngineController.cpp
+index 9755f89..a7b3b2a 100644
+--- a/src/engine/EngineController.cpp
++++ b/src/engine/EngineController.cpp
+@@ -7151,9 +7151,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
+                     }
+                     // One source frame interval: NR or the whole frame above it means a dropped frame.
+                     const double captureFrameBudgetMs=captureStats.callbackFps>1?1000.0/captureStats.callbackFps:1000.0/60.0;
+-                    veyra::log::info("capture-timing",std::format("revision={} received={} processed={} dropped={} callbackFps={:.2f} readAgeMs={:.3f} callbackToPresentReturnP95Ms={:.3f} processCpuP95Ms={:.3f} gpuReadyP95Ms={:.3f} schedulingWaitP95Ms={:.3f} presentCpuP95Ms={:.3f} gpuColorP95Ms={:.3f} gpuSrP95Ms={:.3f} gpuFlowP95Ms={:.3f} gpuNrP95Ms={:.3f} gpuNrL1P95Ms={:.3f} gpuNrL2P95Ms={:.3f} gpuNrL3P95Ms={:.3f} gpuNrL4P95Ms={:.3f} gpuNrMaxMs={:.3f} gpuReadyMaxMs={:.3f} gpuNrOverFrame={} gpuReadyOverFrame={} gpuResidualP95Ms={:.3f} gpuFgBatchP95Ms={:.3f} gpuBlitP95Ms={:.3f} slotWaits={} slotWaitMs={:.3f} commandSubmits={} displaySubmits={} expiredGenerated={} nr={} nvof={} generated={} historyResets={} presentationDrains={} presentationCompletedReal={} presentationSkippedGenerated={} presentationCancelledJobs={} singleGpuOwner=1 batchCapacity=2 (not HDMI-to-display latency)",options.settings.revision,captureStats.received,sourceFrames-statsSourceBase,captureStats.dropped,captureStats.callbackFps,captureStats.readAgeMs,ageP95,processCpuP95Ms,liveScheduler?completed.readyP95:gpuReadyTimes.p95(),waitP95,presentP95,gpuP95(diagnostics::GpuStage::Color),gpuP95(diagnostics::GpuStage::Sr),gpuP95(diagnostics::GpuStage::Flow),gpuP95(diagnostics::GpuStage::Nr),gpuP95(diagnostics::GpuStage::NrLayer0),gpuP95(diagnostics::GpuStage::NrLayer1),gpuP95(diagnostics::GpuStage::NrLayer2),gpuP95(diagnostics::GpuStage::NrLayer3),gpuStageTimes[size_t(diagnostics::GpuStage::Nr)].max(),liveScheduler?liveReady.max():gpuReadyTimes.max(),
++                    veyra::log::info("capture-timing",std::format("revision={} received={} processed={} dropped={} callbackFps={:.2f} readAgeMs={:.3f} callbackToPresentReturnP95Ms={:.3f} processCpuP95Ms={:.3f} gpuReadyP95Ms={:.3f} schedulingWaitP95Ms={:.3f} presentCpuP95Ms={:.3f} gpuColorP95Ms={:.3f} gpuSrP95Ms={:.3f} gpuFlowP95Ms={:.3f} gpuNrP95Ms={:.3f} gpuNrL1P95Ms={:.3f} gpuNrL2P95Ms={:.3f} gpuNrL3P95Ms={:.3f} gpuNrL4P95Ms={:.3f} gpuNrMaxMs={:.3f} gpuReadyMaxMs={:.3f} gpuNrOverFrame={} gpuReadyOverFrame={} gpuResidualP95Ms={:.3f} gpuFgBatchP95Ms={:.3f} gpuBlitP95Ms={:.3f} slotWaits={} slotWaitMs={:.3f} commandSubmits={} displaySubmits={} expiredGenerated={} nr={} nvof={} generated={} historyResets={} presentationDrains={} presentationCompletedReal={} presentationSkippedGenerated={} presentationCancelledJobs={} singleGpuOwner=1 batchCapacity=2 nvofSkippedAux={} (not HDMI-to-display latency)",options.settings.revision,captureStats.received,sourceFrames-statsSourceBase,captureStats.dropped,captureStats.callbackFps,captureStats.readAgeMs,ageP95,processCpuP95Ms,liveScheduler?completed.readyP95:gpuReadyTimes.p95(),waitP95,presentP95,gpuP95(diagnostics::GpuStage::Color),gpuP95(diagnostics::GpuStage::Sr),gpuP95(diagnostics::GpuStage::Flow),gpuP95(diagnostics::GpuStage::Nr),gpuP95(diagnostics::GpuStage::NrLayer0),gpuP95(diagnostics::GpuStage::NrLayer1),gpuP95(diagnostics::GpuStage::NrLayer2),gpuP95(diagnostics::GpuStage::NrLayer3),gpuStageTimes[size_t(diagnostics::GpuStage::Nr)].max(),liveScheduler?liveReady.max():gpuReadyTimes.max(),
+                         gpuStageTimes[size_t(diagnostics::GpuStage::Nr)].countAbove(captureFrameBudgetMs),liveScheduler?liveReady.countAbove(captureFrameBudgetMs):gpuReadyTimes.countAbove(captureFrameBudgetMs),
+-                        gpuP95(diagnostics::GpuStage::Residual),gpuP95(diagnostics::GpuStage::FgBatch),gpuP95(diagnostics::GpuStage::Blit),slotWaitCount,slotWaitMilliseconds,commandSubmits,submitted,expired,graphStats.nrEvaluateCount,graphStats.nvofExecuteCount,graphStats.fgGeneratedFrames,historyResets.load(),presentationDrains.load(),presentationCompletedReal.load(),presentationSkippedGenerated.load(),presentationCancelledJobs.load()));
++                        gpuP95(diagnostics::GpuStage::Residual),gpuP95(diagnostics::GpuStage::FgBatch),gpuP95(diagnostics::GpuStage::Blit),slotWaitCount,slotWaitMilliseconds,commandSubmits,submitted,expired,graphStats.nrEvaluateCount,graphStats.nvofExecuteCount,graphStats.fgGeneratedFrames,historyResets.load(),presentationDrains.load(),presentationCompletedReal.load(),presentationSkippedGenerated.load(),presentationCancelledJobs.load(),graphStats.nvofSkippedAux));
+                     nextTimingLog=Clock::now()+std::chrono::seconds(1);
+                 }
+                 loopTrace.mark("periodicLogs");
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 04d0ad6..56f4365 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -1240,7 +1240,8 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
+     const bool fgAuxEnabled = fgEnabled_ && !desc_.fgMotionProbe && desc_.fgUsesFlow();
+     const bool nrAuxEnabled = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && aux::nrGuidanceEnabled();
+     if (aux::guidanceEnabled() && (fgAuxEnabled || nrAuxEnabled)) {
+-        auto candidate=std::make_unique<aux::Input>();
++        auto candidate=desc_.auxTestMailbox.empty() ? std::make_unique<aux::Input>() :
++            std::make_unique<aux::Input>(desc_.auxTestMailbox.c_str());
+         if (candidate->initialize(context_.device(),workW_,workH_,nrAuxEnabled ? nrW_ : 0,nrAuxEnabled ? nrH_ : 0)) {
+             auxInput_=std::move(candidate);
+             log::info("aux-guidance",std::format("ready for P010/NV12 capture pairs fg={} nr={}",fgAuxEnabled,nrAuxEnabled));
+@@ -5117,6 +5118,23 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         return true;
+     };
+     // Guidance from original source-space color before SR/NR. Queue waits are GPU-side.
++    const bool fgBackendAvailable=fgEnabled_&&fgCreated();
++    const bool fgAuxActive=fgBackendAvailable&&!desc_.fgMotionProbe&&desc_.fgUsesFlow()&&(fgBackend_||fsrFgBackend_);
++    const bool nrAuxReady=nrEnabled_&&nrAdapter_&&desc_.nrUsesFlow()&&auxInput_&&auxInput_->nrDepth()&&
++        !reusePausedNr&&!nrReuseActive();
++    const auto nrAuxLayer=[&](const NrInstance& layer){
++        return layer.enabled&&layer.handle()&&layer.width()==nrW_&&layer.height()==nrH_;
++    };
++    aux::Selection auxSel;
++    if(auxInput_){
++        const bool fgAcceptsMotion=fgEnabled_&&!desc_.fgMotionProbe&&desc_.fgUsesFlow();
++        const bool estimateMatrices=fgBackend_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
++            ngx::DlssFgBackend::cameraMatricesEnabled();
++        const bool estimateFusion=(fgBackend_||fsrFgBackend_)&&auxInput_->configuredMode()!=aux::Mode::Raw&&
++            auxInput_->cameraFuseEnabled();
++        auxSel=auxInput_->select(captureMarker,srcW_,srcH_,reset||!prevValid_,parity,captureThumb,
++                                 fgAcceptsMotion&&(estimateMatrices||estimateFusion));
++    }
+     bool haveFlow = false;
+     bool pendingBorderGuardNvof = false;
+     uint64_t pendingBorderGuardNvofValue = 0;
+@@ -5127,6 +5145,28 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         !(nrEnabled_ && (desc_.nrUsesFlow() || nrReusePass_ != nullptr)) &&
+         !(srEnabled_ && desc_.srUsesFlow() && temporalSrPass(desc_)) && !dlaaRequested();
+     const bool runMotion = nvofStandalone_ || (presentSinkFg()&&effectiveFgUsesFlow()) || (fgEnabled_&&effectiveFgUsesFlow()) || borderGuardFlow || (srEnabled_&&desc_.srUsesFlow()&&temporalSrPass(desc_)) || dlaaRequested();
++    const bool skipNvofForAux=[&]{
++        if(!runMotion||!nvof_||!nvof_->initialized()||!prevValid_||reset||!auxSel.depthValid||!auxSel.mvValid||
++           auxSel.reusePreviousDepth||auxSel.cut)return false;
++        static const bool enabled=[] {
++            wchar_t value[2]{};
++            return GetEnvironmentVariableW(L"VEYRA_AUX_LAZY_NVOF",value,2)!=1||value[0]!=L'0';
++        }();
++        if(!enabled||retainReferences||borderGuardFlow||dlaaRequested()||nrReusePass_||presentSinkFg()||
++           amdOf_||gpuDis_||desc_.fgMotionProbe||(srEnabled_&&desc_.srUsesFlow()&&temporalSrPass(desc_)))return false;
++        if(fgEnabled_&&desc_.fgUsesFlow()&&(!fgAuxActive||hudProtect_))return false;
++        const bool nrUsesFlow=nrEnabled_&&desc_.nrUsesFlow();
++        if(nrEnabled_&&std::any_of(nrInstances_.begin(),nrInstances_.end(),[](const auto& layer){
++            return layer->enabled&&(layer->stabilised||layer->temporalEnabled);
++        }))return false;
++        // The live NR graph enables standalone NVOF for its NR input. A standalone
++        // request with no NR flow consumer is diagnostic and must still execute.
++        if(nvofStandalone_&&!nrUsesFlow)return false;
++        if(nrUsesFlow&&(!nrAuxReady||!nrCreated()||!std::all_of(nrInstances_.begin(),nrInstances_.end(),[&](const auto& layer){
++            return !layer->enabled||nrAuxLayer(*layer);
++        })))return false;
++        return fgAuxActive||nrUsesFlow;
++    }();
+     // The pair straddling a cut is not dispatched. Drop CPU history as soon
+     // as it is skipped so the first pair in the new scene never reads it.
+     if(amdPyr_&&(reset||!prevValid_||!runMotion)){
+@@ -5243,12 +5283,17 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         auto* prevIn = flowSwap ? nvofInB_.Get() : nvofInA_.Get();
+         auto* curIn = flowSwap ? nvofInA_.Get() : nvofInB_.Get();
+         const UINT curBlitUav = flowSwap ? 6u : 9u;
++        const bool timeWarmNvof=skipNvofForAux&&!borderGuard_;
++        if(timeWarmNvof)gpuTimer_.mark(list,GpuStage::Flow);
+         tracker_.transition(list,curIn,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         const float encodedDims[8] = {uintBits(srcW_),uintBits(srcH_),uintBits(nvofW_),uintBits(nvofH_),desc_.hdrWorking()?3.0f:1.0f,0,0,0};
+         blitPass_.bind(list,encodedDims,gpuHandleOf(blitPass_,15).ptr,gpuHandleOf(blitPass_,curBlitUav).ptr);
+         list->Dispatch((nvofW_+15)/16,(nvofH_+15)/16,1);
+         tracker_.transition(list,curIn,D3D12_RESOURCE_STATE_COMMON);
+         nvofSwap_ = !flowSwap;
++        if(timeWarmNvof)gpuTimer_.mark(list,GpuStage::Flow,true);
++        if(skipNvofForAux&&++metrics_.nvofSkippedAux==1)
++            veyra::log::info("aux-guidance",std::format("lazy-nvof active frame={} fg={} nr={}",sourceFrameId,fgAuxActive,nrAuxReady));
+         if(amdOf_){
+             gpuTimer_.mark(list,GpuStage::Flow);
+             if(!amdOf_->dispatch(list,curIn,!prevValid_))return false;
+@@ -5267,7 +5312,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             tracker_.transition(list,flowTex_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+             ++metrics_.gpuDisExecuteCount;haveFlow=true;
+         }
+-        if (prevValid_ && !gpuDis_) {
++        if (prevValid_ && !gpuDis_ && !skipNvofForAux) {
+             if(!amdOf_){
+             if(!borderGuardFlowOnly&&!nvofOverlap)gpuTimer_.mark(list,GpuStage::Flow);
+             if(!submitGraph(slot))return false;
+@@ -5826,18 +5871,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         ++metrics_.pausedNrResidualReuses;
+         log::info("paused-nr-cache",std::format("event=reuse source={} revision={} count={}",sourceFrameId,desc_.settingsRevision,metrics_.pausedNrResidualReuses));
+     }
+-    aux::Selection auxSel;
+-    if (auxInput_) {
+-        const bool estimateFgCamera = fgEnabled_ && fgBackend_ && !desc_.fgMotionProbe && desc_.fgUsesFlow() &&
+-            desc_.frameGenerationBackend == engine::FrameGenerationBackend::Dlss && ngx::DlssFgBackend::cameraMatricesEnabled();
+-        auxSel = auxInput_->select(captureMarker,srcW_,srcH_,reset || !prevValid_,parity,captureThumb,estimateFgCamera);
+-    }
+-    const bool nrAuxActive = nrEnabled_ && nrAdapter_ && desc_.nrUsesFlow() && auxInput_ && auxInput_->nrDepth() &&
+-        !reusePausedNr && !nrReuseActive() && !nrReuseFrame && !nrAfterReuse;
++    const bool nrAuxActive = nrAuxReady && !nrReuseFrame && !nrAfterReuse;
+     const bool nrAuxDepth = nrAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->nrDepthReady());
+-    const auto nrAuxLayer = [&](const NrInstance& layer) {
+-        return layer.enabled && layer.handle() && layer.width() == nrW_ && layer.height() == nrH_;
+-    };
+     if (nrAuxDepth && !auxSel.reusePreviousDepth &&
+         std::any_of(nrInstances_.begin(),nrInstances_.end(),[&](const auto& layer){ return nrAuxLayer(*layer); })) {
+         // The current FG display color is built after NR. At this point the
+@@ -6075,7 +6110,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+                 if(previewCheckpoint&&!reset)previewCheckpoint();
+                 gpuTimer_.mark(nlist, GpuStage::Nr, true);
+                 ++metrics_.nrEvaluateCount;
+-                if (haveFlow) ++metrics_.nrMotionFrames;
++                if (haveFlow || useAuxMotion) ++metrics_.nrMotionFrames;
+                 tracker_.queueTransition(nlist, layer->neural(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ 
+                 // 4c. Parity decode to the layer's own linear output.
+@@ -6296,13 +6331,12 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+         motionPreviousSource_[parity]=previousSource_;
+     }
+     previousSource_=sourceFrameId;
+-    const bool fgBackendAvailable=fgEnabled_&&fgCreated();
+     const unsigned fgMultiplier=previewMultiplier&&fgBackendAvailable?std::clamp(previewMultiplier,2u,desc_.fgMultiplier):desc_.fgMultiplier;
+     out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
+-    const bool fgAuxActive = fgBackendAvailable && !desc_.fgMotionProbe && desc_.fgUsesFlow() && (fgBackend_ || fsrFgBackend_);
+     const bool useExternalDepth = fgAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->fgDepthReady());
+     const bool useExternalMv = useExternalDepth && auxSel.mvValid;
+-    const aux::FusionInputs auxFusion = useExternalMv ? aux::FusionInputs{fgFrame, fgInput(1-parity), fgMotion} : aux::FusionInputs{};
++    const aux::FusionInputs auxFusion = useExternalMv ?
++        aux::FusionInputs{fgFrame,fgInput(1-parity),skipNvofForAux?nullptr:fgMotion} : aux::FusionInputs{};
+     const auto auxMode = useExternalMv ? auxInput_->mode(auxFusion) : aux::Mode::Raw;
+     if (auxInput_ && !captureMarker && captureThumb && captureThumb->valid &&
+         captureThumb->captureUs >= nextAuxSyncLogUs_) {
+@@ -6657,14 +6691,16 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+             if (auxMode == aux::Mode::Raw) auxInput_->record(flist, parity);
+             else {
+                 ID3D12Resource* resources[] = {auxFusion.current, auxFusion.previous, auxFusion.flow};
+-                D3D12_RESOURCE_STATES states[3];
++                D3D12_RESOURCE_STATES states[3]{};
+                 for (unsigned i = 0; i < 3; ++i) {
++                    if (!resources[i]) continue;
+                     states[i] = tracker_.get(resources[i]);
+                     tracker_.queueTransition(flist, resources[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                 }
+                 tracker_.flushBarriers(flist);
+                 auxInput_->record(flist, parity, auxFusion);
+-                for (unsigned i = 0; i < 3; ++i) tracker_.queueTransition(flist, resources[i], states[i]);
++                for (unsigned i = 0; i < 3; ++i)
++                    if (resources[i]) tracker_.queueTransition(flist, resources[i], states[i]);
+                 tracker_.flushBarriers(flist);
+             }
+             auxReadParity_ = parity;
+diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
+index 96e9fcf..ee32da5 100644
+--- a/tests/integration/RepairFgTests.cpp
++++ b/tests/integration/RepairFgTests.cpp
+@@ -4,6 +4,7 @@
+ #include "veyra/gfx/D3D12DeviceContext.h"
+ #include "veyra/gfx/CommandSlotRing.h"
+ #include "veyra/sink/ImageExportSink.h"
++#include "AuxMailbox.h"
+ #include <cmath>
+ #include <algorithm>
+ #include <memory>
+@@ -17,7 +18,28 @@ extern "C" {
+ #include <libavutil/pixfmt.h>
+ }
+ namespace {
+-uint64_t hash(const veyra::sink::RgbaImage& im){uint64_t v=14695981039346656037ull;for(auto b:im.pixels){v^=b;v*=1099511628211ull;}return v;}
++constexpr unsigned auxFallbackFrame = 5;
++
++veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox& mailbox, unsigned frame) {
++    using namespace veyra;
++    constexpr uint16_t width = 1920, height = 1080, gridW = 320, gridH = 180;
++    constexpr unsigned stream = 7;
++    std::vector<testing::AuxCell> cells(size_t(gridW)*gridH,{0,0,1000});
++    for (unsigned y = 0; y < gridH; ++y) {
++        for (unsigned x = 0; x < gridW; ++x) {
++            const unsigned centerX = (2*x+1)*width/(2*gridW);
++            const unsigned centerY = (2*y+1)*height/(2*gridH);
++            if (centerX >= 240+16*frame && centerX < 880+16*frame && centerY >= 220 && centerY < 860)
++                cells[size_t(y)*gridW+x] = {-16*16,0,16384};
++        }
++    }
++    const uint32_t flags = frame == auxFallbackFrame ? pipeline::aux::FLAG_MV_INVALID : 0;
++    mailbox.publish(width,height,width,height,gridW,gridH,stream,frame+1,flags,cells);
++    return {stream,frame+1};
++}
++
++uint64_t hash(const std::vector<uint8_t>& bytes){uint64_t v=14695981039346656037ull;for(auto b:bytes){v^=b;v*=1099511628211ull;}return v;}
++uint64_t hash(const veyra::sink::RgbaImage& im){return hash(im.pixels);}
+ double latticeValue(unsigned x,unsigned y){
+     uint32_t value=x*0x9e3779b9u+y*0x85ebca6bu;
+     value^=value>>16;value*=0x7feb352du;value^=value>>15;
+@@ -173,9 +195,23 @@ int wmain(int argc,wchar_t** argv){
+     if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
+     if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
+     if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
+-    const bool srNr3x=mode=="sr3";
++    const bool lazyAux=mode=="sr3-aux";
++    const bool srNr3x=mode=="sr3"||lazyAux;
+     if(mode=="sr"||srNr3x){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
+     if(srNr3x)gd.fgMultiplier=3;
++    std::unique_ptr<testing::AuxMailbox> mailbox;
++    bool expectLazyNvof=false;
++    if(lazyAux){
++        wchar_t lazySetting[2]{};
++        expectLazyNvof=GetEnvironmentVariableW(L"VEYRA_AUX_LAZY_NVOF",lazySetting,2)!=1||lazySetting[0]!=L'0';
++        mailbox=std::make_unique<testing::AuxMailbox>(L"lazy-nvof");
++        gd.auxTestMailbox=mailbox->channel;
++        gd.srMotion=engine::MotionSource::Zero;
++        gd.fgMotion=gd.nrMotion=engine::MotionSource::OpticalFlow;
++        ok=ok&&mailbox->mutex&&mailbox->view&&
++            SetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",L"1")&&SetEnvironmentVariableW(L"VEYRA_AUX_NR",L"1")&&
++            SetEnvironmentVariableW(L"VEYRA_AUX_MODE",L"hybrid");
++    }
+     const bool textured=mode.ends_with("-textured");
+     const bool exact=mode.find("-exact")!=std::string::npos;
+     const bool vertical=mode.find("-vertical")!=std::string::npos;
+@@ -191,6 +227,7 @@ int wmain(int argc,wchar_t** argv){
+     std::unique_ptr<pipeline::EnhanceGraph> companion;
+     if(ok&&argc>5){auto cd=gd;cd.frameGenerationBackend=std::wstring(argv[5])==L"anr"?engine::FrameGenerationBackend::Anr:engine::FrameGenerationBackend::Dlss;cd.fgMultiplier=2;companion=std::make_unique<pipeline::EnhanceGraph>(ctx,ring);ok=companion->initialize(cd)&&companion->createViews();}
+     if(ok)ok=graph.initialize(gd)&&graph.createViews();
++    if(lazyAux)ok=ok&&graph.acceptsAuxGuidance()&&graph.nvofOutFenceResource();
+     AVFrame* f=av_frame_alloc();f->format=AV_PIX_FMT_RGBA;f->width=1920;f->height=1080;f->color_range=AVCOL_RANGE_JPEG;ok=ok&&av_frame_get_buffer(f,32)>=0;
+     AVFrame* hdrFrame=nullptr;
+     if(gd.hdrInput){
+@@ -224,9 +261,42 @@ int wmain(int argc,wchar_t** argv){
+             const double pq=std::pow((.8359375+18.8515625*v)/(1+18.6875*v),78.84375);
+             reinterpret_cast<uint16_t*>(hdrFrame->data[0]+y*hdrFrame->linesize[0])[x]=uint16_t(std::lround(64+876*pq))<<6;
+         }
+-        pipeline::EnhanceGraph::FrameOutputs out;if(!graph.process(hdrFrame?hdrFrame:f,i*20.0,i==0,out)){ok=false;break;}
++        const auto nvofBefore=lazyAux?graph.metrics().nvofExecuteCount:0;
++        const auto skipsBefore=lazyAux?graph.metrics().nvofSkippedAux:0;
++        const auto fenceBefore=lazyAux?graph.nvofNextOutValue():0;
++        pipeline::EnhanceGraph::FrameOutputs out;
++        if(lazyAux){
++            const auto marker=publishAuxMotion(*mailbox,i);
++            ok=graph.process(f,i*20.0,i==0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,marker);
++        }else ok=graph.process(hdrFrame?hdrFrame:f,i*20.0,i==0,out);
++        if(!ok)break;
+         sink::RgbaImage real,g;if(!readImage(ctx,ring,graph.videoFrameResource(out.videoSlot),real)){ok=false;break;}
+         if(!ring.waitIdle()||!graph.resolveGeneration(out)){ok=false;break;}
++        if(lazyAux){
++            const auto& metrics=graph.metrics();
++            const uint64_t skipped=metrics.nvofSkippedAux-skipsBefore, executed=metrics.nvofExecuteCount-nvofBefore;
++            const uint64_t fenceAdvance=graph.nvofNextOutValue()-fenceBefore;
++            const bool shouldSkip=expectLazyNvof&&i>0&&i<auxFallbackFrame;
++            const bool shouldExecute=i>0&&!shouldSkip;
++            const bool frameValid=skipped==uint64_t(shouldSkip)&&executed==uint64_t(shouldExecute)&&fenceAdvance==executed&&
++                out.historyReset==(i==0)&&out.hasGenerated==(i>=2)&&metrics.nrMotionFrames==i&&
++                (i<2||out.fgSkippedForReset==0);
++            std::cout<<"AUX_NVOF frame="<<i<<" invalidMv="<<(i==auxFallbackFrame)<<" executed="<<executed
++                     <<" skipped="<<skipped<<" fenceAdvance="<<fenceAdvance<<" reset="<<out.historyReset
++                     <<" fgResetSkips="<<out.fgSkippedForReset<<" nrMotionFrames="<<metrics.nrMotionFrames
++                     <<" valid="<<frameValid<<std::endl;
++            ok=frameValid;
++            if(i==auxFallbackFrame){
++                auto* flow=graph.flowResource();
++                std::vector<uint8_t> flowBytes;
++                const bool visibleFlow=flow&&flow->GetDesc().Format==DXGI_FORMAT_R16G16_FLOAT&&
++                    readTexture(ctx,ring,flow,graph.diagnosticResourceState(flow),4,flowBytes)&&
++                    std::any_of(flowBytes.begin(),flowBytes.end(),[](uint8_t byte){return byte!=0;});
++                std::cout<<"AUX_NVOF fallbackFlowHash="<<hash(flowBytes)<<" bytes="<<flowBytes.size()
++                         <<" valid="<<visibleFlow<<std::endl;
++                ok=ok&&visibleFlow;
++            }
++        }
+         // Completed queue timestamps, including reverse flow and refinement.
+         // Keep CPU readback/fixture work outside the measured GPU interval.
+         if(i>=2){
+@@ -273,7 +343,7 @@ int wmain(int argc,wchar_t** argv){
+     }
+     if(qualityFrames)std::cout<<"QUALITY_SUMMARY frames="<<qualityFrames<<" hudMae="<<hudSum/qualityFrames<<" edgeMae="<<edgeSum/qualityFrames<<" interiorMae="<<interiorSum/qualityFrames<<std::endl;
+     const auto metrics=graph.metrics();
+-    std::cout<<"RESULT source="<<metrics.nvofExecuteCount+metrics.gpuDisExecuteCount+1<<" generated="<<generated<<" contentValid="<<valid<<" display=unmeasured"<<std::endl;
++    std::cout<<"RESULT source="<<metrics.nvofExecuteCount+metrics.nvofSkippedAux+metrics.gpuDisExecuteCount+1<<" generated="<<generated<<" contentValid="<<valid<<" display=unmeasured"<<std::endl;
+     if(srNr3x){
+         std::cout<<"EFFECTS sr="<<metrics.srEvaluateCount<<" nr="<<metrics.nrEvaluateCount<<" generated="<<generated<<std::endl;
+         ok=ok&&metrics.srEvaluateCount==12&&metrics.nrEvaluateCount==12;
+@@ -282,7 +352,7 @@ int wmain(int argc,wchar_t** argv){
+     const bool protectedLease=ok&&!graph.process(hdrFrame?hdrFrame:f,240,false,rejected);
+     std::cout<<"LEASE retained-slot-overwrite-rejected="<<protectedLease<<std::endl;
+     retained={};rejected={};
+-    ok=ok&&generated==11*(gd.fgMultiplier-1)&&valid==generated&&protectedLease;companion.reset();ring.drainQueue();graph.shutdown();av_frame_free(&f);av_frame_free(&hdrFrame);
++    ok=ok&&generated==(lazyAux?10u:11u)*(gd.fgMultiplier-1)&&valid==generated&&protectedLease;companion.reset();ring.drainQueue();graph.shutdown();av_frame_free(&f);av_frame_free(&hdrFrame);
+     if(dd.enableDebugLayer){pipeline::ComPtr<ID3D12InfoQueue> queue;unsigned errors=0;if(FAILED(ctx.device()->QueryInterface(IID_PPV_ARGS(&queue))))ok=false;else for(UINT64 i=0;i<queue->GetNumStoredMessages();++i){SIZE_T size=0;queue->GetMessage(i,nullptr,&size);std::vector<uint8_t> data(size);auto* message=reinterpret_cast<D3D12_MESSAGE*>(data.data());queue->GetMessage(i,message,&size);if(message->Severity<=D3D12_MESSAGE_SEVERITY_ERROR){++errors;std::cerr<<message->pDescription<<std::endl;}}std::cout<<"DEBUG errors="<<errors<<std::endl;ok=ok&&!errors;}
+     ring.shutdown();ctx.shutdown();CoUninitialize();return ok?0:1;
+ }

@@ -1,0 +1,36 @@
+From 8a7d00bbdc43650f6e3ea390aace0990509ab7e1 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:45:54 +0800
+Subject: [PATCH 27/28] Disable HudLock pre-FG inpainting when hudAllEffects
+ disables HudLockCompose
+
+---
+ src/pipeline/EnhanceGraph.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index d4a7835..9ff3b0d 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -2370,7 +2370,7 @@ bool EnhanceGraph::initHudLock() {
+     if((!desc_.hudLock&&!desc_.dynamicHud)||(!desc_.hudAllEffects&&(!fgEnabled_||presentSinkFg())))return true;
+     auto pass=std::make_unique<HudLock>();
+     ID3D12Resource* shared[2]={hudProtect_?hudProtect_->input(0):nullptr,hudProtect_?hudProtect_->input(1):nullptr};
+-    const bool prepareFg=fgEnabled_&&!presentSinkFg();
++    const bool prepareFg=fgEnabled_&&!presentSinkFg()&&!desc_.hudAllEffects;
+     if(!pass->initialize(context_.device(),workW_,workH_,outputFormat(),
+                          hdr10Output()?2u:desc_.hdrOutput?1u:0u,desc_.hudLock,desc_.dynamicHud,!desc_.hudAllEffects,
+                          shared[0]?shared:nullptr,prepareFg)){
+@@ -6340,8 +6340,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
+     out.fgCandidates=fgBackendAvailable?fgMultiplier-1:0;
+     const bool useExternalDepth = fgAuxActive && auxSel.depthValid && (!auxSel.reusePreviousDepth || auxInput_->fgDepthReady());
+     const bool useExternalMv = useExternalDepth && auxSel.mvValid;
++    const auto auxColor = [&](unsigned slot) {
++        return (hudLock_ && hudLock_->input(slot % 2)) ? unmaskedVideo(slot) : fgInput(slot);
++    };
+     const aux::FusionInputs auxFusion = useExternalMv ?
+-        aux::FusionInputs{fgFrame,fgInput(1-parity),skipNvofForAux?nullptr:fgMotion} : aux::FusionInputs{};
++        aux::FusionInputs{auxColor(parity),auxColor(1-parity),skipNvofForAux?nullptr:fgMotion} : aux::FusionInputs{};
+     const auto auxMode = useExternalMv ? auxInput_->mode(auxFusion) : aux::Mode::Raw;
+     if (auxInput_ && !captureMarker && captureThumb && captureThumb->valid &&
+         captureThumb->captureUs >= nextAuxSyncLogUs_) {

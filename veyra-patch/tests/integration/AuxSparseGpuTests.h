@@ -28,7 +28,6 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
     }
     auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,currentPixels);
     auto previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,previousPixels);
-    const aux::FusionInputs colors{current.Get(),previous.Get(),nullptr};
     AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
     AuxVga3Fixture fixture;
     const bool ready = current && previous && fixture && mode.set(L"hybrid");
@@ -41,6 +40,7 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
     };
     const auto run = [&](uint32_t stream, bool enabled, bool includeSparse, Readback* cleared = nullptr) {
         Readback result;
+        const aux::FusionInputs colors{current.Get(),previous.Get(),nullptr};
         if (!sparseSetting.set(enabled ? nullptr : L"0")) return result;
         aux::Input input;
         if (!input.initialize(ctx.device(),w,h) || !fixture.publish(w,h,gw,gh,stream,1,0,cells)) return result;
@@ -99,4 +99,26 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
     std::printf("aux-sparse-gpu: foreground pixels=%u/36 background quadrants=%u/3 baseline foreground smears=%u/3\n",
         nearPreserved,recovered,smeared);
     check("aux-sparse-gpu: three far quadrants recover paired far MV/depth",recovered == 3 && smeared == 3);
+
+    // Disocclusion with no useful temporal match. Corrupt the single reference
+    // texel that used to misclassify an entire far patch, not just the texel.
+    std::fill(currentPixels.begin(),currentPixels.end(),0xff707070u);
+    for (unsigned y = y0 + 7; y < y0 + 12; ++y)
+        for (unsigned x = x0 + 7; x < x0 + 12; ++x) currentPixels[pixel(x,y)] = 0xff686868u;
+    currentPixels[pixel(x0 + 9,y0 + 9)] = 0xff7c7c7cu;
+    current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,currentPixels);
+    previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
+    const auto noisy = current && previous ? run(64,true,true) : Readback{};
+    unsigned paired = 0;
+    if (noisy.ready) {
+        for (unsigned y = y0 + 7; y < y0 + 12; ++y) {
+            for (unsigned x = x0 + 7; x < x0 + 12; ++x) {
+                const auto i = pixel(x,y);
+                paired += halfMotion(noisy.motion,i) == 8.f && halfMotion(noisy.motion,i,1) == -2.f &&
+                          std::abs(depthPixel(noisy.depth,i) - depthFor(farCell.depth)) < 0.00001f;
+            }
+        }
+    }
+    std::printf("aux-sparse-gpu: noisy reference paired far pixels=%u/25\n",paired);
+    check("aux-sparse-gpu: noisy quadrant centre preserves the disoccluded far pair",paired == 25);
 }

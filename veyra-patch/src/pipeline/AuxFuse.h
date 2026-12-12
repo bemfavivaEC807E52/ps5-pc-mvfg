@@ -69,17 +69,19 @@ float voteRgb(int2 p, float2 mv, float3 colors[9]) {
     return cost / 9.0;
 }
 
-float spatialColorCost(float3 color, int2 gridCell) {
-    int2 last = int2(workW, workH) - 1;
-    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
-    int2 center = clamp(int2(floor((float2(gridCell) + 0.5) * float2(workW, workH) /
-                                  float2(gridW, gridH))), int2(0, 0), last);
+float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
     float3 average = 0;
     [unroll] for (int i = 0; i < 5; ++i) {
-        int2 q = clamp(center + taps[i], int2(0, 0), last);
+        int2 q = clamp(center + taps[i], first, last);
         average += currentColor.Load(int3(q, 0)).rgb;
     }
     return dot(abs(color - average * 0.2), rgbWeights);
+}
+
+float spatialColorCost(float3 color, int2 gridCell) {
+    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
+    int2 center = int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
+    return crossColorCost(color, center, int2(0, 0), int2(workW, workH) - 1);
 }
 
 float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
@@ -91,10 +93,13 @@ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
         quadrant = background & (1u << horizontal) ? horizontal :
             (background & (1u << vertical) ? vertical : quadrant ^ 3u);
     }
-    const float2 localCenter = float2(quadrant & 1u, quadrant >> 1u) * 0.5 + 0.25;
-    const int2 samplePoint = clamp(int2((float2(gridCell) + localCenter) * float2(workW, workH) /
-        float2(gridW, gridH)), int2(0, 0), int2(workW, workH) - 1);
-    return dot(abs(color - currentColor.Load(int3(samplePoint, 0)).rgb), rgbWeights);
+    // A pixel belongs to the half-open quadrant containing its centre (p + 0.5).
+    const float2 size = float2(workW, workH) / (2.0 * float2(gridW, gridH));
+    const float2 origin = (2 * gridCell + int2(quadrant & 1u, quadrant >> 1u)) * size;
+    const int2 lastPixel = int2(workW, workH) - 1;
+    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
+    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
+    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
 }
 
 float3 cameraMotionAt(int2 p, float reversedZ) {
@@ -113,8 +118,10 @@ float3 cameraMotionAt(int2 p, float reversedZ) {
 }
 
 float bilateralScore(bool visible, float spatial, float temporal, float distance) {
+    // A newly exposed surface can have neither a valid warp nor the nearest
+    // cell. Keep distance to a weak tie-break (~one 8-bit level per step).
     return visible ? spatial + 0.02 * distance
-                   : spatial + 0.025 * distance + 0.25 * min(temporal, 0.20);
+                   : spatial + 0.004 * distance + 0.10 * min(temporal, 0.15);
 }
 
 [numthreads(8, 8, 1)]
@@ -148,6 +155,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
             colors[tap] = currentColor.Load(int3(q, 0)).rgb;
         }
+        const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
         float temporal[9];
         float bestT = 1.0;
         float farDepth = 1.0, nearDepth = 0.0, distanceToFar = 3.0;
@@ -203,7 +211,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             int2 offset = cellOffsets[candidate];
             int2 gridCell = center + offset;
             float dist = abs(offset.x) + abs(offset.y);
-            float sCost = spatialColorCost(colors[0], gridCell);
+            float sCost = spatialColorCost(localColor, gridCell);
             float score = bilateralScore(visible, sCost, tCost, dist);
             float temporalScore = tCost + 0.015 * dist;
             if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
@@ -217,7 +225,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
             // Match the current colour against the cell supplying the far
             // depth. The analytic vector and that depth win or lose together.
-            const float score = bilateralScore(visible, spatialColorCost(colors[0], farCell), cameraT, distanceToFar);
+            const float score = bilateralScore(visible, spatialColorCost(localColor, farCell), cameraT, distanceToFar);
             const float temporalScore = cameraT + 0.015 * distanceToFar;
             selectedCamera = score < bestScore || (score == bestScore && temporalScore < bestTemporalScore);
             if (selectedCamera) {
@@ -230,7 +238,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             // The mask breaks weak ties around a rim. Colour and temporal
             // agreement remain stronger evidence than the coarse quadrants.
             const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
-            const float score = bilateralScore(visible, sparseColorCost(colors[0], center, quadrant, mask),
+            const float score = bilateralScore(visible, sparseColorCost(localColor, center, quadrant, mask),
                 sparseT, 0.0) + prior;
             selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
             if (selectedSparse) selected = sparse;
@@ -278,17 +286,27 @@ void main(uint3 thread : SV_DispatchThreadID) {
     }
 #endif
 
-    // The disagreement with geometric motion identifies a stationary overlay.
+    // Either motion can follow the moving background at a stationary rim.
+    // Accumulate HUD evidence only when both warps contradict the pixel.
     bool hud = false;
     if (hasColor != 0) {
-        float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
-        float still = abs(yCur - previousLuma(p));
-        const float2 surfaceMotion = selectedSparse ? selected.xy : geometric.xy;
-        float warped = abs(yCur - previousLuma(float2(p) + surfaceMotion));
-        float motionSq = dot(surfaceMotion, surfaceMotion);
-        bool contradiction = motionSq > 1.5 * 1.5 && still < 0.01 && warped > 4.0 * still + 0.01;
+        const float selectedSq = dot(selected.xy, selected.xy);
+        const float geometricSq = dot(geometric.xy, geometric.xy);
+        bool contradiction = false;
+        [branch] if (min(selectedSq, geometricSq) > 1.5 * 1.5) {
+            const float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+            const float still = abs(yCur - dot(previousColor.Load(int3(p, 0)).rgb, lumaWeights));
+            [branch] if (still < 0.01) {
+                const float threshold = 4.0 * still + 0.01;
+                contradiction = abs(yCur - previousLuma(float2(p) + selected.xy)) > threshold;
+                [branch] if (contradiction && any(selected.xy != geometric.xy))
+                    contradiction = abs(yCur - previousLuma(float2(p) + geometric.xy)) > threshold;
+            }
+        }
+        // Hold a real HUD while both estimates are stationary.
+        const bool moving = max(selectedSq, geometricSq) >= 0.25 * 0.25;
         float previous = resetHud != 0 ? 0.0 : hudHistory[p];
-        float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
+        float age = saturate(previous + (contradiction ? 0.125 : (moving ? -0.016 : 0.0)));
         hudHistory[p] = age;
         hud = age > 0.5;
     }
@@ -298,6 +316,60 @@ void main(uint3 thread : SV_DispatchThreadID) {
 #else
     depth[p] = hud ? 0.0 : saturate((1000.0 / 999.9) * (1.0 - 0.1 * selected.z / sourceNear));
 #endif
+}
+)hlsl";
+
+// FG only. The inputs already contain half-precision motion and normal-Z depth.
+inline constexpr char cleanShader[] = R"hlsl(
+cbuffer Params : register(b0) { uint workW, workH; };
+Texture2D<float2> rawMotion : register(t1);
+Texture2D<float> rawDepth : register(t2);
+RWTexture2D<float2> motion : register(u0);
+RWTexture2D<float> depth : register(u1);
+
+float3 pairAt(int2 p) {
+    return float3(rawMotion.Load(int3(p, 0)), rawDepth.Load(int3(p, 0)));
+}
+
+bool sameLayer(float3 a, float3 b) {
+    float2 delta = a.xy - b.xy;
+    // Compare relative inverse depth, accounting for the FG normal-Z mapping.
+    float zBand = max(0.0001, 0.08 * (1000.0 / 999.9 - min(a.z, b.z)));
+    return dot(delta, delta) <= 0.75 * 0.75 && abs(a.z - b.z) <= zBand;
+}
+
+void cleanPair(int2 p, inout float3 c) {
+    int2 lo = max(p - 1, int2(0, 0));
+    int2 hi = min(p + 1, int2(workW, workH) - 1);
+    float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
+    uint support = uint(sameLayer(c, l)) + uint(sameLayer(c, r));
+    [branch] if (support == 2) return;
+
+    float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
+    support += uint(sameLayer(c, u)) + uint(sameLayer(c, d));
+    // Two axial neighbours preserve a line or a square corner. A tooth
+    // sticking out of a flat edge has only one, even with two rear diagonals.
+    [branch] if (support >= 2) return;
+
+    // Three agreeing axial neighbours must include an opposite pair.
+    // Require a majority of the full ring before copying a discrete sample.
+    float3 candidate = sameLayer(l, r) ? l : u;
+    uint votes = uint(sameLayer(candidate, l)) + uint(sameLayer(candidate, r))
+               + uint(sameLayer(candidate, u)) + uint(sameLayer(candidate, d));
+    if (votes < 3) return;
+    votes += uint(sameLayer(candidate, pairAt(lo))) + uint(sameLayer(candidate, pairAt(hi)))
+           + uint(sameLayer(candidate, pairAt(int2(lo.x, hi.y))))
+           + uint(sameLayer(candidate, pairAt(int2(hi.x, lo.y))));
+    if (votes >= 5) c = candidate;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 thread : SV_DispatchThreadID) {
+    if (thread.x >= workW || thread.y >= workH) return;
+    float3 result = pairAt(thread.xy);
+    cleanPair(thread.xy, result);
+    motion[thread.xy] = result.xy;
+    depth[thread.xy] = result.z;
 }
 )hlsl";
 

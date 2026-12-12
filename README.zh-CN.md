@@ -196,9 +196,9 @@ Veyra 每秒输出一条 `aux-sync` 状态日志，包含小数 `leadMs`、`lear
 HLSL 计算着色器将 `320 × 180` 网格还原并融合为工作分辨率的运动矢量（`RG16F`）与深度（`R32F`）：
 
 - **内部平坦区**（周围 4 格运动差异 `≤ 0.75 px` 且深度差异 `≤ 8%`）：走边缘感知**双线性插值**，平滑无块状感。
-- **物体边缘、轮廓与稀疏背景（`VGA3`）**：以最近网格为起点，将周围 `3 × 3` 原生网格与**解析式 6-DOF 刚体背景运动**（`VEYRA_AUX_CAMERA_FUSE`）及 **`VGA3` 稀疏第二层背景候选**（`VEYRA_AUX_SPARSE_BG`）一起纳入 **9 点 RGB 时序重投影残差**与**当前帧联合双边色彩匹配**（专治遮挡后新露出的背景边缘），始终保持原生 `(MV, depth)` 成对选用；在 `hybrid` 模式下且当帧运行了 NVOF 时，仅当 NVIDIA 光流相对原生候选达到严格改善门槛才接管运动矢量，且**深度始终取自选中的原生网格**。
-- **懒执行 NVOF（`VEYRA_AUX_LAZY_NVOF=1`，v2.2.5 默认开启）**：当新鲜原生引导完整覆盖当前帧（已锁定、MV 健康且无下游强制依赖原始光流）时，Veyra **跳过该帧的 NVIDIA 光流计算**，同时保持实时 HUD 与边框保护有效——单帧可节省约 **`1.5–3.2 ms`** GPU 耗时（99 分钟实测总跳过率 **73.5%**，平稳游玩段达 **88–89%**）。遇到 MV 爆发、切镜重置或断流时立即无感唤起 NVOF 并保留上游 NVOF 校准参数。
-- **HUD 矛盾保护与 `HudLock` 预涂抹修复**：若原生几何显示某像素正在运动（`> 1.5 px`）但实际显示像素静止不动，逐像素历史置信度递增（每次矛盾 `+0.125`，真实运动每帧 `-0.016`）；超过 `0.5` 即判定为界面叠层，强制赋予**零运动 + 最近深度**。v2.2.5 补丁同时修复了上游 `HudLock` 在 `hudAllEffects` 禁用 `HudLockCompose` 时仍执行 `preFgInpaint` 导致生成帧前景人物/手持物糊块的问题。
+- **物体边缘、轮廓、稀疏背景（`VGA3`）与 3 × 3 离散去孤点（`AuxClean`）**：以最近网格为起点，将周围 `3 × 3` 原生网格与**解析式 6-DOF 刚体背景运动**（`VEYRA_AUX_CAMERA_FUSE`）及 **`VGA3` 稀疏第二层背景候选**（`VEYRA_AUX_SPARSE_BG`）一起纳入 **9 点 RGB 时序重投影残差**与 **5 点十字抗噪色彩匹配**（稀疏背景严格限定在目标背景象限内采样），并降低遮挡新露出区域对中心前景格的偏置。在 FG 路径后接轻量二段计算着色器 `AuxClean`（补丁 `0029` 合成 4K 总增量中位 `+0.086 ms` / P95 `+0.21 ms`），清除 1–2 像素孤点与 1 像素毛刺，**全程仅复制完整离散 `(MV, depth)` 对、绝不跨边界混合**，同时完整保留 6 × 6 前景直角。在 `hybrid` 模式下且当帧运行了 NVOF 时，仅当 NVIDIA 光流相对原生候选达到严格改善门槛才接管运动矢量，且**深度始终取自选中的原生网格**。
+- **懒执行 NVOF（`VEYRA_AUX_LAZY_NVOF=1`，v2.2.5 默认开启）**：当新鲜原生引导完整覆盖当前帧（已锁定、MV 健康且无下游强制依赖原始光流）时，Veyra **跳过该帧的 NVIDIA 光流计算**，同时保持实时 HUD 与边框保护有效——单帧可节省约 **`1.5–3.2 ms`** GPU 耗时（长程实测总跳过率 **73.5–84.6%**，平稳游玩段达 **88–89%**）。遇到 MV 爆发、切镜重置或断流时立即无感唤起 NVOF 并保留上游 NVOF 校准参数。
+- **双向量 HUD 矛盾保护与 `HudLock` 预涂抹修复**：仅当**选中运动与最近粗格几何运动同时**超过 `1.5 px` 且双双与静止像素亮度矛盾时，逐像素历史置信度才递增（`+0.125`）；任一向量运动 `≥ 0.25 px` 且不满足双矛盾即按 `-0.016/帧` 衰减；超过 `0.5` 判定为界面叠层并赋予**零运动 + 最近深度**，既保护真实静态 HUD 又杜绝第三人称站立主角手臂被间歇误锁 `depth = 0`。v2.2.5 补丁同时修复了上游 `HudLock` 在 `hudAllEffects` 禁用 `HudLockCompose` 时仍执行 `preFgInpaint` 导致生成帧前景人物/手持物糊块的问题。
 - **MV 爆发帧兜底**：当帧带有 `FLAG_MV_INVALID` 或未通过 PC 侧健康检查（`≥ 8` 格触顶 `±32767` 或 `≥ 1%` 格超 `512 px`）时，Veyra **保留原生深度与 FOV**，仅把运动矢量切回 NVOF，并在连续 10 对干净帧后再切回原生 MV（`mv-fallback … seed=0`）。NR 路径在回退期间仍保持内部区域深度的**双线性连续性**。
 
 **双路消费者同时驱动：** `AuxGuidance::Input` 为两条管线分别维护独立输出资源：
@@ -515,7 +515,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.5 + 保留 v2.2.4 / v2.2.3）──
 │   ├── veyra-v2.2.5-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.5 (4be50a1) 的合并补丁
-│   ├── patches-v225/0001…0028-*.patch    v2.2.5 完整 28 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v225/0001…0029-*.patch    v2.2.5 完整 29 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.4-aux-guidance.patch   上一版 v2.2.4 (d4f731f) 合并补丁
 │   ├── patches-v224/0001…0015-*.patch    上一版 v2.2.4 15 提交 `git am` 补丁序列
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
@@ -576,14 +576,14 @@ python -B .\bridge.py receive --bind 0.0.0.0 --peer 192.168.137.220 --port 45941
 
 ### (c) 为 Veyra-NRVideo 应用补丁并编译
 
-**推荐基于 Veyra v2.2.5（`4be50a1`，新增内嵌无锁 C++ UDP 接收与 `VGA3`/`VGA2` 解码器、Rank-ZNCC `16 × 9` 视觉亮度指纹同步、带 HUD/边框保护的懒执行 NVOF、解析式 6-DOF 刚体背景与稀疏背景双层边缘融合、行序流式 SIMD 缩略图、DXGI 扫描输出周期日志，以及修复上游 `HudLock` 在 `hudAllEffects` 启用时误涂抹前景人物的 Bug）：**
+**推荐基于 Veyra v2.2.5（`4be50a1`，新增内嵌无锁 C++ UDP 接收与 `VGA3`/`VGA2` 解码器、Rank-ZNCC `16 × 9` 视觉亮度指纹同步、带 HUD/边框保护的懒执行 NVOF、解析式 6-DOF 刚体背景与稀疏背景双层边缘融合及 `AuxClean` 3 × 3 离散去孤点/双向量 HUD 保护、行序流式 SIMD 缩略图、DXGI 扫描输出周期日志，以及修复上游 `HudLock` 在 `hudAllEffects` 启用时误涂抹前景人物的 Bug）：**
 
 ```bash
 git clone https://github.com/Likely7/Veyra-NRVideo.git
 cd Veyra-NRVideo
 git checkout -b ps5-aux-v225 v2.2.5
 
-# 方式一：保留完整 28 个提交历史（推荐，Git Bash）
+# 方式一：保留完整 29 个提交历史（推荐，Git Bash）
 git am ../ps5-pc-mvfg/veyra-patch/patches-v225/*.patch
 # 方式二：一次性应用合并补丁
 git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.5-aux-guidance.patch
@@ -659,8 +659,9 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.5-aux-guidance.patch
 
 | 测试套件 | 覆盖范围 | 结果 |
 |---|---|---|
-| `GuidanceProviderTests` (`veyra_guidance_tests`) | 光学标记解码、亮度缩略图（行序 SIMD 快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（Rank-ZNCC 视觉亮度指纹同步 + 竞争候选/静止时序守门、锁帧/滑行/静止与切镜按 `lead` 取数、3 次胜出 `lag` 滞后、学习延迟、断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid`/稀疏背景/解析式相机融合及 9 点 RGB / 联合双边剪影边缘回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **全部通过**（v2.2.5） |
-| `AuxUdpTests` (`veyra_aux_udp_tests`) | 内嵌 C++ UDP 接收器（`AuxUdpReceiver`）与 `Vga2Decoder`（`VGA3`/`VGA2`/`VGA1` 条带解码、ZigZag/XOR 反差分、`16×9` 亮度指纹与稀疏背景解包、源 IP 过滤、CRC/坏分片、乱序重组、无锁环形队列交接） | RTX 4090 上 **全部通过**（v2.2.5） |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | 光学标记解码、亮度缩略图（行序 SIMD 快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（Rank-ZNCC 视觉亮度指纹同步 + 竞争候选/静止时序守门、锁帧/滑行/静止与切镜按 `lead` 取数、3 次胜出 `lag` 滞后、学习延迟、断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid`/稀疏背景/解析式相机融合、5 点象限色彩匹配、`AuxClean` 3×3 离散去孤点及间歇误选不误锁 HUD 回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`193 / 193`** 通过（v2.2.5） |
+| `AuxUdpTests` (`veyra_aux_udp_tests`) | 内嵌 C++ UDP 接收器（`AuxUdpReceiver`）与 `Vga2Decoder`（`VGA3`/`VGA2`/`VGA1` 条带解码、ZigZag/XOR 反差分、`16×9` 亮度指纹与稀疏背景解包、源 IP 过滤、CRC/坏分片、乱序重组、无锁环形队列交接） | RTX 4090 上 **`8 / 8`** 通过（v2.2.5） |
+| `RepairFgTests` (`sr3-aux-protected-vga3`) | RTX 4090 实卡同时开启 SR（`1080p→4K`）+ DLSSNR + DLSS-G 3× 与 VGA3 外部引导的端到端读回及帧池租约保护验证 | **全部通过**（`sr=12 nr=12 generated=20/20`） |
 | `test_vga3_codec.cpp` | PS5 `VGA3` ZigZag 差分编码、`16×9` 亮度指纹量化、稀疏背景抽样与容量边界宿主单元测试 | **全部通过** |
 | `DlssgCameraMotionTests`（`veyra_dlssg_camera_tests`） | CPU 6-DOF 刚体背景求解、多假设共识与严格 >50% 多数门槛、PTX 行主序 `ClipToPrevClip` / `PrevClipToClip` 重投影一致性、216 组混合深度/遮挡/噪声压测矩阵（0 误判）、切镜/重置/退化安全回退 | **`272 / 272`** 通过 |
 | `CaptureCorruptionTests`（`veyra_capture_corruption_tests`） | P010 卷绕接缝、奇数字节偏移色度噪点、归零/暗部溢出色度超色域荧光绿检测、静止画面相位基线追踪、重配暂停窗口及 BT.709/BT.2020 合法绿色零误报保护 | **`87 / 87`** 通过 |
@@ -680,7 +681,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.5-aux-guidance.patch
 - **约 2.3% 的 PS5 帧会出现运动矢量爆发。** 系统会通过保深度 NVOF 回退（`mvFallback`、`seed=0`）平滑兜底，期间原生深度、FOV 与 FG 历史全部保留。
 - **历史稳定性记录：** 在早期 Phase 2.0 调试期间出现过 1 次 NVIDIA 驱动重置（TDR）；在后续 Phase 2.5 与 Phase 2.6 的全部实机测试中均保持 **`0` TDR**。
 - **延迟数据来自单一参考测试平台。** 表中数据为 GPU/管线耗时与显示扫描排队耗时，尚未进行高速相机端到端“按键到光子（Click-to-Photon）”实测。
-- **纯源码发布。** 本仓库**不包含**任何 Sony / NVIDIA 专有 SDK、DLL 或预编译的 `.elf` / `.exe` 二进制文件（详见 `.gitignore`），所有组件均需自行从源码与合法获取的 SDK 编译。
+- **Git 仓库保持纯源码；GitHub Releases 提供可选预编译发行包。** 本 Git 仓库内**不包含**任何 Sony / NVIDIA 专有 SDK、DLL 或提交入库的 `.elf` / `.exe` 二进制文件（详见 `.gitignore`）。GitHub Releases 提供 PS5 导出端 ELF（`GPL-3.0-or-later`）、面向官方 `Veyra-2.2.5-NVIDIA-win64-portable` 的 Windows 覆盖包（`veyra_qml_ui.exe` 遵循上游 `GPL-3.0-only` 并在上游 `NOTICE.md` 第 7 条附加许可下静态链接 NVIDIA NGX SDK 桩库，附 Apache-2.0 OpenSSL 3 运行库与完整许可声明）以及完整补丁包和 `SHA256SUMS.txt`，**绝不**二次分发任何 NVIDIA DLL/模型、官方 Qt/FFmpeg 运行库或 Sony 专有文件。另请注意：`build-aux.ps1` 与预编译覆盖包关闭了杜比视界（`VEYRA_ENABLE_LIBDOVI`）、PS Remote Play、Moonlight 与 Xbox 串流源；如需恢复官方原版功能，执行 `Apply-Overlay.ps1 -Rollback` 即可一键还原。
 - 本项目与 Sony Interactive Entertainment、Rockstar Games、NVIDIA、Elgato 或各上游作者均无隶属或背书关系；所有商标归其各自所有者所有，请仅在您合法拥有的硬件与软件上使用。
 
 ---

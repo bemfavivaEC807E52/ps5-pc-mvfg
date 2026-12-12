@@ -932,10 +932,14 @@ struct Input::Impl {
     struct Outputs {
         unsigned width = 0, height = 0, descriptorBase = 0;
         bool ready = false, hudReset = true;
-        ComPtr<ID3D12PipelineState> unpack, fuse;
-        ComPtr<ID3D12Resource> motion, depth, hud;
+        ComPtr<ID3D12PipelineState> unpack, fuse, clean;
+        ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
     } fg, nr;
+    // Final UAVs plus one input SRV table per parity. Only fused FG has
+    // two more immutable tables, before any NR descriptors.
     static constexpr unsigned descriptorsPerOutput = 9;
+    static constexpr unsigned rawUavs = descriptorsPerOutput, rawSrvs = rawUavs + 3;
+    static constexpr unsigned fusedFgDescriptors = rawSrvs + 3;
     static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
     static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
     static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
@@ -1037,6 +1041,21 @@ struct Input::Impl {
     void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode,
                   const FusionInputs& inputs, const CameraMotion* camera = nullptr);
 
+    void writeSrvs(unsigned base, ID3D12Resource* first, ID3D12Resource* second, ID3D12Resource* flow) {
+        auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += base*descriptorSize;
+        ID3D12Resource* resources[] = {first,second,flow};
+        for (unsigned i = 0; i < 3; ++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
+            nullView.Format = i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+            nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            nullView.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(resources[i],resources[i] ? nullptr : &nullView,cpu);
+            cpu.ptr += descriptorSize;
+        }
+    }
+
     // The primary cell data and its sparse regions share the existing per-parity
     // upload fence. A frame without sparse entries leaves both regions untouched.
     void stageSparse(unsigned parity, std::span<const SparseBgCell> sparse) {
@@ -1137,9 +1156,9 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
         compute.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
         return SUCCEEDED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&pso)));
     };
-    // Per output: three UAVs and two independent SRV sets, one per upload parity.
+    const unsigned fgDescriptors = p.configured == Mode::Raw ? Impl::descriptorsPerOutput : Impl::fusedFgDescriptors;
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        Impl::descriptorsPerOutput*(nrW ? 2u : 1u),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        fgDescriptors + (nrW ? Impl::descriptorsPerOutput : 0u),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
     if (FAILED(device->CreateDescriptorHeap(&heapDesc,IID_PPV_ARGS(&p.descriptors)))) return false;
     auto handle=p.descriptors->GetCPUDescriptorHandleForHeapStart();
     D3D12_HEAP_PROPERTIES heap{};
@@ -1160,7 +1179,7 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     };
     const auto initializeOutput = [&](Impl::Outputs& out, unsigned w, unsigned h, bool reversed) {
         out.width = w; out.height = h;
-        out.descriptorBase = reversed ? Impl::descriptorsPerOutput : 0;
+        out.descriptorBase = reversed ? fgDescriptors : 0;
         desc.Width = w; desc.Height = h;
         handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += out.descriptorBase*p.descriptorSize;
@@ -1168,8 +1187,17 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
             !texture(DXGI_FORMAT_R16G16_FLOAT,out.motion,D3D12_RESOURCE_STATE_COMMON) ||
             !texture(DXGI_FORMAT_R32_FLOAT,out.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
         if (p.configured == Mode::Raw) return true;
-        return compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) &&
-               texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
+            !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
+        if (reversed) return true;
+        handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += Impl::rawUavs*p.descriptorSize;
+        if (!compile(cleanShader,sizeof(cleanShader)-1,"AuxClean",false,out.clean) ||
+            !texture(DXGI_FORMAT_R16G16_FLOAT,out.rawMotion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
+            !texture(DXGI_FORMAT_R32_FLOAT,out.rawDepth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
+        device->CreateUnorderedAccessView(out.hud.Get(),nullptr,nullptr,handle);
+        p.writeSrvs(Impl::rawSrvs,out.rawMotion.Get(),out.rawDepth.Get(),nullptr);
+        return true;
     };
     if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
@@ -1313,14 +1341,20 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
                            Mode active, const FusionInputs& inputs, const CameraMotion* camera) {
     auto* mv = out.motion.Get();
     auto* z = out.depth.Get();
-    const D3D12_RESOURCE_BARRIER before[] = {change(mv,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        change(z,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-    list->ResourceBarrier(2,before);
+    const bool hasColor = inputs.current && inputs.previous;
+    const bool clean = active != Mode::Raw && hasColor && out.clean;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // Both passes run on the graph queue. The private pair starts and ends
+    // each recording in SRV state, independent of the CPU upload parity.
+    const D3D12_RESOURCE_BARRIER before[] = {
+        change(mv,D3D12_RESOURCE_STATE_COMMON,uav), change(z,D3D12_RESOURCE_STATE_COMMON,uav),
+        change(out.rawMotion.Get(),srv,uav), change(out.rawDepth.Get(),srv,uav)};
+    list->ResourceBarrier(clean ? 4 : 2,before);
     ID3D12DescriptorHeap* heaps[] = {descriptors.Get()};
     list->SetDescriptorHeaps(1,heaps);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
-    const bool hasColor = inputs.current && inputs.previous;
     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
     if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
@@ -1340,27 +1374,28 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
         list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
     }
-    auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += out.descriptorBase*descriptorSize;
-    list->SetComputeRootDescriptorTable(2,gpu);
+    const auto gpu = [&](unsigned base) {
+        auto handle = descriptors->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += base*descriptorSize;
+        return handle;
+    };
+    list->SetComputeRootDescriptorTable(2,gpu(clean ? rawUavs : out.descriptorBase));
     if (active != Mode::Raw) {
-        const auto base = (3 + 3*parity) * descriptorSize;
-        auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
-        cpu.ptr += out.descriptorBase*descriptorSize + base;
-        ID3D12Resource* resources[] = {inputs.current,inputs.previous,inputs.flow};
-        for (unsigned i = 0; i < 3; ++i) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
-            nullView.Format = i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-            nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            nullView.Texture2D.MipLevels = 1;
-            device->CreateShaderResourceView(resources[i],resources[i] ? nullptr : &nullView,cpu);
-            cpu.ptr += descriptorSize;
-        }
-        list->SetComputeRootDescriptorTable(3,{gpu.ptr + base});
+        const unsigned base = out.descriptorBase + 3 + 3*parity;
+        writeSrvs(base,inputs.current,inputs.previous,inputs.flow);
+        list->SetComputeRootDescriptorTable(3,gpu(base));
         out.hudReset = !hasColor;
     }
     list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
+    if (clean) {
+        const D3D12_RESOURCE_BARRIER between[] = {
+            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv)};
+        list->ResourceBarrier(2,between);
+        list->SetPipelineState(out.clean.Get());
+        list->SetComputeRootDescriptorTable(2,gpu(out.descriptorBase));
+        list->SetComputeRootDescriptorTable(3,gpu(rawSrvs));
+        list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
+    }
     D3D12_RESOURCE_BARRIER after[] = {change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
         change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON), {}};
     after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

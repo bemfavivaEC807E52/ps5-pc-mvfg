@@ -1152,6 +1152,131 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
 
 #include "AuxSparseGpuTests.h"
 
+void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
+    constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
+    constexpr AuxCell person{0,0,24576}, background{24*16,0,8192};
+    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE");
+    if (!mode.set(L"hybrid")) { check("aux-rim: set hybrid mode",false); return; }
+    AuxMailbox box(L"silhouette");
+    aux::Input input(box.channel.c_str());
+    const bool ready = box.view && input.initialize(ctx.device(),w,h);
+    check("aux-rim: isolated FG pipeline",ready);
+    if (!ready) return;
+    std::vector<AuxCell> cells(gw*gh);
+    for (unsigned i = 0; i < cells.size(); ++i) cells[i] = i%gw < 8 ? person : background;
+    std::vector<uint8_t> mv,z;
+    uint32_t frame = 0;
+    const auto render = [&](ID3D12Resource* now, ID3D12Resource* prior, bool reset, bool perPixel = false) {
+        if (!now || !prior) return false;
+        if (reset) {
+            ++frame;
+            (void)input.select({1,frame},w,h,true,frame%2,nullptr,false);
+        }
+        ++frame;
+        box.publish(w,h,w,h,perPixel ? w : gw,perPixel ? h : gh,1,frame,0,cells);
+        TestCommands cmd;
+        if (!input.select({1,frame},w,h,false,frame%2,nullptr,false).mvValid || !cmd.begin(ctx) ||
+            input.record(cmd.list.Get(),frame%2,{now,prior,nullptr}) != aux::Mode::Hybrid || !cmd.submit(ctx)) return false;
+        input.submitted(frame%2,ctx.fence(),ctx.fenceCompletedValue());
+        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,mv,D3D12_RESOURCE_STATE_COMMON) &&
+               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,z,D3D12_RESOURCE_STATE_COMMON);
+    };
+    const auto pair = [&](unsigned i, AuxCell expected) {
+        const float depth = (1000.f/999.9f)*(1.f - 2.f*expected.z/65535.f);
+        return halfMotion(mv,i) == expected.mx/16.f && halfMotion(mv,i,1) == expected.my/16.f &&
+               std::abs(depthPixel(z,i) - depth) < 1e-6f;
+    };
+
+    // The actual silhouette ends four pixels beyond the coarse edge at 96.
+    // A stationary white overlay at 144..151 has no stationary surface below it.
+    std::vector<uint32_t> pixels(w*h);
+    gfx::ComPtr<ID3D12Resource> phases[2];
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        for (unsigned i = 0; i < pixels.size(); ++i) {
+            const unsigned x = i%w;
+            pixels[i] = x < 100 ? 0xff2040e0u : x >= 144 && x < 152 ? 0xffffffffu :
+                        ((x/24 + phase)%2 ? 0xff181818u : 0xff565656u);
+        }
+        phases[phase] = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+    }
+    unsigned rim = 0, hud = 0;
+    for (unsigned n = 0; n < 10; ++n) {
+        if (!render(phases[n%2].Get(),phases[1-n%2].Get(),n == 0)) break;
+        for (unsigned x = 96; x < 100; ++x) rim += pair(72*w+x,person);
+        const unsigned i = 72*w+147;
+        hud += n < 4 ? pair(i,background) :
+            halfMotion(mv,i) == 0.f && halfMotion(mv,i,1) == 0.f && depthPixel(z,i) == 0.f;
+    }
+    std::printf("aux-rim: stationary foreground=%u/40 HUD frames=%u/10\n",rim,hud);
+    check("aux-rim: selected stationary foreground never latches HUD over ten frames",rim == 40);
+    check("aux-rim: stationary overlay over +24 px motion latches on frame five",hud == 10);
+
+    // x=93..95 and all nine local taps stay still inside the arm cell. The
+    // near references at x=78,90 flicker. The +24 warp differs by 4/255, enough
+    // to contradict static luma but still inside the temporal voting band.
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        for (unsigned i = 0; i < pixels.size(); ++i) {
+            const unsigned x = i%w;
+            pixels[i] = x <= 90 && phase ? 0xff909090u : x >= 115 ? 0xff747474u : 0xff707070u;
+        }
+        phases[phase] = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+    }
+    unsigned moving = 0, stationary = 0, latched = 0;
+    for (unsigned n = 0; n < 10; ++n) {
+        const unsigned flicker = 1 - n%2;
+        if (!render(phases[flicker].Get(),phases[1-flicker].Get(),n == 0)) break;
+        for (unsigned x = 93; x < 96; ++x) {
+            const unsigned i = 72*w+x;
+            if (flicker) moving += pair(i,background);
+            else stationary += pair(i,person);
+            latched += depthPixel(z,i) == 0.f;
+        }
+    }
+    std::printf("aux-rim: intermittent +24=%u/15 stationary=%u/15 false HUD=%u/30\n",moving,stationary,latched);
+    check("aux-rim: five alternating background selections cannot latch the stationary arm",
+          moving == 15 && stationary == 15 && latched == 0);
+
+    // Both vectors are fast, but the +8 geometric warp still matches the arm.
+    for (unsigned i = 7; i < cells.size(); i += gw) cells[i].mx = 8*16;
+    unsigned matched = 0;
+    for (unsigned n = 0; n < 5; ++n) {
+        if (!render(phases[1].Get(),phases[1].Get(),n == 0)) break;
+        for (unsigned x = 93; x < 96; ++x) matched += pair(72*w+x,background);
+    }
+    check("aux-rim: matching geometric warp vetoes HUD even when both vectors are fast",matched == 15);
+    for (unsigned i = 7; i < cells.size(); i += gw) cells[i] = person;
+
+    // Both warps fail on the newly exposed, low-contrast background. The
+    // foreground-dilated cell centre must not win on distance or a noisy tap.
+    auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
+    for (unsigned i = 0; i < pixels.size(); ++i)
+        pixels[i] = i%w < 93 || (i%w == 94 && i/w%3 == 0) ? 0xff707070u : 0xff6b6b6bu;
+    auto reveal = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+    unsigned recovered = 0;
+    if (render(reveal.Get(),prior.Get(),true)) {
+        for (unsigned y = 12; y < 132; ++y)
+            for (unsigned x = 92; x < 96; ++x) recovered += pair(y*w+x,x < 93 ? person : background);
+    }
+    std::printf("aux-rim: low-contrast disocclusion=%u/480\n",recovered);
+    check("aux-rim: disocclusion follows the noisy colour edge inside a near cell",recovered == 480);
+
+    // One cell per pixel, constant colour and equal temporal costs make the
+    // centre win before cleanup. Check both directions and every output pair.
+    constexpr AuxCell nearPair{-48,16,24576}, farPair{128,-32,8192};
+    const auto block = [](unsigned x, unsigned y) { return x >= 60 && x < 120 && y >= 36 && y < 108; };
+    cells.resize(w*h);
+    for (unsigned i = 0; i < cells.size(); ++i) cells[i] = block(i%w,i/w) ? nearPair : farPair;
+    cells[48*w+116] = cells[60*w+116] = cells[61*w+116] = cells[84*w+119] = farPair;
+    cells[48*w+123] = cells[60*w+123] = cells[60*w+124] = cells[72*w+120] = nearPair;
+    unsigned wrong = 0;
+    const bool cleaned = render(prior.Get(),prior.Get(),true,true);
+    if (cleaned) {
+        for (unsigned i = 0; i < cells.size(); ++i) wrong += !pair(i,block(i%w,i/w) ? nearPair : farPair);
+    }
+    std::printf("aux-rim: discrete-pair mismatches=%u/%u\n",wrong,unsigned(cells.size()));
+    check("aux-rim: dots, two-pixel specks and edge teeth removed with exact corners",cleaned && wrong == 0);
+}
+
 void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
     constexpr uint16_t w = 64, h = 32, gw = 8, gh = 4;
     SetEnvironmentVariableW(L"VEYRA_AUX_MODE",name);
@@ -1415,6 +1540,7 @@ int wmain(int argc, wchar_t** argv) {
     testAuxCameraLifecycle(ctx);
     testAuxFuseCamera(ctx);
     testAuxSparseBackground(ctx);
+    testAuxSilhouette(ctx);
     testAuxNrHud(ctx);
     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
     testAuxFuse(ctx,L"native",aux::Mode::Native);

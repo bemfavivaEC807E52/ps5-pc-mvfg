@@ -1,0 +1,554 @@
+From a31ab467a2f93d5bb8678d759f666dc21ba1117c Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:28:14 +0800
+Subject: [PATCH] Fix AuxFuse silhouette speckles, rim HUD latch, and add 3x3
+ discrete-pair despeckle pass
+
+---
+ src/pipeline/AuxFuse.h                      | 116 ++++++++++++++----
+ src/pipeline/AuxGuidance.cpp                |  91 +++++++++-----
+ tests/integration/AuxSparseGpuTests.h       |  24 +++-
+ tests/integration/GuidanceProviderTests.cpp | 126 ++++++++++++++++++++
+ 4 files changed, 306 insertions(+), 51 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 36000de..609566d 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -69,19 +69,21 @@ float voteRgb(int2 p, float2 mv, float3 colors[9]) {
+     return cost / 9.0;
+ }
+ 
+-float spatialColorCost(float3 color, int2 gridCell) {
+-    int2 last = int2(workW, workH) - 1;
+-    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
+-    int2 center = clamp(int2(floor((float2(gridCell) + 0.5) * float2(workW, workH) /
+-                                  float2(gridW, gridH))), int2(0, 0), last);
++float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
+     float3 average = 0;
+     [unroll] for (int i = 0; i < 5; ++i) {
+-        int2 q = clamp(center + taps[i], int2(0, 0), last);
++        int2 q = clamp(center + taps[i], first, last);
+         average += currentColor.Load(int3(q, 0)).rgb;
+     }
+     return dot(abs(color - average * 0.2), rgbWeights);
+ }
+ 
++float spatialColorCost(float3 color, int2 gridCell) {
++    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
++    int2 center = int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
++    return crossColorCost(color, center, int2(0, 0), int2(workW, workH) - 1);
++}
++
+ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+     // Use the matching background quadrant as the current-frame colour reference.
+     const uint background = ~mask & 15u;
+@@ -91,10 +93,13 @@ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+         quadrant = background & (1u << horizontal) ? horizontal :
+             (background & (1u << vertical) ? vertical : quadrant ^ 3u);
+     }
+-    const float2 localCenter = float2(quadrant & 1u, quadrant >> 1u) * 0.5 + 0.25;
+-    const int2 samplePoint = clamp(int2((float2(gridCell) + localCenter) * float2(workW, workH) /
+-        float2(gridW, gridH)), int2(0, 0), int2(workW, workH) - 1);
+-    return dot(abs(color - currentColor.Load(int3(samplePoint, 0)).rgb), rgbWeights);
++    // A pixel belongs to the half-open quadrant containing its centre (p + 0.5).
++    const float2 size = float2(workW, workH) / (2.0 * float2(gridW, gridH));
++    const float2 origin = (2 * gridCell + int2(quadrant & 1u, quadrant >> 1u)) * size;
++    const int2 lastPixel = int2(workW, workH) - 1;
++    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
++    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
++    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
+ }
+ 
+ float3 cameraMotionAt(int2 p, float reversedZ) {
+@@ -113,8 +118,10 @@ float3 cameraMotionAt(int2 p, float reversedZ) {
+ }
+ 
+ float bilateralScore(bool visible, float spatial, float temporal, float distance) {
++    // A newly exposed surface can have neither a valid warp nor the nearest
++    // cell. Keep distance to a weak tie-break (~one 8-bit level per step).
+     return visible ? spatial + 0.02 * distance
+-                   : spatial + 0.025 * distance + 0.25 * min(temporal, 0.20);
++                   : spatial + 0.004 * distance + 0.10 * min(temporal, 0.15);
+ }
+ 
+ [numthreads(8, 8, 1)]
+@@ -148,6 +155,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
+             colors[tap] = currentColor.Load(int3(q, 0)).rgb;
+         }
++        const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
+         float temporal[9];
+         float bestT = 1.0;
+         float farDepth = 1.0, nearDepth = 0.0, distanceToFar = 3.0;
+@@ -203,7 +211,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             int2 offset = cellOffsets[candidate];
+             int2 gridCell = center + offset;
+             float dist = abs(offset.x) + abs(offset.y);
+-            float sCost = spatialColorCost(colors[0], gridCell);
++            float sCost = spatialColorCost(localColor, gridCell);
+             float score = bilateralScore(visible, sCost, tCost, dist);
+             float temporalScore = tCost + 0.015 * dist;
+             if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
+@@ -217,7 +225,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
+             // Match the current colour against the cell supplying the far
+             // depth. The analytic vector and that depth win or lose together.
+-            const float score = bilateralScore(visible, spatialColorCost(colors[0], farCell), cameraT, distanceToFar);
++            const float score = bilateralScore(visible, spatialColorCost(localColor, farCell), cameraT, distanceToFar);
+             const float temporalScore = cameraT + 0.015 * distanceToFar;
+             selectedCamera = score < bestScore || (score == bestScore && temporalScore < bestTemporalScore);
+             if (selectedCamera) {
+@@ -230,7 +238,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             // The mask breaks weak ties around a rim. Colour and temporal
+             // agreement remain stronger evidence than the coarse quadrants.
+             const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
+-            const float score = bilateralScore(visible, sparseColorCost(colors[0], center, quadrant, mask),
++            const float score = bilateralScore(visible, sparseColorCost(localColor, center, quadrant, mask),
+                 sparseT, 0.0) + prior;
+             selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
+             if (selectedSparse) selected = sparse;
+@@ -278,17 +286,27 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     }
+ #endif
+ 
+-    // The disagreement with geometric motion identifies a stationary overlay.
++    // Either motion can follow the moving background at a stationary rim.
++    // Accumulate HUD evidence only when both warps contradict the pixel.
+     bool hud = false;
+     if (hasColor != 0) {
+-        float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
+-        float still = abs(yCur - previousLuma(p));
+-        const float2 surfaceMotion = selectedSparse ? selected.xy : geometric.xy;
+-        float warped = abs(yCur - previousLuma(float2(p) + surfaceMotion));
+-        float motionSq = dot(surfaceMotion, surfaceMotion);
+-        bool contradiction = motionSq > 1.5 * 1.5 && still < 0.01 && warped > 4.0 * still + 0.01;
++        const float selectedSq = dot(selected.xy, selected.xy);
++        const float geometricSq = dot(geometric.xy, geometric.xy);
++        bool contradiction = false;
++        [branch] if (min(selectedSq, geometricSq) > 1.5 * 1.5) {
++            const float yCur = dot(currentColor.Load(int3(p, 0)).rgb, lumaWeights);
++            const float still = abs(yCur - dot(previousColor.Load(int3(p, 0)).rgb, lumaWeights));
++            [branch] if (still < 0.01) {
++                const float threshold = 4.0 * still + 0.01;
++                contradiction = abs(yCur - previousLuma(float2(p) + selected.xy)) > threshold;
++                [branch] if (contradiction && any(selected.xy != geometric.xy))
++                    contradiction = abs(yCur - previousLuma(float2(p) + geometric.xy)) > threshold;
++            }
++        }
++        // Hold a real HUD while both estimates are stationary.
++        const bool moving = max(selectedSq, geometricSq) >= 0.25 * 0.25;
+         float previous = resetHud != 0 ? 0.0 : hudHistory[p];
+-        float age = saturate(previous + (contradiction ? 0.125 : (motionSq >= 0.25 * 0.25 ? -0.016 : 0.0)));
++        float age = saturate(previous + (contradiction ? 0.125 : (moving ? -0.016 : 0.0)));
+         hudHistory[p] = age;
+         hud = age > 0.5;
+     }
+@@ -301,4 +319,58 @@ void main(uint3 thread : SV_DispatchThreadID) {
+ }
+ )hlsl";
+ 
++// FG only. The inputs already contain half-precision motion and normal-Z depth.
++inline constexpr char cleanShader[] = R"hlsl(
++cbuffer Params : register(b0) { uint workW, workH; };
++Texture2D<float2> rawMotion : register(t1);
++Texture2D<float> rawDepth : register(t2);
++RWTexture2D<float2> motion : register(u0);
++RWTexture2D<float> depth : register(u1);
++
++float3 pairAt(int2 p) {
++    return float3(rawMotion.Load(int3(p, 0)), rawDepth.Load(int3(p, 0)));
++}
++
++bool sameLayer(float3 a, float3 b) {
++    float2 delta = a.xy - b.xy;
++    // Compare relative inverse depth, accounting for the FG normal-Z mapping.
++    float zBand = max(0.0001, 0.08 * (1000.0 / 999.9 - min(a.z, b.z)));
++    return dot(delta, delta) <= 0.75 * 0.75 && abs(a.z - b.z) <= zBand;
++}
++
++void cleanPair(int2 p, inout float3 c) {
++    int2 lo = max(p - 1, int2(0, 0));
++    int2 hi = min(p + 1, int2(workW, workH) - 1);
++    float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
++    uint support = uint(sameLayer(c, l)) + uint(sameLayer(c, r));
++    [branch] if (support == 2) return;
++
++    float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
++    support += uint(sameLayer(c, u)) + uint(sameLayer(c, d));
++    // Two axial neighbours preserve a line or a square corner. A tooth
++    // sticking out of a flat edge has only one, even with two rear diagonals.
++    [branch] if (support >= 2) return;
++
++    // Three agreeing axial neighbours must include an opposite pair.
++    // Require a majority of the full ring before copying a discrete sample.
++    float3 candidate = sameLayer(l, r) ? l : u;
++    uint votes = uint(sameLayer(candidate, l)) + uint(sameLayer(candidate, r))
++               + uint(sameLayer(candidate, u)) + uint(sameLayer(candidate, d));
++    if (votes < 3) return;
++    votes += uint(sameLayer(candidate, pairAt(lo))) + uint(sameLayer(candidate, pairAt(hi)))
++           + uint(sameLayer(candidate, pairAt(int2(lo.x, hi.y))))
++           + uint(sameLayer(candidate, pairAt(int2(hi.x, lo.y))));
++    if (votes >= 5) c = candidate;
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 thread : SV_DispatchThreadID) {
++    if (thread.x >= workW || thread.y >= workH) return;
++    float3 result = pairAt(thread.xy);
++    cleanPair(thread.xy, result);
++    motion[thread.xy] = result.xy;
++    depth[thread.xy] = result.z;
++}
++)hlsl";
++
+ } // namespace veyra::pipeline::aux
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 487f8ff..f885d8c 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -932,10 +932,14 @@ struct Input::Impl {
+     struct Outputs {
+         unsigned width = 0, height = 0, descriptorBase = 0;
+         bool ready = false, hudReset = true;
+-        ComPtr<ID3D12PipelineState> unpack, fuse;
+-        ComPtr<ID3D12Resource> motion, depth, hud;
++        ComPtr<ID3D12PipelineState> unpack, fuse, clean;
++        ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
+     } fg, nr;
++    // Final UAVs plus one input SRV table per parity. Only fused FG has
++    // two more immutable tables, before any NR descriptors.
+     static constexpr unsigned descriptorsPerOutput = 9;
++    static constexpr unsigned rawUavs = descriptorsPerOutput, rawSrvs = rawUavs + 3;
++    static constexpr unsigned fusedFgDescriptors = rawSrvs + 3;
+     static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
+     static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
+     static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
+@@ -1037,6 +1041,21 @@ struct Input::Impl {
+     void dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Outputs& output, Mode mode,
+                   const FusionInputs& inputs, const CameraMotion* camera = nullptr);
+ 
++    void writeSrvs(unsigned base, ID3D12Resource* first, ID3D12Resource* second, ID3D12Resource* flow) {
++        auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
++        cpu.ptr += base*descriptorSize;
++        ID3D12Resource* resources[] = {first,second,flow};
++        for (unsigned i = 0; i < 3; ++i) {
++            D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
++            nullView.Format = i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++            nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++            nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++            nullView.Texture2D.MipLevels = 1;
++            device->CreateShaderResourceView(resources[i],resources[i] ? nullptr : &nullView,cpu);
++            cpu.ptr += descriptorSize;
++        }
++    }
++
+     // The primary cell data and its sparse regions share the existing per-parity
+     // upload fence. A frame without sparse entries leaves both regions untouched.
+     void stageSparse(unsigned parity, std::span<const SparseBgCell> sparse) {
+@@ -1137,9 +1156,9 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+         compute.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+         return SUCCEEDED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&pso)));
+     };
+-    // Per output: three UAVs and two independent SRV sets, one per upload parity.
++    const unsigned fgDescriptors = p.configured == Mode::Raw ? Impl::descriptorsPerOutput : Impl::fusedFgDescriptors;
+     D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-        Impl::descriptorsPerOutput*(nrW ? 2u : 1u),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++        fgDescriptors + (nrW ? Impl::descriptorsPerOutput : 0u),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+     if (FAILED(device->CreateDescriptorHeap(&heapDesc,IID_PPV_ARGS(&p.descriptors)))) return false;
+     auto handle=p.descriptors->GetCPUDescriptorHandleForHeapStart();
+     D3D12_HEAP_PROPERTIES heap{};
+@@ -1160,7 +1179,7 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+     };
+     const auto initializeOutput = [&](Impl::Outputs& out, unsigned w, unsigned h, bool reversed) {
+         out.width = w; out.height = h;
+-        out.descriptorBase = reversed ? Impl::descriptorsPerOutput : 0;
++        out.descriptorBase = reversed ? fgDescriptors : 0;
+         desc.Width = w; desc.Height = h;
+         handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
+         handle.ptr += out.descriptorBase*p.descriptorSize;
+@@ -1168,8 +1187,17 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+             !texture(DXGI_FORMAT_R16G16_FLOAT,out.motion,D3D12_RESOURCE_STATE_COMMON) ||
+             !texture(DXGI_FORMAT_R32_FLOAT,out.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
+         if (p.configured == Mode::Raw) return true;
+-        return compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) &&
+-               texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
++            !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
++        if (reversed) return true;
++        handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
++        handle.ptr += Impl::rawUavs*p.descriptorSize;
++        if (!compile(cleanShader,sizeof(cleanShader)-1,"AuxClean",false,out.clean) ||
++            !texture(DXGI_FORMAT_R16G16_FLOAT,out.rawMotion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
++            !texture(DXGI_FORMAT_R32_FLOAT,out.rawDepth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
++        device->CreateUnorderedAccessView(out.hud.Get(),nullptr,nullptr,handle);
++        p.writeSrvs(Impl::rawSrvs,out.rawMotion.Get(),out.rawDepth.Get(),nullptr);
++        return true;
+     };
+     if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
+     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
+@@ -1313,14 +1341,20 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+                            Mode active, const FusionInputs& inputs, const CameraMotion* camera) {
+     auto* mv = out.motion.Get();
+     auto* z = out.depth.Get();
+-    const D3D12_RESOURCE_BARRIER before[] = {change(mv,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-        change(z,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+-    list->ResourceBarrier(2,before);
++    const bool hasColor = inputs.current && inputs.previous;
++    const bool clean = active != Mode::Raw && hasColor && out.clean;
++    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    // Both passes run on the graph queue. The private pair starts and ends
++    // each recording in SRV state, independent of the CPU upload parity.
++    const D3D12_RESOURCE_BARRIER before[] = {
++        change(mv,D3D12_RESOURCE_STATE_COMMON,uav), change(z,D3D12_RESOURCE_STATE_COMMON,uav),
++        change(out.rawMotion.Get(),srv,uav), change(out.rawDepth.Get(),srv,uav)};
++    list->ResourceBarrier(clean ? 4 : 2,before);
+     ID3D12DescriptorHeap* heaps[] = {descriptors.Get()};
+     list->SetDescriptorHeaps(1,heaps);
+     list->SetComputeRootSignature(root.Get());
+     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
+-    const bool hasColor = inputs.current && inputs.previous;
+     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
+                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
+     if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
+@@ -1340,27 +1374,28 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+         list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
+         list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
+     }
+-    auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
+-    gpu.ptr += out.descriptorBase*descriptorSize;
+-    list->SetComputeRootDescriptorTable(2,gpu);
++    const auto gpu = [&](unsigned base) {
++        auto handle = descriptors->GetGPUDescriptorHandleForHeapStart();
++        handle.ptr += base*descriptorSize;
++        return handle;
++    };
++    list->SetComputeRootDescriptorTable(2,gpu(clean ? rawUavs : out.descriptorBase));
+     if (active != Mode::Raw) {
+-        const auto base = (3 + 3*parity) * descriptorSize;
+-        auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
+-        cpu.ptr += out.descriptorBase*descriptorSize + base;
+-        ID3D12Resource* resources[] = {inputs.current,inputs.previous,inputs.flow};
+-        for (unsigned i = 0; i < 3; ++i) {
+-            D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
+-            nullView.Format = i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+-            nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+-            nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-            nullView.Texture2D.MipLevels = 1;
+-            device->CreateShaderResourceView(resources[i],resources[i] ? nullptr : &nullView,cpu);
+-            cpu.ptr += descriptorSize;
+-        }
+-        list->SetComputeRootDescriptorTable(3,{gpu.ptr + base});
++        const unsigned base = out.descriptorBase + 3 + 3*parity;
++        writeSrvs(base,inputs.current,inputs.previous,inputs.flow);
++        list->SetComputeRootDescriptorTable(3,gpu(base));
+         out.hudReset = !hasColor;
+     }
+     list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
++    if (clean) {
++        const D3D12_RESOURCE_BARRIER between[] = {
++            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv)};
++        list->ResourceBarrier(2,between);
++        list->SetPipelineState(out.clean.Get());
++        list->SetComputeRootDescriptorTable(2,gpu(out.descriptorBase));
++        list->SetComputeRootDescriptorTable(3,gpu(rawSrvs));
++        list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
++    }
+     D3D12_RESOURCE_BARRIER after[] = {change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
+         change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON), {}};
+     after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+diff --git a/tests/integration/AuxSparseGpuTests.h b/tests/integration/AuxSparseGpuTests.h
+index b757efd..43debfd 100644
+--- a/tests/integration/AuxSparseGpuTests.h
++++ b/tests/integration/AuxSparseGpuTests.h
+@@ -28,7 +28,6 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
+     }
+     auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,currentPixels);
+     auto previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,previousPixels);
+-    const aux::FusionInputs colors{current.Get(),previous.Get(),nullptr};
+     AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
+     AuxVga3Fixture fixture;
+     const bool ready = current && previous && fixture && mode.set(L"hybrid");
+@@ -41,6 +40,7 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
+     };
+     const auto run = [&](uint32_t stream, bool enabled, bool includeSparse, Readback* cleared = nullptr) {
+         Readback result;
++        const aux::FusionInputs colors{current.Get(),previous.Get(),nullptr};
+         if (!sparseSetting.set(enabled ? nullptr : L"0")) return result;
+         aux::Input input;
+         if (!input.initialize(ctx.device(),w,h) || !fixture.publish(w,h,gw,gh,stream,1,0,cells)) return result;
+@@ -99,4 +99,26 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
+     std::printf("aux-sparse-gpu: foreground pixels=%u/36 background quadrants=%u/3 baseline foreground smears=%u/3\n",
+         nearPreserved,recovered,smeared);
+     check("aux-sparse-gpu: three far quadrants recover paired far MV/depth",recovered == 3 && smeared == 3);
++
++    // Disocclusion with no useful temporal match. Corrupt the single reference
++    // texel that used to misclassify an entire far patch, not just the texel.
++    std::fill(currentPixels.begin(),currentPixels.end(),0xff707070u);
++    for (unsigned y = y0 + 7; y < y0 + 12; ++y)
++        for (unsigned x = x0 + 7; x < x0 + 12; ++x) currentPixels[pixel(x,y)] = 0xff686868u;
++    currentPixels[pixel(x0 + 9,y0 + 9)] = 0xff7c7c7cu;
++    current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,currentPixels);
++    previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
++    const auto noisy = current && previous ? run(64,true,true) : Readback{};
++    unsigned paired = 0;
++    if (noisy.ready) {
++        for (unsigned y = y0 + 7; y < y0 + 12; ++y) {
++            for (unsigned x = x0 + 7; x < x0 + 12; ++x) {
++                const auto i = pixel(x,y);
++                paired += halfMotion(noisy.motion,i) == 8.f && halfMotion(noisy.motion,i,1) == -2.f &&
++                          std::abs(depthPixel(noisy.depth,i) - depthFor(farCell.depth)) < 0.00001f;
++            }
++        }
++    }
++    std::printf("aux-sparse-gpu: noisy reference paired far pixels=%u/25\n",paired);
++    check("aux-sparse-gpu: noisy quadrant centre preserves the disoccluded far pair",paired == 25);
+ }
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 6050676..f5e83aa 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1152,6 +1152,131 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
+ 
+ #include "AuxSparseGpuTests.h"
+ 
++void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
++    constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
++    constexpr AuxCell person{0,0,24576}, background{24*16,0,8192};
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE");
++    if (!mode.set(L"hybrid")) { check("aux-rim: set hybrid mode",false); return; }
++    AuxMailbox box(L"silhouette");
++    aux::Input input(box.channel.c_str());
++    const bool ready = box.view && input.initialize(ctx.device(),w,h);
++    check("aux-rim: isolated FG pipeline",ready);
++    if (!ready) return;
++    std::vector<AuxCell> cells(gw*gh);
++    for (unsigned i = 0; i < cells.size(); ++i) cells[i] = i%gw < 8 ? person : background;
++    std::vector<uint8_t> mv,z;
++    uint32_t frame = 0;
++    const auto render = [&](ID3D12Resource* now, ID3D12Resource* prior, bool reset, bool perPixel = false) {
++        if (!now || !prior) return false;
++        if (reset) {
++            ++frame;
++            (void)input.select({1,frame},w,h,true,frame%2,nullptr,false);
++        }
++        ++frame;
++        box.publish(w,h,w,h,perPixel ? w : gw,perPixel ? h : gh,1,frame,0,cells);
++        TestCommands cmd;
++        if (!input.select({1,frame},w,h,false,frame%2,nullptr,false).mvValid || !cmd.begin(ctx) ||
++            input.record(cmd.list.Get(),frame%2,{now,prior,nullptr}) != aux::Mode::Hybrid || !cmd.submit(ctx)) return false;
++        input.submitted(frame%2,ctx.fence(),ctx.fenceCompletedValue());
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,mv,D3D12_RESOURCE_STATE_COMMON) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,z,D3D12_RESOURCE_STATE_COMMON);
++    };
++    const auto pair = [&](unsigned i, AuxCell expected) {
++        const float depth = (1000.f/999.9f)*(1.f - 2.f*expected.z/65535.f);
++        return halfMotion(mv,i) == expected.mx/16.f && halfMotion(mv,i,1) == expected.my/16.f &&
++               std::abs(depthPixel(z,i) - depth) < 1e-6f;
++    };
++
++    // The actual silhouette ends four pixels beyond the coarse edge at 96.
++    // A stationary white overlay at 144..151 has no stationary surface below it.
++    std::vector<uint32_t> pixels(w*h);
++    gfx::ComPtr<ID3D12Resource> phases[2];
++    for (unsigned phase = 0; phase < 2; ++phase) {
++        for (unsigned i = 0; i < pixels.size(); ++i) {
++            const unsigned x = i%w;
++            pixels[i] = x < 100 ? 0xff2040e0u : x >= 144 && x < 152 ? 0xffffffffu :
++                        ((x/24 + phase)%2 ? 0xff181818u : 0xff565656u);
++        }
++        phases[phase] = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    }
++    unsigned rim = 0, hud = 0;
++    for (unsigned n = 0; n < 10; ++n) {
++        if (!render(phases[n%2].Get(),phases[1-n%2].Get(),n == 0)) break;
++        for (unsigned x = 96; x < 100; ++x) rim += pair(72*w+x,person);
++        const unsigned i = 72*w+147;
++        hud += n < 4 ? pair(i,background) :
++            halfMotion(mv,i) == 0.f && halfMotion(mv,i,1) == 0.f && depthPixel(z,i) == 0.f;
++    }
++    std::printf("aux-rim: stationary foreground=%u/40 HUD frames=%u/10\n",rim,hud);
++    check("aux-rim: selected stationary foreground never latches HUD over ten frames",rim == 40);
++    check("aux-rim: stationary overlay over +24 px motion latches on frame five",hud == 10);
++
++    // x=93..95 and all nine local taps stay still inside the arm cell. The
++    // near references at x=78,90 flicker. The +24 warp differs by 4/255, enough
++    // to contradict static luma but still inside the temporal voting band.
++    for (unsigned phase = 0; phase < 2; ++phase) {
++        for (unsigned i = 0; i < pixels.size(); ++i) {
++            const unsigned x = i%w;
++            pixels[i] = x <= 90 && phase ? 0xff909090u : x >= 115 ? 0xff747474u : 0xff707070u;
++        }
++        phases[phase] = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    }
++    unsigned moving = 0, stationary = 0, latched = 0;
++    for (unsigned n = 0; n < 10; ++n) {
++        const unsigned flicker = 1 - n%2;
++        if (!render(phases[flicker].Get(),phases[1-flicker].Get(),n == 0)) break;
++        for (unsigned x = 93; x < 96; ++x) {
++            const unsigned i = 72*w+x;
++            if (flicker) moving += pair(i,background);
++            else stationary += pair(i,person);
++            latched += depthPixel(z,i) == 0.f;
++        }
++    }
++    std::printf("aux-rim: intermittent +24=%u/15 stationary=%u/15 false HUD=%u/30\n",moving,stationary,latched);
++    check("aux-rim: five alternating background selections cannot latch the stationary arm",
++          moving == 15 && stationary == 15 && latched == 0);
++
++    // Both vectors are fast, but the +8 geometric warp still matches the arm.
++    for (unsigned i = 7; i < cells.size(); i += gw) cells[i].mx = 8*16;
++    unsigned matched = 0;
++    for (unsigned n = 0; n < 5; ++n) {
++        if (!render(phases[1].Get(),phases[1].Get(),n == 0)) break;
++        for (unsigned x = 93; x < 96; ++x) matched += pair(72*w+x,background);
++    }
++    check("aux-rim: matching geometric warp vetoes HUD even when both vectors are fast",matched == 15);
++    for (unsigned i = 7; i < cells.size(); i += gw) cells[i] = person;
++
++    // Both warps fail on the newly exposed, low-contrast background. The
++    // foreground-dilated cell centre must not win on distance or a noisy tap.
++    auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
++    for (unsigned i = 0; i < pixels.size(); ++i)
++        pixels[i] = i%w < 93 || (i%w == 94 && i/w%3 == 0) ? 0xff707070u : 0xff6b6b6bu;
++    auto reveal = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    unsigned recovered = 0;
++    if (render(reveal.Get(),prior.Get(),true)) {
++        for (unsigned y = 12; y < 132; ++y)
++            for (unsigned x = 92; x < 96; ++x) recovered += pair(y*w+x,x < 93 ? person : background);
++    }
++    std::printf("aux-rim: low-contrast disocclusion=%u/480\n",recovered);
++    check("aux-rim: disocclusion follows the noisy colour edge inside a near cell",recovered == 480);
++
++    // One cell per pixel, constant colour and equal temporal costs make the
++    // centre win before cleanup. Check both directions and every output pair.
++    constexpr AuxCell nearPair{-48,16,24576}, farPair{128,-32,8192};
++    const auto block = [](unsigned x, unsigned y) { return x >= 60 && x < 120 && y >= 36 && y < 108; };
++    cells.resize(w*h);
++    for (unsigned i = 0; i < cells.size(); ++i) cells[i] = block(i%w,i/w) ? nearPair : farPair;
++    cells[48*w+116] = cells[60*w+116] = cells[61*w+116] = cells[84*w+119] = farPair;
++    cells[48*w+123] = cells[60*w+123] = cells[60*w+124] = cells[72*w+120] = nearPair;
++    unsigned wrong = 0;
++    const bool cleaned = render(prior.Get(),prior.Get(),true,true);
++    if (cleaned) {
++        for (unsigned i = 0; i < cells.size(); ++i) wrong += !pair(i,block(i%w,i/w) ? nearPair : farPair);
++    }
++    std::printf("aux-rim: discrete-pair mismatches=%u/%u\n",wrong,unsigned(cells.size()));
++    check("aux-rim: dots, two-pixel specks and edge teeth removed with exact corners",cleaned && wrong == 0);
++}
++
+ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
+     constexpr uint16_t w = 64, h = 32, gw = 8, gh = 4;
+     SetEnvironmentVariableW(L"VEYRA_AUX_MODE",name);
+@@ -1415,6 +1540,7 @@ int wmain(int argc, wchar_t** argv) {
+     testAuxCameraLifecycle(ctx);
+     testAuxFuseCamera(ctx);
+     testAuxSparseBackground(ctx);
++    testAuxSilhouette(ctx);
+     testAuxNrHud(ctx);
+     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
+     testAuxFuse(ctx,L"native",aux::Mode::Native);
+-- 
+2.55.0.windows.5
+

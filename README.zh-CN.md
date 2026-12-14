@@ -419,9 +419,11 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 
 | 控制文件（PS5 `/data/`） | 作用 |
 |---|---|
-| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式，每秒自动重读 |
+| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式（`vga4` / `vga3` / `vga2` / `vga1` / `raw160`），每秒自动重读 |
+| `/data/ps5-mv-antilag` | **v1.1.0（默认关闭）：** 创建/写入 `1` 开启 PS5 端解析式输入节拍器（`Anti-Lag v3`，改编自上游 `Swordpdf/ps5-mvfg@13e23e11`）；写入 `0`/`off` 或删除即可热关闭，无需重启游戏 |
+| `/data/ps5-mv-uidesc.txt` | **v1.1.0（可选）：** 手动指定 GTA VI `3840 × 2160 RGBA8` UI 图层的 8 词十六进制 `T#` 描述符（默认按直接内存 `13,056 MiB` 分界与渲染高度自动匹配标准版 PS5 `1116p`/`1440p` 或 PS5 Pro，并带 `>50%` 非零持续 `>2 s` 自动熔断保护） |
 | `/data/ps5-mv-capture` | 触发保存 5 帧诊断 `MVEX` 快照（`/data/ps5-mvexport-NN-<seq>.bin`） |
-| `/data/ps5-mvexport-stop` | 干净卸载两处 Hook 并退出导出器 |
+| `/data/ps5-mvexport-stop` | 干净卸载全部 Hook（SetFlip、超分器、手柄 GOT）并退出导出器 |
 | `/data/ps5-mvexport-auto-stop` | 停止并解除常驻自启程序 |
 | `/data/ps5-mvexport-noauto` | 临时暂停自动注入 |
 
@@ -447,7 +449,8 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 | 变量名 | 可选值 | 作用 |
 |---|---|---|
 | `VEYRA_AUX_GUIDANCE` | `1` | 外部原生引导总开关；不设置时，打完补丁的 Veyra 行为与上游完全一致 |
-| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<IP>:<端口>` / `<PS5_IP>` | **v2.2.5 内嵌 C++ UDP 接收器**：设置后（如 `0.0.0.0:45941` 与 `192.168.137.220`），Veyra 在进程内直接接收并解码 `VGA3`/`VGA2`/`VGA1`，无需启动外部 Python 桥接器 |
+| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<IP>:<端口>` / `<PS5_IP>` | **v2.2.5 内嵌 C++ UDP 接收器**：设置后（如 `0.0.0.0:45941` 与 `192.168.137.220`），Veyra 在进程内直接接收并解码 `VGA4`/`VGA3`/`VGA2`/`VGA1`，无需启动外部 Python 桥接器 |
+| `VEYRA_AUX_UI_MASK` | `1`（默认）/ `0` | **v1.1.0**：启用 `VGA4` 携带的 PS5 原生 `960 × 540 @ 2 bpp` 精确 UI 掩膜（对强/不透明 UI `class >= 2` 首帧即锁定零运动并写入 `hudHistory = 0.625` 桥接掉帧，其余区域完整保留 v1.0.0 启发式保护；设为 `0` 强制旁路供 A/B 对比） |
 | `VEYRA_AUX_MODE` | **`hybrid`**（默认）、`native`、`raw` | `hybrid`：边缘在原生 MV、NVOF 与静止候选间融合；`native`：仅在原生 MV 与静止间选择；`raw`：纯最近网格展开，不做融合。其他未识别值默认按 `hybrid` 处理 |
 | `VEYRA_AUX_NR` | `1`（默认）/ `0` | 是否同步向 DLSSNR 注入原生引导；设为 `0`（或加 `-DisableNrGuidance`）仅用于 FG |
 | `VEYRA_AUX_LAZY_NVOF` | `1`（默认）/ `0` | **v2.2.5**：原生引导新鲜完整时按需跳过 NVIDIA 光流计算（设为 `0` 强制每帧运行 NVOF） |
@@ -495,10 +498,14 @@ ps5-pc-mvfg/
 ├── README.md · README.zh-CN.md       中英双语说明文档
 ├── docs/images/                      PS5 原生运动矢量与深度四分可视化实拍图（01–03）
 ├── ps5-mvexport/                     ── PS5 主机端源码 ──
-│   ├── mvexport_mod.cpp              游戏内模块：Hook、环形缓冲、VGA3/VGA2 编码、遥测
+│   ├── mvexport_mod.cpp              游戏内模块：Hook、环形缓冲、Anti-Lag v3、VGA4/VGA3/VGA2 编码、遥测
+│   ├── antilag_mv.h                  解析式输入节拍器（Anti-Lag v3，VideoOut 显示时基与双分支防气泡）
 │   ├── mvexport.comp                 Vulkan 计算着色器：320×180 最近深度 + 最远背景 + 坏矢量扫描
-│   ├── vga3_codec.h                  VGA3 ZigZag 差分 + 16×9 亮度指纹 + 稀疏背景编码器
-│   ├── test_vga3_codec.cpp           VGA3 编解码宿主单元测试
+│   ├── mvexport_ui.comp              Vulkan 计算着色器：3840×2160 UI 层 → 960×540 @ 2 bpp 精确 UI 掩膜
+│   ├── mvexport_ui.h                 主机/分辨率 UI 目标选表、GPU 可读显存段检查与异常自动熔断
+│   ├── vga3_codec.h                  VGA4/VGA3 ZigZag 差分 + 16×9 亮度指纹 + 稀疏背景 + LZ4 UI 掩膜编码器
+│   ├── test_vga3_codec.cpp           VGA4/VGA3 编解码宿主单元测试
+│   ├── test_antilag_mv.cpp           Anti-Lag v3 宿主模拟与 UBSan 测试
 │   ├── mvexport_loader.c             冷启 / 热挂加载器与游戏内存补丁
 │   ├── ps5-mvexport-auto.c           常驻自启程序（带单次崩溃保护）
 │   ├── build_mvexport.sh             → ps5-mvexport.elf（依赖 Swordpdf/ps5-mvfg）
@@ -515,7 +522,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.5 + 保留 v2.2.4 / v2.2.3）──
 │   ├── veyra-v2.2.5-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.5 (4be50a1) 的合并补丁
-│   ├── patches-v225/0001…0029-*.patch    v2.2.5 完整 29 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v225/0001…0030-*.patch    v2.2.5 完整 30 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.4-aux-guidance.patch   上一版 v2.2.4 (d4f731f) 合并补丁
 │   ├── patches-v224/0001…0015-*.patch    上一版 v2.2.4 15 提交 `git am` 补丁序列
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁

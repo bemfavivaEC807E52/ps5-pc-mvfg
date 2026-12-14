@@ -418,9 +418,11 @@ Always play in fullscreen. Composition by the desktop window manager (DWM) adds 
 
 | Control file | Effect |
 |---|---|
-| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode. Re-read every second |
+| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode (`vga4` / `vga3` / `vga2` / `vga1` / `raw160`). Re-read every second |
+| `/data/ps5-mv-antilag` | **v1.1.0 (default off):** creates/writes `1` to enable PS5 analytical pre-input pacer (`Anti-Lag v3`, adapted from upstream `Swordpdf/ps5-mvfg@13e23e11`); write `0`/`off` or remove to disable live without restarting the game |
+| `/data/ps5-mv-uidesc.txt` | **v1.1.0 (optional):** manual 8-word hex `T#` override for GTA VI's `3840 × 2160 RGBA8` UI layer (automatic built-in profile selects Base PS5 1116p / 1440p or PS5 Pro by direct memory size `13,056 MiB` threshold + render height, with `>50%` non-zero / `>2 s` auto-disarm guard) |
 | `/data/ps5-mv-capture` | Saves 5 diagnostic `MVEX` snapshots (`/data/ps5-mvexport-NN-<seq>.bin`) |
-| `/data/ps5-mvexport-stop` | Removes both hooks cleanly and exits the exporter |
+| `/data/ps5-mvexport-stop` | Removes all hooks cleanly (SetFlip, upscaler, pad GOT) and exits the exporter |
 | `/data/ps5-mvexport-auto-stop` | Stops and disarms the resident launcher |
 | `/data/ps5-mvexport-noauto` | Pauses automatic injection |
 
@@ -445,7 +447,8 @@ Logs are written to `/data/ps5-framegen-logs/`: `ps5-mvexport.txt`, `ps5-mvexpor
 | Variable | Values | Effect |
 |---|---|---|
 | `VEYRA_AUX_GUIDANCE` | `1` | Master switch. Without it, the patched Veyra behaves exactly like upstream |
-| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<ip>:<port>` / `<ps5-ip>` | **v2.2.5 embedded C++ UDP receiver.** When set (e.g. `0.0.0.0:45941` and `192.168.137.220`), Veyra receives and decodes `VGA3`/`VGA2`/`VGA1` directly in-process with no Python bridge |
+| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<ip>:<port>` / `<ps5-ip>` | **v2.2.5 embedded C++ UDP receiver.** When set (e.g. `0.0.0.0:45941` and `192.168.137.220`), Veyra receives and decodes `VGA4`/`VGA3`/`VGA2`/`VGA1` directly in-process with no Python bridge |
+| `VEYRA_AUX_UI_MASK` | `1` (default) / `0` | **v1.1.0:** enables native PS5 `960 × 540 @ 2 bpp` exact UI masks carried in `VGA4` frames (locks strong/opaque UI `class >= 2` on frame 1 with `hudHistory = 0.625` bridge while preserving v1.0.0 heuristic fallback on scene/translucent/system overlays; `0` forces bypass for A/B comparison) |
 | `VEYRA_AUX_MODE` | **`hybrid`** (default), `native`, `raw` | `hybrid`: native, NVOF and static candidates at edges. `native`: native and static candidates only. `raw`: nearest-cell unpack, no fusion. Any unrecognized value defaults to `hybrid` |
 | `VEYRA_AUX_NR` | `1` (default) / `0` | Routes guidance to DLSSNR. `0` keeps it for FG only (`-DisableNrGuidance`) |
 | `VEYRA_AUX_LAZY_NVOF` | `1` (default) / `0` | **v2.2.5:** skips NVIDIA Optical Flow on frames cleanly covered by native guidance (`0` forces NVOF every frame) |
@@ -493,10 +496,14 @@ ps5-pc-mvfg/
 ├── README.md · README.zh-CN.md
 ├── docs/images/                      native PS5 buffer visualizations (01–03)
 ├── ps5-mvexport/                     ── PS5 side ──
-│   ├── mvexport_mod.cpp              in-game module: hooks, ring, VGA3/VGA2 encoder, telemetry
+│   ├── mvexport_mod.cpp              in-game module: hooks, ring, Anti-Lag v3, VGA4/VGA3/VGA2 encoder, telemetry
+│   ├── antilag_mv.h                  analytical pre-input pacer (Anti-Lag v3, VideoOut flip grid, dual-branch guard)
 │   ├── mvexport.comp                 Vulkan compute: 320×180 closest-depth + farthest-bg + bad-vector scan
-│   ├── vga3_codec.h                  VGA3 ZigZag-delta + 16×9 luma FP + sparse BG encoder
-│   ├── test_vga3_codec.cpp           host unit test for VGA3 codec
+│   ├── mvexport_ui.comp              Vulkan compute: 3840×2160 UI layer → 960×540 @ 2 bpp exact UI mask
+│   ├── mvexport_ui.h                 console/profile UI target selector, GPU-read protection walk & auto-disarm
+│   ├── vga3_codec.h                  VGA4/VGA3 ZigZag-delta + 16×9 luma FP + sparse BG + LZ4 UI mask encoder
+│   ├── test_vga3_codec.cpp           host unit test for VGA4/VGA3 codec
+│   ├── test_antilag_mv.cpp           host simulation & UBSan test for Anti-Lag v3 pacer
 │   ├── mvexport_loader.c             cold-boot / hot-attach loader and game patches
 │   ├── ps5-mvexport-auto.c           resident auto-launcher with one-shot crash guard
 │   ├── build_mvexport.sh             → ps5-mvexport.elf (built against Swordpdf/ps5-mvfg)
@@ -513,7 +520,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.5 primary + v2.2.4 / v2.2.3) ──
 │   ├── veyra-v2.2.5-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.5 (4be50a1)
-│   ├── patches-v225/0001…0029-*.patch    the v2.2.5 change as a `git am` series (recommended)
+│   ├── patches-v225/0001…0030-*.patch    the v2.2.5 change as a `git am` series (recommended)
 │   ├── veyra-v2.2.4-aux-guidance.patch   previous combined diff against v2.2.4 (d4f731f)
 │   ├── patches-v224/0001…0015-*.patch    previous v2.2.4 `git am` series
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)

@@ -30,12 +30,17 @@ constexpr size_t max_payload = max_vga3_payload + 16 + ui_raw_bytes;
 constexpr size_t max_vga5_payload = 8 + fingerprint_bytes + max_primary_bytes +
     8 + v5_sparse_limit * v5_sparse_cell_bytes + 16 + ui_raw_bytes;
 static_assert(ui_raw_bytes == 129600 && max_payload == 512288 && max_vga5_payload == 1647440);
+// VGA5.4 appends one fixed block of per-frame metadata after every other section.
+constexpr size_t frame_ext_bytes = 8;
+constexpr uint8_t frame_ext_version = 1;
+constexpr size_t max_vga54_payload = max_vga5_payload + frame_ext_bytes;
 
 constexpr uint8_t has_luma_fp = 0x04;
 constexpr uint8_t has_sparse_bg = 0x08;
 constexpr uint8_t has_ui_mask = 0x10;
 constexpr uint8_t has_sparse_mask16 = 0x20;
 constexpr uint8_t has_sparse_truncated = 0x40;
+constexpr uint8_t has_frame_ext = 0x80;
 constexpr uint32_t cell_has_sparse_bg = 0x80000000u;
 
 struct Cell {
@@ -280,6 +285,35 @@ inline Payload encode_vga5_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
 {
     const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace);
     return append_ui(prefix, output, capacity, ui_words);
+}
+
+// The centre of jittered render texel (i, j) samples the unjittered image at
+// (i + 0.5 + x, j + 0.5 + y), in render pixels with +X right and +Y down.
+struct FrameExt {
+    int16_t jitter_x_q14, jitter_y_q14; // render pixels * 16384
+    uint8_t upscaler;                   // 1 = fallback TAAU, 2 = PSSR
+};
+
+// VGA5 only. The length and version close the block so a receiver can find it
+// from the end of the payload, and a later version can add fields before them.
+inline Payload append_frame_ext(Payload payload, uint8_t* output, size_t capacity, const FrameExt& ext)
+{
+    if (!payload.bytes)
+        return payload;
+    if (!(payload.flags & has_sparse_mask16) || (payload.flags & has_frame_ext) ||
+        capacity < payload.bytes || capacity - payload.bytes < frame_ext_bytes)
+        return {};
+    auto* block = output + payload.bytes;
+    store_be16(block, uint16_t(ext.jitter_x_q14));
+    store_be16(block + 2, uint16_t(ext.jitter_y_q14));
+    block[4] = ext.upscaler;
+    block[5] = 0;
+    block[6] = uint8_t(frame_ext_bytes);
+    block[7] = frame_ext_version;
+    output[1] |= 0x40u;
+    payload.flags |= has_frame_ext;
+    payload.bytes += frame_ext_bytes;
+    return payload;
 }
 
 } // namespace vga3

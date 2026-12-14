@@ -83,6 +83,8 @@ uint32_t *sceAgcCbNop(void *cb, uint32_t dwords) __attribute__((weak));
 #define MV_VT_FALLBACK     (GAME_BASE + 0xa34c4e0ull)
 #define MV_APPLY_SLOT      (MV_VT_FALLBACK + 13ull * 8ull)
 #define MV_APPLY_ORIG      (GAME_BASE + 0x62eae60ull)
+// Update/render buffer indices at +0x58/+0x5c, selected by the thread flags at fs:-0xf0.
+#define MV_BUFFER_INDEX_ADDR (GAME_BASE + 0xe6b6f90ull)
 
 static constexpr size_t SLOT_BYTES = vga3::max_width * vga3::max_height * sizeof(vga3::Cell);
 #define RING_N 8u
@@ -181,8 +183,36 @@ static uint32_t g_sparse_hits = 0;
 static uint64_t g_mv_words[3][4];
 static uint64_t g_mv_projection = 0;
 static uint32_t g_mv_cut = 0;
+static uint32_t g_mv_far = 0;
+// Raw float bits of the upscaler's own sub-pixel jitter (x low, y high) and
+// its kind: 0 unknown, 1 fallback TAAU, 2 PSSR.
+static uint64_t g_mv_jitter = 0;
+static uint32_t g_mv_jitter_kind = 0;
+static uint64_t g_jit_last = 0;
+static uint32_t g_jit_last_kind = 0;
+static uint64_t g_jit_f8_bad = 0, g_jit_p_bad = 0;
 static bool g_mv_valid = false;
 static bool g_stop = false;
+
+static inline uint32_t ld32(uint64_t address)
+{
+    return *(const volatile uint32_t *)(uintptr_t)address;
+}
+
+// Both apply functions choose their buffer index with these four instructions.
+static inline uint32_t game_buffer_index(void)
+{
+    uint64_t tp;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(tp));
+    const uint32_t flags = ld32(tp - 0xf0ull);
+    return ld32(MV_BUFFER_INDEX_ADDR + ((flags & 0x26u) ? 0x5cull : 0x58ull));
+}
+
+// Exact x2 of a normal or zero float. The game stores jitter * (+-2, -+2).
+static inline uint32_t f32_bits_times2(uint32_t bits)
+{
+    return (bits & 0x7f800000u) ? bits + 0x00800000u : bits;
+}
 
 static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
@@ -193,6 +223,36 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
         if (!(s & 1) &&
             __atomic_compare_exchange_n(&g_mv_seq, &s, s + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         {
+            // Integer loads only: the original apply still has to run after this.
+            const bool pssr = g_mv_orig == MV_APPLY_ORIG_PSSR;
+            uint64_t jitter = 0;
+            uint32_t jitter_kind = 0;
+            if (b == (pssr ? MV_OBJ_PSSR : MV_OBJ_FALLBACK))
+            {
+                // The previous fallback apply copied the jitter it used into its constants.
+                if (g_jit_last_kind == 1u &&
+                    (uint64_t(ld32(b + 0xf8)) | (uint64_t(ld32(b + 0xfc)) << 32)) != g_jit_last)
+                    __atomic_add_fetch(&g_jit_f8_bad, 1, __ATOMIC_RELAXED);
+                const uint32_t index = game_buffer_index();
+                if (index < 2u)
+                {
+                    const uint64_t x = pssr ? b + 0xe0 + index * 4ull : b + 0x190 + index * 16ull;
+                    const uint64_t y = pssr ? b + 0xe8 + index * 4ull : x + 4;
+                    const uint32_t jx = ld32(x), jy = ld32(y);
+                    jitter = uint64_t(jx) | (uint64_t(jy) << 32);
+                    jitter_kind = pssr ? 2u : 1u;
+                    // The camera projection takes (2x, -2y) on fallback and (-2x, 2y) on PSSR.
+                    const uint32_t px = f32_bits_times2(jx) ^ (pssr ? 0x80000000u : 0u);
+                    const uint32_t py = f32_bits_times2(jy) ^ (pssr ? 0u : 0x80000000u);
+                    if (ld32(b + 0x0c + index * 8ull) != px || ld32(b + 0x10 + index * 8ull) != py)
+                        __atomic_add_fetch(&g_jit_p_bad, 1, __ATOMIC_RELAXED);
+                }
+            }
+            g_jit_last = jitter;
+            g_jit_last_kind = jitter_kind;
+            __atomic_store_n(&g_mv_jitter, jitter, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_mv_jitter_kind, jitter_kind, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_mv_far, uint32_t(q[8] >> 32), __ATOMIC_RELAXED);
             const int input_index[3] = {5, 1, 0}; /* motion, depth, colour */
             bool valid = true;
             bool changed = false;
@@ -327,6 +387,8 @@ struct inline_slot
     uint32_t words;
     uint32_t rw, rh;
     uint32_t cut;
+    uint32_t jitter_kind;
+    uint64_t jitter;
     float fov, near_m;
     uint32_t buf[INLINE_MAX_WORDS];
     uint64_t ui_generation;
@@ -404,6 +466,8 @@ static void inline_export_into(void *cb, uint64_t prev)
     const uint64_t revision = __atomic_load_n(&g_mv_revision, __ATOMIC_RELAXED);
     const uint64_t projection = __atomic_load_n(&g_mv_projection, __ATOMIC_RELAXED);
     const uint32_t cut = __atomic_load_n(&g_mv_cut, __ATOMIC_RELAXED);
+    const uint64_t jitter = __atomic_load_n(&g_mv_jitter, __ATOMIC_RELAXED);
+    const uint32_t jitter_kind = __atomic_load_n(&g_mv_jitter_kind, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (mv_seq == g_last_flip_mv_seq)
     {
@@ -421,6 +485,8 @@ static void inline_export_into(void *cb, uint64_t prev)
         return;
     }
     s.cut = cut;
+    s.jitter = jitter;
+    s.jitter_kind = jitter_kind;
     const uint32_t fbits = (uint32_t)(projection >> 32);
     const uint32_t nbits = (uint32_t)projection;
     memcpy(&s.fov, &fbits, sizeof(fbits));
@@ -531,6 +597,8 @@ static bool parse_ipv4(const char *s, uint32_t *out_net)
 static int g_udp_fd = -1;
 static struct sockaddr_in g_udp_dst = {};
 static UdpMode g_udp_mode = UDP_OFF;
+// Sender thread only. "vga54" is VGA5 with the per-frame extension block.
+static bool g_udp_frame_ext = false;
 static uint64_t g_sparse_trunc = 0;
 static uint32_t g_stream_id = 0x50353031u; /* randomized per boot from tsc() */
 static uint16_t g_disp_w = 2560u, g_disp_h = 1440u;
@@ -551,9 +619,10 @@ static UdpMode poll_udp_cfg(void)
     if (got < 2 || !parse_ipv4(ip, &net_ip) || port == 0 || port > 65535)
         return UDP_OFF;
     UdpMode m = UDP_VGA2;
+    g_udp_frame_ext = got >= 3 && strcmp(mode_str, "vga54") == 0;
     if (got >= 3)
     {
-        if (strcmp(mode_str, "vga5") == 0)
+        if (strcmp(mode_str, "vga5") == 0 || g_udp_frame_ext)
             m = UDP_VGA5;
         else if (strcmp(mode_str, "vga4") == 0)
             m = UDP_VGA4;
@@ -735,12 +804,28 @@ struct ui_control
 
 static uint8_t g_raw_payload[vga3::legacy_width * vga3::legacy_height * 6u];
 static_assert(sizeof(g_raw_payload) == 320u * 180u * 6u);
-static uint8_t g_comp_payload[vga3::max_vga5_payload];
+static uint8_t g_comp_payload[vga3::max_vga54_payload];
 static vga3::Workspace g_codec_workspace;
 
 static bool valid_fov(float fov)
 {
     return fov >= 0.1f && fov <= 3.1f;
+}
+
+// Sample offset of the frame's render texels in render pixels (+X right, +Y
+// down). The fallback upscaler stores it directly; PSSR stores the image shift.
+static bool slot_jitter(const inline_slot &s, float offset[2])
+{
+    if (!s.jitter_kind)
+        return false;
+    const uint32_t bits[2] = {uint32_t(s.jitter), uint32_t(s.jitter >> 32)};
+    float raw[2];
+    memcpy(raw, bits, sizeof(raw));
+    const float sign = s.jitter_kind == 2u ? -1.0f : 1.0f;
+    offset[0] = sign * raw[0];
+    offset[1] = sign * raw[1];
+    // Also rejects NaN.
+    return __builtin_fabsf(offset[0]) <= 1.0f && __builtin_fabsf(offset[1]) <= 1.0f;
 }
 
 static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const uint32_t *ui_words,
@@ -771,9 +856,16 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
         {
             magic = "VGA5";
             ver = 5;
-            encoded = vga3::encode_vga5_payload(cells, gw, gh, g_comp_payload, sizeof(g_comp_payload),
+            encoded = vga3::encode_vga5_payload(cells, gw, gh, g_comp_payload, vga3::max_vga5_payload,
                                                  g_codec_workspace, ui_words);
             g_sparse_trunc += (encoded.flags & vga3::has_sparse_truncated) != 0;
+            float offset[2];
+            if (g_udp_frame_ext && slot_jitter(s, offset))
+            {
+                const vga3::FrameExt ext{int16_t(__builtin_lrintf(offset[0] * 16384.0f)),
+                                         int16_t(__builtin_lrintf(offset[1] * 16384.0f)), uint8_t(s.jitter_kind)};
+                encoded = vga3::append_frame_ext(encoded, g_comp_payload, sizeof(g_comp_payload), ext);
+            }
         }
         else if (s.mode == UDP_VGA4)
         {
@@ -1148,6 +1240,9 @@ static void *send_worker(void *)
     uint64_t burst_cap_next_seq = 0;
     bool burst_cap_armed = false;
     float previous_fov = 0.0f;
+    // Per report window: frames with a readable jitter, its range and last value.
+    uint32_t jit_n = 0, jit_kind = 0;
+    float jit_min[2] = {0.0f, 0.0f}, jit_max[2] = {0.0f, 0.0f}, jit_last[2] = {0.0f, 0.0f};
     ui_control ui;
     uint64_t ui_pass = 0;
     uint32_t max_inline_words = 0;
@@ -1258,6 +1353,18 @@ static void *send_worker(void *)
             if (l14 > max_l14) max_l14 = l14;
         }
         frames_done++;
+        float jitter_offset[2];
+        if (slot_jitter(s, jitter_offset))
+        {
+            for (int axis = 0; axis < 2; axis++)
+            {
+                if (!jit_n || jitter_offset[axis] < jit_min[axis]) jit_min[axis] = jitter_offset[axis];
+                if (!jit_n || jitter_offset[axis] > jit_max[axis]) jit_max[axis] = jitter_offset[axis];
+                jit_last[axis] = jitter_offset[axis];
+            }
+            jit_kind = s.jitter_kind;
+            jit_n++;
+        }
         total_bad_cells += bad;
         const uint32_t bad_thresh = (cell_count * 16u + 57599u) / 57600u;
         const uint32_t burst_thresh = (cell_count * 576u + 57599u) / 57600u;
@@ -1329,6 +1436,10 @@ static void *send_worker(void *)
             const double avg_wire = g_udp_ok ? (double)g_udp_bytes_acc / (double)g_udp_ok : 0.0;
             const double avg_enc = g_udp_ok ? (double)g_udp_enc_us_acc / (double)g_udp_ok : 0.0;
             const double avg_snd = g_udp_ok ? (double)g_udp_send_us_acc / (double)g_udp_ok : 0.0;
+            // The upscaler input carries (near, far) as one pair. Logged, not sent.
+            const uint32_t far_bits = __atomic_load_n(&g_mv_far, __ATOMIC_RELAXED);
+            float far_m;
+            memcpy(&far_m, &far_bits, sizeof(far_m));
             flog(EXP_LOG,
                  "stats: game_fps=%.2f export_fps=%.2f render=%ux%u grid=%ux%u done=%llu corrupt=%llu "
                  "(bad_cells_cur=%u sent=%u valid=%u max_mv=%.1fpx d=[%.4f..%.4f] lum=[%.3f..%.3f] "
@@ -1336,7 +1447,8 @@ static void *send_worker(void *)
                  "inline=%llu/%llu idle_flips=%llu inline_bad=%llu slot_busy=%llu q_drops=%llu marker_to=%llu "
                  "desc_revision=%llu desc_miss=%llu build_fail=%llu max_inline_words=%u ui_pass=%llu "
                  "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u sparse_trunc=%llu "
-                 "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus\n",
+                 "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus "
+                 "far=%.1f jit=%s n=%u x=[%.4f..%.4f] y=[%.4f..%.4f] last=(%.4f,%.4f) jit_bad=%llu/%llu\n",
                  game_fps, export_fps, s.rw, s.rh, s.gw, s.gh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
                  (double)min_l14 / 16383.0, (double)max_l14 / 16383.0,
@@ -1356,7 +1468,13 @@ static void *send_worker(void *)
                  (unsigned long long)g_ui_suppressed, (unsigned long long)g_ui_disarms,
                  ui.last_strong_pct, g_sparse_hits, (unsigned long long)g_sparse_trunc,
                  (unsigned long long)g_udp_ok, (unsigned long long)g_udp_err, g_udp_last_errno,
-                 (unsigned long long)g_udp_retries, avg_wire, avg_enc, avg_snd);
+                 (unsigned long long)g_udp_retries, avg_wire, avg_enc, avg_snd,
+                 (double)far_m, jit_kind == 2u ? "P" : (jit_kind == 1u ? "F" : "-"), jit_n,
+                 (double)jit_min[0], (double)jit_max[0], (double)jit_min[1], (double)jit_max[1],
+                 (double)jit_last[0], (double)jit_last[1],
+                 (unsigned long long)__atomic_load_n(&g_jit_f8_bad, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_jit_p_bad, __ATOMIC_RELAXED));
+            jit_n = jit_kind = 0;
             t_report = report_at;
             flips_at_report = cur_flips;
             reported_frames = frames_done;

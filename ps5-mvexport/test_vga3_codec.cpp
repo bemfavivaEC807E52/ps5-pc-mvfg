@@ -471,6 +471,61 @@ void test_vga5(uint32_t gw, uint32_t gh, uint32_t hits, bool ui, const std::file
                 gw, gh, (gh + 31) / 32, (gh - 1) % 32 + 1, hits, count, truncated, max_delta, seen_bits, ui, payload.bytes);
 }
 
+// The VGA5.4 block is appended after every other section and leaves the rest
+// of the payload as the VGA5.3 encoder wrote it.
+void test_frame_ext(uint32_t hits, bool ui)
+{
+    static_assert(vga3::frame_ext_bytes == 8 && vga3::has_frame_ext == 0x80 &&
+                  vga3::max_vga54_payload == vga3::max_vga5_payload + 8);
+    const uint32_t gw = vga3::v5_width, gh = vga3::v5_height;
+    Cells cells(gw * gh);
+    for (uint32_t i = 0; i < cells.size(); ++i)
+        cells[i] = {uint16_t(i * 7) | (uint32_t(uint16_t(i * 3)) << 16), uint16_t(i * 17), 0, 0xffff0000u};
+    for (uint32_t i = 0; i < hits; ++i)
+    {
+        cells[i * 5].w2 = uint16_t(40 + i) | (uint32_t(uint16_t(0u - i)) << 16);
+        cells[i * 5].w3 = uint16_t(i * 9) | (0x0ff0u << 16);
+    }
+    vga3::Workspace workspace{};
+    UiWords words(vga3::ui_raw_bytes / 4, 0x1be4e41bu);
+    Bytes legacy(vga3::max_vga54_payload, 0x96), wire(vga3::max_vga54_payload, 0x69);
+    const auto base = vga3::encode_vga5_payload(cells.data(), gw, gh, legacy.data(), vga3::max_vga5_payload,
+                                                workspace, ui ? words.data() : nullptr);
+    auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(), vga3::max_vga5_payload,
+                                             workspace, ui ? words.data() : nullptr);
+    require(base.bytes && payload.bytes == base.bytes && payload.flags == base.flags &&
+            !(base.flags & vga3::has_frame_ext) && !(legacy[1] & 0x40u) &&
+            !std::memcmp(legacy.data(), wire.data(), base.bytes), "VGA5 payload without the block is unchanged");
+
+    // Extremes of the Q14 range and both signs.
+    const vga3::FrameExt ext{int16_t(-8192), int16_t(16384), 2};
+    require(!vga3::append_frame_ext(payload, wire.data(), payload.bytes + vga3::frame_ext_bytes - 1, ext).bytes &&
+            !vga3::append_frame_ext(payload, wire.data(), payload.bytes - 1, ext).bytes,
+            "frame extension rejects a short buffer");
+    require(!std::memcmp(legacy.data(), wire.data(), base.bytes), "a rejected block leaves the payload intact");
+    payload = vga3::append_frame_ext(payload, wire.data(), wire.size(), ext);
+    require(payload.bytes == base.bytes + 8 && payload.flags == (base.flags | vga3::has_frame_ext),
+            "frame extension size and header flag");
+    require(wire[1] == (legacy[1] | 0x40u) && wire[0] == legacy[0], "frame extension section bit");
+    require(get_be16(wire.data()) == (1u | (payload.flags >> 1)), "section mask mirrors the header flags");
+    require(!std::memcmp(legacy.data() + 2, wire.data() + 2, base.bytes - 2), "sections before the block are unchanged");
+    const uint8_t* block = wire.data() + base.bytes;
+    require(int16_t(get_be16(block)) == -8192 && int16_t(get_be16(block + 2)) == 16384 && block[4] == 2 &&
+            block[5] == 0 && block[6] == 8 && block[7] == 1, "frame extension layout");
+    require(wire[payload.bytes] == 0x69, "frame extension stays inside its eight bytes");
+    require(!vga3::append_frame_ext(payload, wire.data(), wire.size(), ext).bytes, "one block per frame");
+
+    // Legacy layouts have no place for it.
+    Cells legacy_cells(width * height);
+    for (auto& cell : legacy_cells)
+        cell = {};
+    const auto vga4 = vga3::encode_vga4_payload(legacy_cells.data(), width, height, wire.data(), vga3::max_payload,
+                                                workspace, nullptr);
+    require(vga4.bytes && !vga3::append_frame_ext(vga4, wire.data(), wire.size(), ext).bytes,
+            "frame extension is VGA5 only");
+    std::printf("VGA5.4 frameExt hits=%u ui=%d legacy=%zu payload=%zu exact\n", hits, ui, base.bytes, payload.bytes);
+}
+
 void benchmark(const char* name, const Cells& cells)
 {
     constexpr unsigned samples = 180;
@@ -518,6 +573,9 @@ int main(int argc, char** argv)
         test_vga5(640, 360, 12289, true);
         test_vga5(vga3::v5_width, vga3::v5_height, 17, true);
         test_vga5(vga3::v5_width, vga3::v5_height, 12289, true);
+        test_frame_ext(0, false);
+        test_frame_ext(64, false);
+        test_frame_ext(64, true);
         for (int i = 2; i < argc; ++i)
         {
             const std::filesystem::path capture = argv[i];

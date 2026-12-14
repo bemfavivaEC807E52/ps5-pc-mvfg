@@ -10,8 +10,8 @@
 //   w1: low 16 = uint16 depth_u16 (reversed-Z * 65535),
 //       high 16 = (bad_flag << 15) | (sentinel_flag << 14) | luma_14bit
 //   w2: farthest valid mvx_q4 and mvy_q4 packed like w0
-//   w3: low 16 = farthest depth_u16, bits 16..19 = TL/TR/BL/BR closest mask,
-//       bit 31 = sparse moving boundary
+//   w3: low 16 = farthest depth_u16. Legacy uses bits 16..19 for the quadrant
+//       mask and bit 31 for presence. VGA5 uses a 4x4 mask (0xffff = absent).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -39,9 +39,13 @@ void main()
     const uint y0 = (gy * pc.rh) / pc.grid_h;
     const uint y1 = max(y0 + 1u, ((gy + 1u) * pc.rh) / pc.grid_h);
 
-    // Step by 2 across the cell (e.g. 6x6 cell -> 3x3 = 9 taps) for fast <0.3ms GPU execution
-    const uint step_x = (x1 - x0) >= 4u ? 2u : 1u;
-    const uint step_y = (y1 - y0) >= 4u ? 2u : 1u;
+    const bool is_v5 = pc.grid_w > 320u || pc.grid_h > 180u;
+    const uint step_x = (x1 - x0) >= 6u ? 2u : 1u;
+    const uint step_y = (y1 - y0) >= 6u ? 2u : 1u;
+    // The fingerprint needs one colour sample, independent of the depth winner.
+    const vec3 col_c = texelFetch(colour_tex, ivec2(int((x0 + x1) >> 1u), int((y0 + y1) >> 1u)), 0).rgb;
+    const float lum_raw = dot(max(col_c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    const float cell_luma = (isnan(lum_raw) || isinf(lum_raw)) ? 0.0 : (lum_raw / (1.0 + lum_raw));
 
     bool any_bad = false;
     bool have_valid = false;
@@ -51,11 +55,8 @@ void main()
     vec2 far_mv = vec2(0.0);
     vec2 min_mv = vec2(0.0);
     vec2 max_mv = vec2(0.0);
-    float best_luma = 0.0;
 
     float fallback_d = 0.0;
-    float fallback_luma = 0.0;
-    bool have_any = false;
 
     for (uint y = y0; y < y1; y += step_y)
     {
@@ -64,18 +65,8 @@ void main()
             const ivec2 p = ivec2(int(x), int(y));
             const vec2 mv = texelFetch(motion_tex, p, 0).xy;
             const float d_raw = texelFetch(depth_tex, p, 0).x;
-            const vec3 col = texelFetch(colour_tex, p, 0).rgb;
-
             const float d = (isnan(d_raw) || isinf(d_raw)) ? 0.0 : clamp(d_raw, 0.0, 1.0);
-            const float lum_raw = dot(max(col, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            const float lum = (isnan(lum_raw) || isinf(lum_raw)) ? 0.0 : (lum_raw / (1.0 + lum_raw));
-
-            if (!have_any || d > fallback_d)
-            {
-                fallback_d = d;
-                fallback_luma = lum;
-                have_any = true;
-            }
+            fallback_d = max(fallback_d, d);
 
             // Game writes exact (-10000, -10000) in sky/letterbox bars
             const bool is_sentinel = (mv.x == -10000.0 && mv.y == -10000.0);
@@ -101,7 +92,6 @@ void main()
                 {
                     best_d = d;
                     best_mv = mv;
-                    best_luma = lum;
                     have_valid = true;
                 }
                 if (d_raw >= 0.0 && d_raw <= 1.0 && d < far_d)
@@ -119,12 +109,11 @@ void main()
     int mx_q4 = 0;
     int my_q4 = 0;
     float out_d = fallback_d;
-    float out_luma = fallback_luma;
     uint flags = 0u;
 
     if (cell_bad)
     {
-        // Any bad or incoherent tap zeroes MV and marks the cell masked/bad; keep closest-tap fallback_d/fallback_luma.
+        // Keep the nearest fallback depth even when motion is unusable.
         flags |= 0x8000u | 0x4000u;
     }
     else if (have_valid)
@@ -132,7 +121,6 @@ void main()
         mx_q4 = clamp(int(round(best_mv.x * 16.0)), -32767, 32767);
         my_q4 = clamp(int(round(best_mv.y * 16.0)), -32767, 32767);
         out_d = best_d;
-        out_luma = best_luma;
     }
     else
     {
@@ -140,7 +128,7 @@ void main()
     }
 
     const uint d_u16 = uint(clamp(round(out_d * 65535.0), 0.0, 65535.0));
-    const uint l_u14 = uint(clamp(round(out_luma * 16383.0), 0.0, 16383.0));
+    const uint l_u14 = uint(clamp(round(cell_luma * 16383.0), 0.0, 16383.0));
     const uint w0 = (uint(mx_q4) & 0xffffu) | ((uint(my_q4) & 0xffffu) << 16u);
     const uint w1 = (d_u16 & 0xffffu) | ((flags | l_u14) << 16u);
 
@@ -149,6 +137,34 @@ void main()
     const uint w2 = (uint(far_q4.x) & 0xffffu) | ((uint(far_q4.y) & 0xffffu) << 16u);
     const uint far_u16 = have_far ? uint(round(far_d * 65535.0)) : 0u;
     const vec2 mv_span = best_mv - far_mv;
+    if (is_v5)
+    {
+        const bool sparse = have_valid && have_far && !cell_bad &&
+            best_d - far_d > max(best_d * 0.08, 3.0 / 65535.0) && dot(mv_span, mv_span) > 0.5625;
+        uint mask16 = 0xffffu;
+        if (sparse)
+        {
+            mask16 = 0u;
+            const float midpoint = 0.5 * (best_d + far_d);
+            for (uint by = 0u; by < 4u; ++by)
+            {
+                const float ry = (float(gy) + (float(by) + 0.5) * 0.25) * float(pc.rh) / float(pc.grid_h);
+                const int py = clamp(int(floor(ry)), 0, int(pc.rh) - 1);
+                for (uint bx = 0u; bx < 4u; ++bx)
+                {
+                    const float rx = (float(gx) + (float(bx) + 0.5) * 0.25) * float(pc.rw) / float(pc.grid_w);
+                    const int px = clamp(int(floor(rx)), 0, int(pc.rw) - 1);
+                    const float qd = texelFetch(depth_tex, ivec2(px, py), 0).x;
+                    const bool valid = qd >= 0.0 && qd <= 1.0;
+                    if (!valid || qd >= midpoint)
+                        mask16 |= 1u << (by * 4u + bx);
+                }
+            }
+        }
+        outb.cells[gy * pc.grid_w + gx] = uvec4(w0, w1, w2, far_u16 | (mask16 << 16u));
+        return;
+    }
+
     const bool sparse = have_valid && have_far && !cell_bad &&
         best_d - far_d > max(best_d * 0.15, 0.002) && dot(mv_span, mv_span) > 2.25;
     uint quad_mask = 0u;

@@ -12,8 +12,8 @@
 
 namespace {
 
-constexpr uint32_t width = vga3::max_width;
-constexpr uint32_t height = vga3::max_height;
+constexpr uint32_t width = vga3::legacy_width;
+constexpr uint32_t height = vga3::legacy_height;
 constexpr uint32_t cell_count = width * height;
 using Cells = std::vector<vga3::Cell>;
 using Bytes = std::vector<uint8_t>;
@@ -160,18 +160,19 @@ Bytes read_block(const uint8_t*& pos, const uint8_t* limit, size_t expected)
     return bytes;
 }
 
-Bytes decode_primary(const uint8_t* pos, const uint8_t* limit, bool zigzag)
+Bytes decode_primary(const uint8_t* pos, const uint8_t* limit, bool zigzag,
+                     uint32_t gw = width, uint32_t gh = height)
 {
     Bytes output;
-    output.reserve(cell_count * 6);
-    for (uint32_t y = 0; y < height; y += vga3::strip_rows)
+    output.reserve(gw * gh * 6);
+    for (uint32_t y = 0; y < gh; y += vga3::strip_rows)
     {
-        const uint32_t count = width * std::min(vga3::strip_rows, height - y);
+        const uint32_t count = gw * std::min(vga3::strip_rows, gh - y);
         const Bytes planes = read_block(pos, limit, count * 6);
         std::array<uint16_t, 3> previous{};
         for (uint32_t i = 0; i < count; ++i)
         {
-            if (i % width == 0)
+            if (i % gw == 0)
                 previous.fill(0);
             for (uint32_t c = 0; c < previous.size(); ++c)
             {
@@ -273,7 +274,7 @@ void test_ui(const Cells& cells, const Bytes& v3, vga3::Payload prefix, bool noi
         for (unsigned y = 0; y < height; y += vga3::strip_rows)
             append_raw(width * std::min(vga3::strip_rows, height-y) * 6);
         vga3::store_be32(full.data()+4, uint32_t(full.size()-start));
-        append_raw(vga3::sparse_limit * 9);
+        append_raw(vga3::legacy_sparse_limit * 9);
         require(source == wire.data()+prefix.bytes, "VGA4 exact sparse extent");
         full.insert(full.end(), source, end);
         require(full.size() == vga3::max_payload &&
@@ -304,7 +305,7 @@ void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path*
     Bytes wire(vga3::max_payload + 1, 0x96u);
     const auto payload = vga3::encode_vga3_payload(cells.data(), width, height, wire.data(),
                                                   wire.size() - 1, workspace);
-    const uint16_t wanted_count = uint16_t(std::min(qualifying, vga3::sparse_limit));
+    const uint16_t wanted_count = uint16_t(std::min(qualifying, vga3::legacy_sparse_limit));
     require(payload.bytes && wire.back() == 0x96u && payload.flags == (wanted_count ? 0x0c : 0x04),
             "VGA3 output size / flags / capacity");
     require(get_be16(wire.data()) == (wanted_count ? 7 : 3) &&
@@ -366,8 +367,106 @@ void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path*
         write_bytes(*directory / "vga3-sparse.bin", sparse_reference.data(), sparse_reference.size());
     }
     test_ui(cells, wire, payload, false, directory);
-    if (qualifying > vga3::sparse_limit)
+    if (qualifying > vga3::legacy_sparse_limit)
         test_ui(cells, wire, payload, true, nullptr);
+}
+
+void test_vga5(uint32_t hits, bool ui, const std::filesystem::path* directory = nullptr)
+{
+    constexpr uint32_t gw = 640, gh = 360;
+    static_assert(vga3::max_width == gw && vga3::max_height == gh && vga3::v5_sparse_limit == 12288);
+    Cells cells(gw * gh);
+    for (uint32_t i = 0; i < cells.size(); ++i)
+    {
+        const uint32_t x = i % gw, y = i / gw;
+        // Known 40x40 tile means, including saturation and both w1 status bits.
+        const uint32_t luma = 16383u - (y / 40 * 16 + x / 40) * 113u;
+        cells[i] = {uint16_t(x * 23 - y) | (uint32_t(uint16_t(y * 31 - x)) << 16),
+                    uint16_t(i * 17) | (luma << 16) | ((i & 3u) << 30), 0, 0xffff0123u};
+    }
+    // A zero mask is valid. Only the full 0xffff high word means no entry.
+    const auto index_of = [](uint32_t ordinal) { return ordinal ? 199999u + ordinal : 0u; };
+    for (uint32_t i = 0; i < hits; ++i)
+    {
+        auto& cell = cells.at(index_of(i));
+        const uint32_t mask = !i ? 0u : i <= 16 ? 1u << (i - 1) : 0xa55au;
+        cell.w2 = uint16_t(71 - int(i)) | (uint32_t(uint16_t(int(i) - 320)) << 16);
+        cell.w3 = uint16_t(i * 9) | (mask << 16);
+    }
+
+    vga3::Workspace workspace{};
+    UiWords words(vga3::ui_raw_bytes / 4, 0x1be4e41bu);
+    words.front() = 0x80000002u;
+    words.back() = 0xc0000000u;
+    Bytes wire(vga3::max_vga5_payload + 1, 0x96);
+    require(!vga3::encode_primary_strips<false>(cells.data(), gw, gh, wire.data(), wire.size(), workspace) &&
+            !vga3::encode_vga3_payload(cells.data(), gw, gh, wire.data(), wire.size(), workspace).bytes &&
+            !vga3::encode_vga4_payload(cells.data(), gw, gh, wire.data(), wire.size(), workspace, nullptr).bytes,
+            "legacy encoders reject enlarged grid");
+    const auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(), wire.size()-1,
+                                                   workspace, ui ? words.data() : nullptr);
+    const uint32_t count = std::min(hits, 12288u);
+    const bool truncated = hits > 12288;
+    require(payload.bytes && payload.bytes <= vga3::max_vga5_payload && wire.back() == 0x96 &&
+            payload.flags == (0x24u | (count ? 8u : 0u) | (ui ? 16u : 0u) | (truncated ? 64u : 0u)) &&
+            get_be16(wire.data()) == (0x13u | (count ? 4u : 0u) | (ui ? 8u : 0u) | (truncated ? 32u : 0u)) &&
+            get_be16(wire.data()+2) == count, "VGA5 sizes, sparse flags and truncation boundary");
+    const uint8_t* fp = wire.data()+8;
+    for (unsigned i = 0; i < 144; ++i)
+        require(fp[i] == uint8_t(std::lround((16383u - i*113u) * 255.0 / 16383.0)), "VGA5 bright luma mean");
+    const auto* primary = fp + 144;
+    const auto* end = wire.data() + payload.bytes;
+    require(get_be32(wire.data()+4) <= size_t(end-primary), "VGA5 primary length");
+    const auto* pos = primary + get_be32(wire.data()+4);
+    const auto raw = expected_primary(cells);
+    require(decode_primary(primary, pos, true, gw, gh) == raw, "VGA5 lossless 12-strip primary");
+    Bytes reference;
+    uint32_t max_delta = 0, seen_bits = 0;
+    if (count)
+    {
+        const auto planes = read_block(pos, end, count * 11);
+        uint32_t index = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto word = [&](unsigned plane) {
+                return uint32_t(planes[plane * count + i]) | (uint32_t(planes[(plane + 1) * count + i]) << 8);
+            };
+            const uint32_t delta = word(0) | (uint32_t(planes[2 * count + i]) << 16);
+            max_delta = std::max(max_delta, delta);
+            index += delta;
+            const uint32_t selected = ((i+1) * hits + count-1) / count - 1;
+            require((!i || delta) && index == index_of(selected), "VGA5 24-bit sorted sparse index");
+            const auto& cell = cells.at(index);
+            require((word(3) | (word(5) << 16)) == cell.w2 && (word(7) | (word(9) << 16)) == cell.w3 &&
+                    word(9) != 0xffffu, "VGA5 exact signed motion, depth and mask16");
+            seen_bits |= word(9);
+            for (const auto value : {index, cell.w2, cell.w3})
+            {
+                append16(reference, uint16_t(value));
+                append16(reference, uint16_t(value >> 16));
+            }
+        }
+        require(max_delta == 200000 && seen_bits == 0xffffu, "VGA5 wide delta and all mask bits");
+    }
+    if (ui)
+    {
+        require(end-pos >= 16 && get_be16(pos) == 960 && get_be16(pos+2) == 540 && get_be16(pos+4) == 2 &&
+                get_be16(pos+6) == 0, "VGA5 UI header");
+        pos += 8;
+        const auto unpacked = read_block(pos, end, 129600);
+        require(!std::memcmp(unpacked.data(), words.data(), unpacked.size()), "VGA5 exact UI bytes");
+        if (directory)
+        {
+            write_bytes(*directory / "vga5-payload.bin", wire.data(), payload.bytes);
+            write_bytes(*directory / "vga5-primary.bin", raw.data(), raw.size());
+            write_bytes(*directory / "vga5-fingerprint.bin", fp, 144);
+            write_bytes(*directory / "vga5-sparse.bin", reference.data(), reference.size());
+            write_bytes(*directory / "vga5-ui.bin", unpacked.data(), unpacked.size());
+        }
+    }
+    require(pos == end, "VGA5 exact payload length");
+    std::printf("VGA5 grid=%ux%u hits=%u sparse=%u truncated=%d maxDelta=%u bits=%04x ui=%d payload=%zu exact\n",
+                gw, gh, hits, count, truncated, max_delta, seen_bits, ui, payload.bytes);
 }
 
 void benchmark(const char* name, const Cells& cells)
@@ -411,6 +510,10 @@ int main(int argc, char** argv)
             test_payload(projection, count, nullptr);
         const std::filesystem::path directory = argc > 1 ? argv[1] : "";
         test_payload(projection, 7000, argc > 1 ? &directory : nullptr);
+        test_vga5(0, false);
+        test_vga5(17, true, argc > 1 ? &directory : nullptr);
+        test_vga5(12288, false);
+        test_vga5(12289, true);
         for (int i = 2; i < argc; ++i)
         {
             const std::filesystem::path capture = argv[i];

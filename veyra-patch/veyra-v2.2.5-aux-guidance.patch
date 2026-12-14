@@ -456,10 +456,10 @@ index 0000000..14d7592
 +} // namespace veyra::pipeline::aux
 diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
 new file mode 100644
-index 0000000..f2ca3cf
+index 0000000..c3694de
 --- /dev/null
 +++ b/include/veyra/pipeline/AuxGuidance.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,150 @@
 +#pragma once
 +// External motion and depth, synchronized to captured pictures.
 +#include <cstddef>
@@ -482,6 +482,12 @@ index 0000000..f2ca3cf
 +constexpr uint32_t FLAG_MV_INVALID = 0x02u;
 +constexpr uint32_t FLAG_HAS_LUMA_FP = 0x04u;
 +constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
++constexpr uint32_t FLAG_HAS_UI_MASK = 0x10u;
++constexpr unsigned uiWidth = 960, uiHeight = 540, uiBpp = 2;
++constexpr unsigned uiRawBytes = uiWidth * uiHeight * uiBpp / 8;
++constexpr unsigned uiWords = uiRawBytes / sizeof(uint32_t);
++using UiMask = std::array<uint32_t, uiWords>;
++static_assert(sizeof(UiMask) == 129600 && uiWords == 32400);
 +constexpr unsigned lumaFpW = 16, lumaFpH = 9, maxSparse = 4096;
 +using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
 +
@@ -606,10 +612,10 @@ index 0000000..f2ca3cf
 +} // namespace veyra::pipeline::aux
 diff --git a/include/veyra/pipeline/AuxUdpReceiver.h b/include/veyra/pipeline/AuxUdpReceiver.h
 new file mode 100644
-index 0000000..8eb5f86
+index 0000000..b6a0beb
 --- /dev/null
 +++ b/include/veyra/pipeline/AuxUdpReceiver.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,46 @@
 +#pragma once
 +
 +#include "veyra/pipeline/AuxGuidance.h"
@@ -620,7 +626,7 @@ index 0000000..8eb5f86
 +namespace veyra::pipeline::aux {
 +
 +// One receiver per configured IPv4 endpoint tuple. Input attaches during graph
-+// initialization, and the render thread uses only snapshot() and copy().
++// initialization. Every data copy is checked against the selected snapshot.
 +class AuxUdpReceiver {
 +public:
 +    struct Stats {
@@ -634,6 +640,7 @@ index 0000000..8eb5f86
 +        uint64_t sequence = 0;
 +        LumaFingerprint lumaFp{};
 +        unsigned sparseCount = 0;
++        bool hasUiMask = false;
 +        explicit operator bool() const { return sequence != 0; }
 +    };
 +
@@ -646,6 +653,7 @@ index 0000000..8eb5f86
 +    Snapshot snapshot(unsigned slot) const;
 +    bool copy(unsigned slot, const Snapshot& snapshot, std::span<uint8_t> cells) const;
 +    bool copySparse(unsigned slot, const Snapshot& snapshot, std::span<SparseBgCell> cells) const;
++    bool copyUiMask(unsigned slot, const Snapshot& snapshot, std::span<uint32_t> words) const;
 +
 +private:
 +    AuxUdpReceiver();
@@ -2106,27 +2114,58 @@ index 0000000..79c8fff
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
 new file mode 100644
-index 0000000..609566d
+index 0000000..8df4b8f
 --- /dev/null
 +++ b/src/pipeline/AuxFuse.h
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,415 @@
 +#pragma once
 +
 +namespace veyra::pipeline::aux {
 +
-+// All motion is current-to-previous in working pixels. Depth stays in the
-+// source's reversed-infinite domain until the final write.
-+inline constexpr char fuseShader[] = R"hlsl(
++// Common to unpack, fuse and clean. A colourless FG call uses unpack, while
++// the NR pass normally runs fuse without an RGB pair.
++inline constexpr char auxShaderCommon[] = R"hlsl(
 +cbuffer Params : register(b0) {
 +    uint workW, workH, gridW, gridH, renderW, renderH;
 +    float sourceNear;
 +    uint useFlow, resetHud, hasColor;
-+    uint sparseCount;
++    uint sparseCount, uiHistory;
 +    float4 camRow0, camRow1, camRow2;
 +    float2 camScale;
 +    uint useCamCandidate;
 +    float camPad;
++    uint uiW, uiH, uiFlags, hasUiMask;
 +};
++ByteAddressBuffer uiMask : register(t6);
++RWTexture2D<float> hudHistory : register(u2);
++
++bool nativeUiAt(uint2 p) {
++    bool nativeUi = false;
++    [branch] if (hasUiMask != 0 && uiW > 0 && uiH > 0) {
++        uint2 u = min(uint2((float2(p) + 0.5) * float2(uiW, uiH) / float2(workW, workH)),
++                      uint2(uiW, uiH) - 1u);
++        uint wordIndex = u.y * ((uiW + 15u) >> 4u) + (u.x >> 4u);
++        uint uiClass = (uiMask.Load(wordIndex * 4u) >> ((u.x & 15u) * 2u)) & 3u;
++        nativeUi = uiClass >= 2u;
++    }
++    return nativeUi;
++}
++
++// No RGB vote is possible here. Only carry a native lock across a dropout.
++bool colorlessHud(uint2 p, float2 mv, bool nativeUi) {
++    float age = 0;
++    [branch] if (uiHistory != 0) {
++        age = resetHud != 0 ? 0.0 : hudHistory[p];
++        age = nativeUi ? 0.625 : saturate(age - (dot(mv,mv) >= 0.25 * 0.25 ? 0.016 : 0.0));
++        hudHistory[p] = age;
++    }
++    return age > 0.5;
++}
++)hlsl";
++
++// All motion is current-to-previous in working pixels. Depth stays in the
++// source's reversed-infinite domain until the final write.
++inline constexpr char fuseShader[] = R"hlsl(
 +ByteAddressBuffer cells : register(t0);
 +Texture2D<float4> currentColor : register(t1);
 +Texture2D<float4> previousColor : register(t2);
@@ -2135,7 +2174,6 @@ index 0000000..609566d
 +ByteAddressBuffer sparseBg : register(t5);
 +RWTexture2D<float2> motion : register(u0);
 +RWTexture2D<float> depth : register(u1);
-+RWTexture2D<float> hudHistory : register(u2);
 +SamplerState linearClamp : register(s0);
 +
 +float3 cell(int2 grid) {
@@ -2398,10 +2436,16 @@ index 0000000..609566d
 +    }
 +#endif
 +
-+    // Either motion can follow the moving background at a stationary rim.
-+    // Accumulate HUD evidence only when both warps contradict the pixel.
++    const bool nativeUi = nativeUiAt(p);
 +    bool hud = false;
-+    if (hasColor != 0) {
++    if (hasColor == 0) {
++        hud = colorlessHud(p, geometric.xy, nativeUi);
++    } else if (nativeUi) {
++        hudHistory[p] = 0.625;
++        hud = true;
++    } else {
++        // Either motion can follow the moving background at a stationary rim.
++        // Accumulate HUD evidence only when both warps contradict the pixel.
 +        const float selectedSq = dot(selected.xy, selected.xy);
 +        const float geometricSq = dot(geometric.xy, geometric.xy);
 +        bool contradiction = false;
@@ -2433,7 +2477,6 @@ index 0000000..609566d
 +
 +// FG only. The inputs already contain half-precision motion and normal-Z depth.
 +inline constexpr char cleanShader[] = R"hlsl(
-+cbuffer Params : register(b0) { uint workW, workH; };
 +Texture2D<float2> rawMotion : register(t1);
 +Texture2D<float> rawDepth : register(t2);
 +RWTexture2D<float2> motion : register(u0);
@@ -2479,7 +2522,11 @@ index 0000000..609566d
 +void main(uint3 thread : SV_DispatchThreadID) {
 +    if (thread.x >= workW || thread.y >= workH) return;
 +    float3 result = pairAt(thread.xy);
-+    cleanPair(thread.xy, result);
++    // At small extents a confirmed glyph may cover just one output pixel.
++    // Keep its pair even during the short dropout grace period.
++    bool locked = false;
++    [branch] if (uiHistory != 0 && all(result == 0.0)) locked = hudHistory[thread.xy] > 0.5;
++    if (!locked) cleanPair(thread.xy, result);
 +    motion[thread.xy] = result.xy;
 +    depth[thread.xy] = result.z;
 +}
@@ -2488,10 +2535,10 @@ index 0000000..609566d
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
 new file mode 100644
-index 0000000..f885d8c
+index 0000000..f12fb00
 --- /dev/null
 +++ b/src/pipeline/AuxGuidance.cpp
-@@ -0,0 +1,1448 @@
+@@ -0,0 +1,1488 @@
 +#include "veyra/pipeline/AuxGuidance.h"
 +#include "veyra/pipeline/AuxUdpReceiver.h"
 +#include "veyra/Log.h"
@@ -2696,7 +2743,7 @@ index 0000000..f885d8c
 +
 +bool validEntry(const Entry& e, uint64_t now, bool embedded = false) {
 +    const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
-+        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
++        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK : 0);
 +    return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
 +        e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
 +        !(e.flags & ~allowedFlags) && !e.reserved &&
@@ -2836,7 +2883,8 @@ index 0000000..f885d8c
 +                if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
 +                    mismatch = e;
 +            }
-+            if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
++            if (!c.fresh || (snapshot.sequence == c.udpSnapshot.sequence &&
++                             std::memcmp(&c.entry, &e, sizeof(e)) == 0)) continue;
 +            if (udp) {
 +                if (!udp->copy(i, snapshot, {c.payload,e.bytes})) {
 +                    c.fresh = false;
@@ -3292,9 +3340,6 @@ index 0000000..f885d8c
 +// Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
 +// Convert geometry to FSR's existing normal-Z 0.1..1000 metre projection.
 +constexpr char unpack[] = R"(
-+cbuffer Params : register(b0) {
-+    uint workW, workH, gridW, gridH, renderW, renderH; float sourceNear;
-+};
 +ByteAddressBuffer cells : register(t0);
 +RWTexture2D<float2> motion : register(u0);
 +RWTexture2D<float>  depth  : register(u1);
@@ -3307,11 +3352,13 @@ index 0000000..f885d8c
 +    uint xy = (index&1) ? ((words.x>>16) | (words.y<<16)) : words.x;
 +    uint z = (index&1) ? (words.y>>16) : (words.y&65535u);
 +    int2 pixels = int2(asint(xy<<16)>>16, asint(xy)>>16);
-+    motion[p.xy] = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
++    float2 mv = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
++    bool hud = colorlessHud(p.xy, mv, nativeUiAt(p.xy));
++    motion[p.xy] = hud ? float2(0,0) : mv;
 +#if AUX_NR
-+    depth[p.xy] = z/65535.0;
++    depth[p.xy] = hud ? 1.0 : z/65535.0;
 +#else
-+    depth[p.xy] = saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
++    depth[p.xy] = hud ? 0.0 : saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
 +#endif
 +})";
 +
@@ -3402,17 +3449,20 @@ index 0000000..f885d8c
 +    uint32_t w, h, gw, gh, rw, rh;
 +    float nearM;
 +    uint32_t flow, resetHud, hasColor;
-+    uint32_t sparseCount = 0, padding = 0;
++    uint32_t sparseCount = 0, uiHistory = 0;
 +    float camRows[3][4]{};
 +    float camScale[2]{};
 +    uint32_t useCamCandidate = 0;
 +    float camPad = 0;
++    uint32_t uiW = 0, uiH = 0, uiFlags = 0, hasUiMask = 0;
 +};
 +static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
++static_assert(offsetof(AuxDispatchParams,uiHistory) == 44);
 +static_assert(offsetof(AuxDispatchParams,camRows) == 48);
 +static_assert(offsetof(AuxDispatchParams,camScale) == 96);
 +static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
-+static_assert(sizeof(AuxDispatchParams) == 112);
++static_assert(offsetof(AuxDispatchParams,uiW) == 112 && offsetof(AuxDispatchParams,hasUiMask) == 124);
++static_assert(sizeof(AuxDispatchParams) == 128);
 +
 +struct Input::Impl {
 +    explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
@@ -3425,7 +3475,7 @@ index 0000000..f885d8c
 +    ULONGLONG retryAt = 0;
 +    struct Outputs {
 +        unsigned width = 0, height = 0, descriptorBase = 0;
-+        bool ready = false, hudReset = true;
++        bool ready = false, hudReset = true, uiHistory = false;
 +        ComPtr<ID3D12PipelineState> unpack, fuse, clean;
 +        ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
 +    } fg, nr;
@@ -3437,6 +3487,8 @@ index 0000000..f885d8c
 +    static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
 +    static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
 +    static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
++    static constexpr size_t uiOffset = (sparseUploadBytes + 15) & ~size_t{15};
++    static_assert(uiOffset % 16 == 0);
 +    static_assert(sparseIndexOffset % 16 == 0 && sparseEntryOffset % 16 == 0);
 +    static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,quadMask) == 10);
 +    Marker last{};
@@ -3466,6 +3518,7 @@ index 0000000..f885d8c
 +    uint8_t* mapped[2]{};
 +    unsigned sparseCounts[2]{};
 +    bool sparseEnabled = false;
++    bool uiEnabled = false, uiValid[2]{};
 +    // These bits belong to the next graph submission for this upload parity.
 +    // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
 +    bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -3525,6 +3578,7 @@ index 0000000..f885d8c
 +    void invalidateOutputs() {
 +        fg.ready = nr.ready = false;
 +        fg.hudReset = nr.hudReset = true;
++        fg.uiHistory = nr.uiHistory = false;
 +        clearCameraMotion();
 +    }
 +
@@ -3610,10 +3664,13 @@ index 0000000..f885d8c
 +    wchar_t sparseSetting[2]{};
 +    p.sparseEnabled = p.udp && p.configured != Mode::Raw &&
 +        (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
++    wchar_t uiSetting[2]{};
++    p.uiEnabled = p.udp && (GetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",uiSetting,2) != 1 || uiSetting[0] != L'0');
 +    p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 +    D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
 +    D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
-+    D3D12_ROOT_PARAMETER params[6]{};
++    // 32 constants, four root SRVs and two tables = 42 DWORDs.
++    D3D12_ROOT_PARAMETER params[7]{};
 +    params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 +    params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
 +    params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -3626,6 +3683,8 @@ index 0000000..f885d8c
 +    params[4].Descriptor={4,0};
 +    params[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
 +    params[5].Descriptor={5,0};
++    params[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    params[6].Descriptor={6,0};
 +    D3D12_STATIC_SAMPLER_DESC sampler{};
 +    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 +    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -3640,7 +3699,9 @@ index 0000000..f885d8c
 +                             ComPtr<ID3D12PipelineState>& pso) {
 +        ComPtr<ID3DBlob> shader, errors;
 +        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {nullptr,nullptr}};
-+        if (FAILED(D3DCompile(text, bytes, name, defines, nullptr, "main", "cs_5_1",
++        std::string source(auxShaderCommon);
++        source.append(text,bytes);
++        if (FAILED(D3DCompile(source.data(), source.size(), name, defines, nullptr, "main", "cs_5_1",
 +                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors))) {
 +            if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
 +            return false;
@@ -3680,7 +3741,14 @@ index 0000000..f885d8c
 +        if (!compile(unpack,sizeof(unpack)-1,reversed ? "AuxUnpackNr" : "AuxUnpack",reversed,out.unpack) ||
 +            !texture(DXGI_FORMAT_R16G16_FLOAT,out.motion,D3D12_RESOURCE_STATE_COMMON) ||
 +            !texture(DXGI_FORMAT_R32_FLOAT,out.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
-+        if (p.configured == Mode::Raw) return true;
++        if (p.configured == Mode::Raw) {
++            if (p.uiEnabled) return texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            D3D12_UNORDERED_ACCESS_VIEW_DESC nullHud{};
++            nullHud.Format = DXGI_FORMAT_R32_FLOAT;
++            nullHud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++            device->CreateUnorderedAccessView(nullptr,nullptr,&nullHud,handle);
++            return true;
++        }
 +        if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
 +            !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
 +        if (reversed) return true;
@@ -3696,7 +3764,7 @@ index 0000000..f885d8c
 +    if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
 +    heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
 +    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-+    desc.Width=p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
++    desc.Width=p.uiEnabled ? Impl::uiOffset + uiRawBytes : p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
 +    desc.Height=1;
 +    desc.DepthOrArraySize=desc.MipLevels=1; desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 +    const D3D12_RANGE noRead{0,0};
@@ -3712,6 +3780,7 @@ index 0000000..f885d8c
 +    auto& p = *p_;
 +    // The next FG record can only expose a solution for this fresh upload.
 +    p.clearCameraMotion();
++    p.uiValid[0] = p.uiValid[1] = false;
 +    const Marker previous = p.last;
 +    p.last = current;
 +    if (reset || (current && current.stream != p.meta.stream)) {
@@ -3726,11 +3795,18 @@ index 0000000..f885d8c
 +    // If a discarded list never reached submitted(), its outputs are not ready.
 +    p.fgRecorded[parity] = p.nrRecorded[parity] = false;
 +    const auto now = qpcUs();
-+    const auto stageSparse = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
-+        if (!p.sparseEnabled || !selection.mvValid || !snapshot.sparseCount || snapshot.sparseCount > maxSparse) return;
-+        auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
++    const auto stageLayers = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
++        if (!snapshot || !selection.mvValid) return;
 +        const auto index = snapshot.entry.frame % slots;
-+        if (p.udp->copySparse(index, snapshot, cells)) p.stageSparse(parity, cells);
++        if (p.uiEnabled && snapshot.hasUiMask) {
++            // A failed sequence check leaves any copied bytes inaccessible to the GPU.
++            auto* words = reinterpret_cast<uint32_t*>(p.mapped[parity] + Impl::uiOffset);
++            p.uiValid[parity] = p.udp->copyUiMask(index,snapshot,{words,uiWords});
++        }
++        if (p.sparseEnabled && snapshot.sparseCount && snapshot.sparseCount <= maxSparse) {
++            auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
++            if (p.udp->copySparse(index,snapshot,cells)) p.stageSparse(parity,cells);
++        }
 +    };
 +    if (current || !thumbnail || !thumbnail->valid) {
 +        if (current && p.sync.previous.valid) {
@@ -3771,7 +3847,7 @@ index 0000000..f885d8c
 +                }
 +                const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
 +                result = p.stage(e, payload, parity, bad);
-+                stageSparse(udpSnapshot, result);
++                stageLayers(udpSnapshot, result);
 +                if (!p.udp && estimateFgCameraMotion && result.mvValid)
 +                    std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
 +            }
@@ -3815,7 +3891,7 @@ index 0000000..f885d8c
 +
 +    auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
 +    if (p.sync.depthOnly) result.mvValid = false;
-+    stageSparse(candidate->udpSnapshot, result);
++    if (p.sync.stats.state != SyncState::Search) stageLayers(candidate->udpSnapshot, result);
 +    if (!result.mvValid) ++p.sync.stats.mvFallback;
 +    if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
 +        !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
@@ -3849,8 +3925,17 @@ index 0000000..f885d8c
 +    list->SetDescriptorHeaps(1,heaps);
 +    list->SetComputeRootSignature(root.Get());
 +    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
++    // Fallback suppresses the current mask. Only invalidateOutputs resets history.
++    out.uiHistory |= uiValid[parity];
 +    AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
 +                        active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
++    c.uiHistory = out.uiHistory;
++    if (uiValid[parity]) {
++        c.uiW = uiWidth;
++        c.uiH = uiHeight;
++        c.uiFlags = meta.reserved;
++        c.hasUiMask = 1;
++    }
 +    if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
 +    if (active != Mode::Raw && hasColor && camera && camera->valid) {
 +        for (unsigned row = 0; row < 3; ++row) {
@@ -3864,6 +3949,7 @@ index 0000000..f885d8c
 +    list->SetComputeRoot32BitConstants(0,sizeof(c)/sizeof(uint32_t),&c,0);
 +    const auto uploadAddress = upload[parity]->GetGPUVirtualAddress();
 +    list->SetComputeRootShaderResourceView(1,uploadAddress);
++    list->SetComputeRootShaderResourceView(6,uploadAddress + (c.hasUiMask ? uiOffset : 0));
 +    if (active != Mode::Raw) {
 +        list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
 +        list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
@@ -3878,24 +3964,25 @@ index 0000000..f885d8c
 +        const unsigned base = out.descriptorBase + 3 + 3*parity;
 +        writeSrvs(base,inputs.current,inputs.previous,inputs.flow);
 +        list->SetComputeRootDescriptorTable(3,gpu(base));
-+        out.hudReset = !hasColor;
++        out.hudReset = !hasColor && !out.uiHistory;
 +    }
++    if (out.uiHistory) out.hudReset = false;
 +    list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
++    D3D12_RESOURCE_BARRIER hudBarrier{};
++    hudBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++    hudBarrier.UAV.pResource = out.hud.Get();
 +    if (clean) {
 +        const D3D12_RESOURCE_BARRIER between[] = {
-+            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv)};
-+        list->ResourceBarrier(2,between);
++            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv), hudBarrier};
++        list->ResourceBarrier(out.uiHistory ? 3 : 2,between);
 +        list->SetPipelineState(out.clean.Get());
 +        list->SetComputeRootDescriptorTable(2,gpu(out.descriptorBase));
 +        list->SetComputeRootDescriptorTable(3,gpu(rawSrvs));
 +        list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
 +    }
-+    D3D12_RESOURCE_BARRIER after[] = {change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
-+        change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON), {}};
-+    after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-+    after[2].UAV.pResource = out.hud.Get();
-+    // This UAV is private to AuxFuse and stays in UAV state between passes.
-+    list->ResourceBarrier(active == Mode::Raw || !hasColor ? 2 : 3, after);
++    const D3D12_RESOURCE_BARRIER after[] = {change(mv,uav,D3D12_RESOURCE_STATE_COMMON),
++        change(z,uav,D3D12_RESOURCE_STATE_COMMON), hudBarrier};
++    list->ResourceBarrier(out.uiHistory || (active != Mode::Raw && hasColor) ? 3 : 2, after);
 +}
 +
 +Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs) {
@@ -4039,10 +4126,10 @@ index 0000000..c42ffc1
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxUdpReceiver.cpp b/src/pipeline/AuxUdpReceiver.cpp
 new file mode 100644
-index 0000000..7c68a29
+index 0000000..455f540
 --- /dev/null
 +++ b/src/pipeline/AuxUdpReceiver.cpp
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,569 @@
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
 +
@@ -4069,8 +4156,10 @@ index 0000000..7c68a29
 +namespace {
 +
 +constexpr unsigned metaBytes = 52, headerBytes = 60, chunkBytes = 1140;
-+constexpr unsigned maxWireBytes = Vga2Decoder::maxVga3Bytes(maxGridW, maxGridH, FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG);
-+constexpr unsigned maxFragments = (maxWireBytes + chunkBytes - 1) / chunkBytes;
++constexpr unsigned maxWireBytes = 540000, maxFragments = 480;
++static_assert(Vga2Decoder::maxVga4Bytes(maxGridW, maxGridH,
++    FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK) <= maxWireBytes);
++static_assert(maxFragments * chunkBytes >= maxWireBytes);
 +constexpr uint64_t assemblyUs = 50'000, retiredUs = 250'000, statsUs = 10'000'000;
 +constexpr int receiveBufferBytes = 4 * 1024 * 1024;
 +
@@ -4133,7 +4222,8 @@ index 0000000..7c68a29
 +    if (be16(p + 6) != headerBytes ||
 +        !((version == 1 && std::memcmp(p, "VGA1", 4) == 0) ||
 +          (version == 2 && std::memcmp(p, "VGA2", 4) == 0) ||
-+          (version == 3 && std::memcmp(p, "VGA3", 4) == 0))) return false;
++          (version == 3 && std::memcmp(p, "VGA3", 4) == 0) ||
++          (version == 4 && std::memcmp(p, "VGA4", 4) == 0))) return false;
 +
 +    e = {{'V','G','M','2'}, be32(p + 8), be32(p + 12), be32(p + 16),
 +         (uint64_t(be32(p + 20)) << 32) | be32(p + 24),
@@ -4143,7 +4233,8 @@ index 0000000..7c68a29
 +         0, p[5], 0, 0};
 +    wireBytes = be32(p + 48);
 +    const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
-+        (version == 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
++        (version >= 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0) |
++        (version == 4 ? FLAG_HAS_UI_MASK : 0);
 +    if (!e.stream || !e.frame || e.previous != e.frame - 1 || !e.sourceUs ||
 +        (e.flags & ~allowedFlags) ||
 +        !e.gridW || e.gridW > std::min<unsigned>(e.renderW, maxGridW) ||
@@ -4155,7 +4246,9 @@ index 0000000..7c68a29
 +    e.bytes = unsigned(e.gridW) * e.gridH * 6;
 +    if (version == 1) return wireBytes == e.bytes;
 +    if (version == 2) return wireBytes && wireBytes <= Vga2Decoder::maxPrimaryBytes(e.gridW, e.gridH);
-+    return wireBytes >= vga3HeaderBytes && wireBytes <= Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
++    const auto limit = version == 4 ? Vga2Decoder::maxVga4Bytes(e.gridW, e.gridH, e.flags) :
++                                     Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
++    return wireBytes >= vga3HeaderBytes && wireBytes <= limit;
 +}
 +
 +uint64_t frameKey(const Entry& e) {
@@ -4189,6 +4282,8 @@ index 0000000..7c68a29
 +    std::array<std::atomic<uint64_t>, FingerprintWords{}.size()> fingerprint{};
 +    std::array<std::atomic<uint64_t>, maxSparse * sizeof(SparseBgCell) / sizeof(uint64_t)> sparse{};
 +    std::atomic<unsigned> sparseCount{0};
++    std::array<std::atomic<uint64_t>, uiRawBytes / sizeof(uint64_t)> uiMask{};
++    std::atomic<bool> hasUiMask{false};
 +    uint32_t stream = 0, frame = 0; // only the producer checks publish order
 +
 +    bool unchanged(uint64_t before) const {
@@ -4343,7 +4438,8 @@ index 0000000..7c68a29
 +        auto& slot = ring[entry.frame % slots];
 +        if (slot.stream == entry.stream && entry.frame <= slot.frame) return;
 +        if ((version == 2 && !decoder.prepare(wire, entry.gridW, entry.gridH)) ||
-+            (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags))) {
++            (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags)) ||
++            (version == 4 && !decoder.prepareVga4(wire, entry.gridW, entry.gridH, entry.flags, version))) {
 +            decodeErrors.fetch_add(1, std::memory_order_relaxed);
 +            return;
 +        }
@@ -4361,6 +4457,14 @@ index 0000000..7c68a29
 +                slot.sparseCount.store(unsigned(sparse.size()), std::memory_order_relaxed);
 +            }
 +        }
++        // A reused slot may still hold an old mask. Publish availability on
++        // every frame, including all legacy and mask-less packets.
++        const bool hasUiMask = (entry.flags & FLAG_HAS_UI_MASK) != 0;
++        if (hasUiMask) {
++            storeWords(slot.uiMask, decoder.uiMask());
++            entry.reserved = decoder.uiFlags();
++        }
++        slot.hasUiMask.store(hasUiMask, std::memory_order_relaxed);
 +        entry.receivedUs = qpcUs();
 +        const auto header = std::bit_cast<EntryWords>(entry);
 +        for (size_t i = 0; i < header.size(); ++i)
@@ -4562,6 +4666,7 @@ index 0000000..7c68a29
 +    if (result.entry.flags & FLAG_HAS_LUMA_FP) loadWords(slot.fingerprint, result.lumaFp);
 +    if (result.entry.flags & FLAG_HAS_SPARSE_BG)
 +        result.sparseCount = slot.sparseCount.load(std::memory_order_relaxed);
++    result.hasUiMask = slot.hasUiMask.load(std::memory_order_relaxed);
 +    return slot.unchanged(sequence) ? result : Snapshot{};
 +}
 +
@@ -4580,6 +4685,16 @@ index 0000000..7c68a29
 +    const auto& slot = impl_->ring[index];
 +    if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
 +    loadWords(slot.sparse, {reinterpret_cast<uint8_t*>(cells.data()), cells.size_bytes()});
++    return slot.unchanged(snapshot.sequence);
++}
++
++bool AuxUdpReceiver::copyUiMask(unsigned index, const Snapshot& snapshot, std::span<uint32_t> words) const {
++    if (index != snapshot.entry.frame % slots || !snapshot || (snapshot.sequence & 1) ||
++        !snapshot.hasUiMask || !(snapshot.entry.flags & FLAG_HAS_UI_MASK) || words.size() != uiWords)
++        return false;
++    const auto& slot = impl_->ring[index];
++    if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
++    loadWords(slot.uiMask, {reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()});
 +    return slot.unchanged(snapshot.sequence);
 +}
 +
@@ -5052,10 +5167,10 @@ index 0000000..f9bf3ef
 +OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 diff --git a/src/pipeline/aux_codec/Vga2Decoder.cpp b/src/pipeline/aux_codec/Vga2Decoder.cpp
 new file mode 100644
-index 0000000..8db5974
+index 0000000..f55ef61
 --- /dev/null
 +++ b/src/pipeline/aux_codec/Vga2Decoder.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,166 @@
 +#include "Vga2Decoder.h"
 +#include "lz4.h"
 +
@@ -5144,13 +5259,40 @@ index 0000000..8db5974
 +}
 +
 +bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
++    return !(flags & FLAG_HAS_UI_MASK) && prepareLayers(wire, width, height, flags) && wire.empty();
++}
++
++bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
++                             unsigned version) {
++    if (version != 4 || !prepareLayers(wire, width, height, flags)) return false;
++    if (!(flags & FLAG_HAS_UI_MASK)) return wire.empty();
++    if (wire.size() < uiHeaderBytes + stripHeader) return false;
++    uiFlags_ = readBe16(wire.data() + 6);
++    if (readBe16(wire.data()) != uiWidth || readBe16(wire.data() + 2) != uiHeight ||
++        readBe16(wire.data() + 4) != uiBpp || uiFlags_ != 0) return false;
++    wire = wire.subspan(uiHeaderBytes);
++    const auto raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
++    wire = wire.subspan(stripHeader);
++    if (raw != uiRawBytes || comp >= raw || wire.size() != (comp ? comp : raw)) return false;
++    // Only the headers are big-endian; packed little-endian UI words pass through unchanged.
++    if (!comp) {
++        std::copy(wire.begin(), wire.end(), uiMask_.begin());
++        return true;
++    }
++    return validLz4Block(wire.data(), comp, raw) &&
++           LZ4_decompress_safe(reinterpret_cast<const char*>(wire.data()), reinterpret_cast<char*>(uiMask_.data()),
++                               int(comp), int(raw)) == int(raw);
++}
++
++bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags) {
 +    if (wire.size() < vga3HeaderBytes) return false;
 +    const unsigned subFlags = readBe16(wire.data());
 +    const unsigned count = readBe16(wire.data() + 2);
 +    const unsigned primaryBytes = readBe32(wire.data() + 4);
 +    const bool hasLuma = (flags & FLAG_HAS_LUMA_FP) != 0;
 +    const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
-+    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u)) ||
++    const bool hasUi = (flags & FLAG_HAS_UI_MASK) != 0;
++    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u)) ||
 +        count > std::min(maxSparse, width * height) || hasSparse != (count != 0)) return false;
 +
 +    wire = wire.subspan(vga3HeaderBytes);
@@ -5162,14 +5304,15 @@ index 0000000..8db5974
 +    if (!prepare(wire.first(primaryBytes), width, height)) return false;
 +    wire = wire.subspan(primaryBytes);
 +    sparseCount_ = 0;
-+    if (!hasSparse) return wire.empty();
++    if (!hasSparse) return true;
 +    if (wire.size() < stripHeader) return false;
 +
 +    const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
 +    wire = wire.subspan(stripHeader);
-+    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) ||
-+        wire.size() != (comp ? comp : raw)) return false;
++    const unsigned stored = comp ? comp : raw;
++    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) || stored > wire.size()) return false;
 +    const auto* planes = wire.data();
++    wire = wire.subspan(stored);
 +    if (comp) {
 +        if (!validLz4Block(planes, comp, raw) ||
 +            LZ4_decompress_safe(reinterpret_cast<const char*>(planes), reinterpret_cast<char*>(sparsePlanes_.data()),
@@ -5196,10 +5339,10 @@ index 0000000..8db5974
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/aux_codec/Vga2Decoder.h b/src/pipeline/aux_codec/Vga2Decoder.h
 new file mode 100644
-index 0000000..f0f591a
+index 0000000..ccf9bb3
 --- /dev/null
 +++ b/src/pipeline/aux_codec/Vga2Decoder.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,88 @@
 +#pragma once
 +
 +// Adapted from ps5-pc-mvfg's pc-bridge/vga2_decode.c (GPL-3.0).
@@ -5211,7 +5354,7 @@ index 0000000..f0f591a
 +
 +namespace veyra::pipeline::aux {
 +
-+constexpr unsigned vga3HeaderBytes = 8, sparseWireCellBytes = 9;
++constexpr unsigned vga3HeaderBytes = 8, sparseWireCellBytes = 9, uiHeaderBytes = 8;
 +constexpr unsigned lz4Bound(unsigned bytes) { return bytes + bytes / 255 + 16; }
 +
 +class Vga2Decoder {
@@ -5223,8 +5366,11 @@ index 0000000..f0f591a
 +    // scratch data is in XOR planes; writeCells reconstructs directly into its sink.
 +    bool prepare(std::span<const uint8_t> wire, unsigned width, unsigned height);
 +    bool prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags);
++    bool prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags, unsigned version);
 +    const LumaFingerprint& fingerprint() const { return fingerprint_; }
 +    std::span<const SparseBgCell> sparse() const { return {sparse_.data(), sparseCount_}; }
++    std::span<const uint8_t> uiMask() const { return uiMask_; }
++    uint16_t uiFlags() const { return uiFlags_; }
 +
 +    static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
 +        return w * h * 6 + ((h + stripRows - 1) / stripRows) * stripHeader;
@@ -5234,6 +5380,10 @@ index 0000000..f0f591a
 +        return vga3HeaderBytes + maxPrimaryBytes(w, h) +
 +            ((flags & FLAG_HAS_LUMA_FP) ? unsigned(LumaFingerprint{}.size()) : 0) +
 +            ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0);
++    }
++    static constexpr unsigned maxVga4Bytes(unsigned w, unsigned h, unsigned flags) {
++        return maxVga3Bytes(w, h, flags) +
++            ((flags & FLAG_HAS_UI_MASK) ? uiHeaderBytes + stripHeader + uiRawBytes : 0u);
 +    }
 +
 +    template<bool ZigZag = false, class StoreCell>
@@ -5266,12 +5416,16 @@ index 0000000..f0f591a
 +    }
 +
 +private:
++    // Consume the common prefix, leaving only the optional VGA4 UI section.
++    bool prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags);
 +    struct Strip { const uint8_t* data; unsigned rows; };
 +    std::array<Strip, maxStrips> strips_;
 +    std::array<uint8_t, maxPayload> planes_;
 +    LumaFingerprint fingerprint_{};
 +    std::array<SparseBgCell, maxSparse> sparse_;
 +    std::array<uint8_t, maxSparse * sparseWireCellBytes> sparsePlanes_;
++    std::array<uint8_t, uiRawBytes> uiMask_;
++    uint16_t uiFlags_ = 0;
 +    unsigned sparseCount_ = 0;
 +    unsigned count_ = 0, width_ = 0;
 +};
@@ -9929,10 +10083,10 @@ index 0000000..43debfd
 +}
 diff --git a/tests/integration/AuxUdpTests.cpp b/tests/integration/AuxUdpTests.cpp
 new file mode 100644
-index 0000000..a1149d8
+index 0000000..7574080
 --- /dev/null
 +++ b/tests/integration/AuxUdpTests.cpp
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,846 @@
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
 +
@@ -10348,6 +10502,131 @@ index 0000000..a1149d8
 +    std::cout << "PASS VGA3 malformed/truncated rejection cases=71\n";
 +}
 +
++void appendUiMask(Bytes& wire, const Bytes& mask, bool compress) {
++    wire[1] |= 8;
++    const size_t header = wire.size();
++    wire.resize(header + 8);
++    putBe(wire, header, uint16_t(960));
++    putBe(wire, header + 2, uint16_t(540));
++    putBe(wire, header + 4, uint16_t(2));
++    putBe(wire, header + 6, uint16_t(0));
++    appendBlock(wire, mask, compress);
++}
++
++void verifyUiMask(const aux::AuxUdpReceiver& receiver, const aux::AuxUdpReceiver::Snapshot& s, const Bytes& mask) {
++    const unsigned slot = s.entry.frame % aux::slots;
++    std::vector<uint32_t> words(aux::uiWords);
++    require(mask.size() == aux::uiRawBytes && s.hasUiMask && (s.entry.flags & aux::FLAG_HAS_UI_MASK) &&
++            !s.entry.reserved && receiver.copyUiMask(slot, s, words) &&
++            !std::memcmp(words.data(), mask.data(), mask.size()), "VGA4 exact UI word parity");
++    require(!receiver.copyUiMask((slot + 1) % aux::slots, s, words) &&
++            !receiver.copyUiMask(slot, s, std::span(words).first(words.size() - 1)), "VGA4 slot and size checks");
++}
++
++void vga4Protocol() {
++    static_assert(sizeof(aux::Entry) == 64 && aux::FLAG_HAS_UI_MASK == 0x10 && aux::uiRawBytes == 129600);
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
++    constexpr uint8_t extras = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_HAS_UI_MASK;
++    Bytes primary(aux::maxPayload), mask(aux::uiRawBytes);
++    aux::LumaFingerprint fp{};
++    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
++    for (size_t i = 0; i < primary.size(); ++i) primary[i] = uint8_t(i * 157 + i / 13);
++    for (size_t i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i);
++    for (unsigned i = 0; i < sparse.size(); ++i)
++        sparse[i] = {i * 11, int16_t(i), int16_t(-int(i)), uint16_t(i * 5), uint8_t(i & 15)};
++    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(0xe4 + i * 73 + i / 11);
++    auto full = makeVga3(primary, w, h, &fp, sparse, false);
++    appendUiMask(full, mask, false);
++    auto packets = makePackets(full, 1, w, h, 4, 11, extras);
++    require(full.size() == 512288 && packets.size() == 450, "VGA4 maximum raw layout");
++    std::reverse(packets.begin(), packets.end());
++    sender.send(packets);
++    verifyVga3(*receiver, 1, primary, &fp, sparse);
++    verifyUiMask(*receiver, received(*receiver, 1), mask);
++    std::cout << "PASS VGA4 raw bytes=" << full.size() << " reverse fragments=" << packets.size()
++              << " UI words=" << aux::uiWords << " Entry=" << sizeof(aux::Entry) << '\n';
++
++    // Use a single datagram for each negative case, so reject counters cannot
++    // be advanced by a trailing fragment from an earlier case.
++    constexpr uint16_t sw = 32, sh = 8;
++    const Bytes cells(sw * sh * 6, 0x55);
++    const auto noMask = makeVga3(cells, sw, sh, nullptr, {});
++    auto compressed = noMask;
++    std::fill(mask.begin(), mask.end(), uint8_t{0});
++    mask.front() = 0xe4; // classes 0,1,2,3, LSB first
++    mask.back() = 0xc0;
++    appendUiMask(compressed, mask, true);
++    const size_t ui = noMask.size();
++    require(compressed.size() < chunkSize && compressed.size() > ui + 19, "VGA4 compressed UI fixture");
++    uint32_t frame = 1;
++    const auto publish = [&](const Bytes& wire, unsigned version, uint8_t flags) {
++        frame += aux::slots;
++        sender.send(makePackets(wire, frame, sw, sh, version, 11, flags));
++        return received(*receiver, frame);
++    };
++    std::vector<uint32_t> words(aux::uiWords);
++    for (unsigned version : {4u, 3u, 2u, 1u}) {
++        const auto s = publish(compressed, 4, aux::FLAG_HAS_UI_MASK);
++        verifyUiMask(*receiver, s, mask);
++        const auto replacement = publish(version >= 3 ? noMask :
++            version == 2 ? packPrimary(cells, sw, sh, true) : cells, version, 0);
++        require(!replacement.hasUiMask && !replacement.entry.reserved && !replacement.entry.flags &&
++                !receiver->copyUiMask(1, replacement, words) && !receiver->copyUiMask(1, s, words),
++                "VGA4 stale mask cleared across slot wrap");
++        if (version >= 3) verifyVga3(*receiver, frame, cells, nullptr, {});
++    }
++    std::cout << "PASS VGA4 LZ4 UI bytes=" << compressed.size() - ui - 16
++              << " mask cleared on VGA4/VGA3/VGA2/VGA1 slot reuse\n";
++
++    const auto good = publish(compressed, 4, aux::FLAG_HAS_UI_MASK);
++    const auto completed = receiver->stats().completedFrames;
++    frame += aux::slots;
++    auto crc = makePackets(compressed, frame, sw, sh, 4, 11, aux::FLAG_HAS_UI_MASK);
++    crc.back().back() ^= 1;
++    sender.send(crc);
++    require(await([&] { return receiver->stats().badCrc == 1; }), "VGA4 UI bytes covered by CRC");
++    unsigned rejected = 0;
++    const auto malformed = [&](const Bytes& wire, uint8_t flags = aux::FLAG_HAS_UI_MASK, unsigned version = 4) {
++        frame += aux::slots;
++        const auto before = receiver->stats();
++        sender.send(makePackets(wire, frame, sw, sh, version, 11, flags));
++        require(await([&] {
++            const auto after = receiver->stats();
++            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
++        }) && receiver->stats().completedFrames == completed, "malformed VGA4 rejected with valid CRC");
++        ++rejected;
++    };
++    malformed(compressed, aux::FLAG_HAS_UI_MASK, 3);
++    malformed(compressed, 0);
++    malformed(noMask);
++    auto bad = compressed;
++    bad[1] ^= 8;
++    malformed(bad);
++    for (const auto offset : {0u, 2u, 4u, 6u, 8u}) {
++        bad = compressed;
++        bad[ui + offset] ^= 1;
++        malformed(bad);
++    }
++    bad = compressed;
++    putBe(bad, ui + 12, uint32_t(aux::uiRawBytes));
++    malformed(bad);
++    bad = compressed;
++    bad[ui + 16] = bad[ui + 17] = bad[ui + 18] = 0; // invalid LZ4 offset
++    malformed(bad);
++    bad = compressed;
++    bad.push_back(0);
++    malformed(bad);
++    bad.resize(compressed.size() - 1);
++    malformed(bad);
++    bad.resize(ui + 15);
++    malformed(bad);
++    verifyUiMask(*receiver, good, mask);
++    std::cout << "PASS VGA4 CRC and malformed UI rejection cases=" << rejected
++              << " previous slot preserved\n";
++}
++
 +Bytes loadFixture(const std::filesystem::path& file) {
 +    std::ifstream stream(file, std::ios::binary | std::ios::ate);
 +    const auto end = stream.tellg();
@@ -10358,10 +10637,10 @@ index 0000000..a1149d8
 +    return data;
 +}
 +
-+void ps5Fixture(const std::filesystem::path& dir) {
++void ps5Fixture(const std::filesystem::path& dir, bool vga4) {
 +    auto receiver = listen();
 +    Sender sender(receiver->port());
-+    const auto wire = loadFixture(dir / "vga3-payload.bin");
++    const auto wire = loadFixture(dir / (vga4 ? "vga4-payload.bin" : "vga3-payload.bin"));
 +    const auto primary = loadFixture(dir / "vga3-primary.bin");
 +    const auto fpBytes = loadFixture(dir / "vga3-fingerprint.bin");
 +    const auto sparseBytes = loadFixture(dir / "vga3-sparse.bin");
@@ -10371,11 +10650,12 @@ index 0000000..a1149d8
 +    std::copy(fpBytes.begin(), fpBytes.end(), fp.begin());
 +    std::vector<aux::SparseBgCell> sparse(sparseBytes.size() / sizeof(aux::SparseBgCell));
 +    std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
-+    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, 3, 11,
-+                            aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG));
++    const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | (vga4 ? aux::FLAG_HAS_UI_MASK : 0));
++    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, vga4 ? 4 : 3, 11, flags));
 +    verifyVga3(*receiver, 1, primary, &fp, sparse);
++    if (vga4) verifyUiMask(*receiver, received(*receiver, 1), loadFixture(dir / "vga4-ui.bin"));
 +    std::cout << "PASS exact PS5 encoder -> loopback PC decoder bytes=" << wire.size()
-+              << " sparse=" << sparse.size() << '\n';
++              << " sparse=" << sparse.size() << (vga4 ? " VGA4 UI verified" : "") << '\n';
 +}
 +
 +void assemblyLimits() {
@@ -10634,12 +10914,14 @@ index 0000000..a1149d8
 +
 +int wmain(int argc, wchar_t** argv) {
 +    try {
-+        if (argc == 3 && std::wstring_view(argv[1]) == L"--ps5-vga3-fixture") {
-+            ps5Fixture(argv[2]);
++        if (argc == 3 && (std::wstring_view(argv[1]) == L"--ps5-vga3-fixture" ||
++                          std::wstring_view(argv[1]) == L"--ps5-vga4-fixture")) {
++            ps5Fixture(argv[2], std::wstring_view(argv[1]) == L"--ps5-vga4-fixture");
 +            return 0;
 +        }
 +        protocol();
 +        vga3Protocol();
++        vga4Protocol();
 +        assemblyLimits();
 +        seqlockStress();
 +        registryOverlap();
@@ -10651,12 +10933,173 @@ index 0000000..a1149d8
 +        return 1;
 +    }
 +}
+diff --git a/tests/integration/AuxUiMaskGpuTests.h b/tests/integration/AuxUiMaskGpuTests.h
+new file mode 100644
+index 0000000..8f7ad65
+--- /dev/null
++++ b/tests/integration/AuxUiMaskGpuTests.h
+@@ -0,0 +1,155 @@
++#pragma once
++
++void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
++    constexpr uint16_t w = 960, h = 540, gw = 20, gh = 12;
++    constexpr unsigned row = 31;
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), setting(L"VEYRA_AUX_UI_MASK");
++    testing::AuxVga3Fixture wire;
++    const std::vector<AuxCell> cells(gw*gh,AuxCell{64,0,16384});
++    auto mask = std::make_unique<aux::UiMask>();
++    // Isolated glyphs either side of a word boundary, including bit 30.
++    // Odd coordinates are also the centre samples of the half-size NR image.
++    (*mask)[row*60] = (1u << 26) | (2u << 30);
++    (*mask)[row*60+1] = 3u << 2;
++    (*mask)[row*60+9] = 0x55555555u;
++    mask->back() = 3u << 30;
++    std::vector<uint32_t> pixels(w*h,0xff505050u);
++    for (unsigned i = 0; i < pixels.size(); ++i) {
++        const auto x = i%w;
++        if (x >= 128 && x < 176) pixels[i] = x%8 < 4 ? 0xff101010u : 0xffeeeeeeu;
++    }
++    auto color = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    const aux::FusionInputs rgb{color.Get(),color.Get(),nullptr};
++    const bool ready = wire && color && mode.set(L"hybrid") && setting.set(nullptr);
++    check("aux-ui: VGA4 loopback and FG colour inputs",ready);
++    if (!ready) return;
++
++    struct Output {
++        std::vector<uint8_t> mv, z, nrMv, nrZ;
++        bool operator==(const Output&) const = default;
++    } out;
++    const auto render = [&](aux::Input& input, unsigned parity, bool hasColor) {
++        TestCommands cmd;
++        if (!cmd.begin(ctx)) return false;
++        input.recordNr(cmd.list.Get(),parity);
++        input.record(cmd.list.Get(),parity,hasColor ? rgb : aux::FusionInputs{});
++        if (!cmd.submit(ctx)) return false;
++        input.submitted(parity,ctx.fence(),ctx.fenceCompletedValue());
++        constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,out.mv,common) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,out.z,common) &&
++               readbackFirstPixels(ctx,input.nrMotion(),DXGI_FORMAT_R16G16_FLOAT,w/2,h/2,out.nrMv,common) &&
++               readbackFirstPixels(ctx,input.nrDepth(),DXGI_FORMAT_R32_FLOAT,w/2,h/2,out.nrZ,common);
++    };
++    const auto sample = [&](unsigned x, unsigned y, bool nr, bool locked) {
++        const auto i = nr ? y/2*(w/2) + x/2 : y*w+x;
++        const auto& motion = nr ? out.nrMv : out.mv;
++        const float depth = depthPixel(nr ? out.nrZ : out.z,i);
++        const float expectedZ = nr ? 16384.f/65535.f : (1000.f/999.9f)*(1.f-32768.f/65535.f);
++        return halfMotion(motion,i,1) == 0.f &&
++            (locked ? halfMotion(motion,i) == 0.f && depth == (nr ? 1.f : 0.f) :
++             halfMotion(motion,i) == (nr ? 2.f : 4.f) && std::abs(depth-expectedZ) < 1e-6f);
++    };
++    const auto pair = [&](unsigned x, bool locked, unsigned y = 31) {
++        return sample(x,y,false,locked) && sample(x,y,true,locked);
++    };
++    const auto start = [&](aux::Input& input, unsigned stream) {
++        if (!input.initialize(ctx.device(),w,h,w/2,h/2)) return false;
++        (void)input.select({stream,1},w,h,true,1,nullptr,false);
++        return true;
++    };
++    const auto frame = [&](aux::Input& input, unsigned stream, unsigned n, const aux::UiMask* ui,
++                           bool hasColor, bool legacy = false, bool invalid = false) {
++        const auto timestamp = legacy ? wire.publish(w,h,gw,gh,stream,n,0,cells) :
++            wire.publishVga4(w,h,gw,gh,stream,n,invalid ? aux::FLAG_MV_INVALID : 0,cells,nullptr,{},ui);
++        const auto sel = input.select({stream,n},w,h,false,n%2,nullptr,false);
++        return timestamp && sel.depthValid && sel.mvValid != invalid && render(input,n%2,hasColor);
++    };
++
++    aux::Input active;
++    const bool first = start(active,71) && frame(active,71,2,mask.get(),true);
++    check("aux-ui: classes 2/3 lock FG and colourless reversed-Z NR on first frame",
++          first && pair(15,true) && pair(17,true) && pair(w-1,true,h-1));
++    check("aux-ui: empty and translucent classes retain motion and both depth conventions",
++          first && pair(11,false) && pair(13,false) && pair(147,false));
++    unsigned held = 0;
++    bool overlay = first;
++    auto light = std::make_unique<aux::UiMask>();
++    (*light)[row*60+9] = 0x55555555u;
++    for (unsigned n = 3; n <= 10 && overlay; ++n) {
++        // Drop one mask, then send only translucent UI through the latch
++        // threshold, and finish with legacy VGA3 on the same upload slots.
++        overlay = frame(active,71,n,n == 3 ? nullptr : light.get(),true,n > 6);
++        if (overlay) {
++            held += pair(15,true) && pair(17,true);
++            overlay = sample(135,row,false,n >= 6) && sample(147,row,false,n >= 6);
++        }
++    }
++    std::printf("aux-ui: dropout held=%u/7 moving frames, eighth clear=%d\n",held,
++                int(overlay && pair(15,false) && pair(17,false)));
++    check("aux-ui: 0.625 latch bridges one dropout and expires on eighth moving frame",
++          overlay && held == 7 && pair(15,false) && pair(17,false));
++    check("aux-ui: dual-warp overlay still latches on fifth frame",overlay);
++    // x=15 is native, x=135 is FG-colour-only, x=21 first appears on the invalid frame.
++    const bool seeded = frame(active,71,11,mask.get(),true) && pair(15,true) && pair(21,false) &&
++                        sample(135,row,false,true) && sample(135,row,true,false);
++    auto fallbackMask = std::make_unique<aux::UiMask>();
++    (*fallbackMask)[row*60+1] = 3u << 10;
++    const bool fallback = seeded && frame(active,71,12,fallbackMask.get(),false,false,true);
++    check("aux-ui: invalid MV preserves native FG and NR history",fallback && pair(15,true));
++    check("aux-ui: invalid MV preserves FG colour history",fallback && sample(135,row,false,true));
++    check("aux-ui: invalid MV cannot introduce a new native lock",fallback && pair(21,false));
++    const auto sent = wire.publishVga4(w,h,gw,gh,71,13,0,cells,nullptr,{},fallbackMask.get());
++    const auto hold = active.select({71,13},w,h,false,1,nullptr,false);
++    check("aux-ui: MV hold keeps both histories but suppresses its own mask",
++          sent && hold.mvHoldActive && !hold.mvValid && render(active,1,true) &&
++          pair(15,true) && sample(135,row,false,true) && pair(21,false));
++
++    aux::Input noColor;
++    check("aux-ui: colourless FG unpack and NR lock both strong classes without RGB",
++          start(noColor,72) && frame(noColor,72,2,mask.get(),false) && pair(15,true) && pair(17,true) &&
++          pair(13,false) && frame(noColor,72,3,nullptr,false) && pair(15,true));
++    aux::Input bare;
++    bool same = start(bare,73) && frame(bare,73,2,nullptr,true,true);
++    const auto reference = out;
++    same = same && frame(bare,73,3,nullptr,true) && out == reference && setting.set(L"0");
++    aux::Input bypass;
++    check("aux-ui: maskless VGA4 and forced bypass are byte-identical to VGA3 FG and NR",
++          same && start(bypass,74) && frame(bypass,74,2,mask.get(),true) && out == reference);
++    const bool raw = setting.set(nullptr) && mode.set(L"raw");
++    aux::Input rawInput;
++    check("aux-ui: explicit raw mode keeps exact native UI and leaves scene pixels alone",
++          raw && start(rawInput,75) && frame(rawInput,75,2,mask.get(),false) && pair(15,true) && pair(13,false));
++
++    // With no optical marker, the older of two live frames wins by luma.
++    // The first capture has no MV history and must use depth alone.
++    testing::AuxFixtureEnv luma(L"VEYRA_AUX_LUMA_SYNC");
++    testing::AuxVga3Fixture ranked;
++    const bool syncReady = mode.set(L"hybrid") && luma.set(nullptr) && ranked;
++    aux::Input synced;
++    auto thumb = luma_sync_test::captureThumb(0,luma_sync_test::Curve::Pq);
++    const auto target = luma_sync_test::ps5Fingerprint(0), other = luma_sync_test::ps5Fingerprint(1);
++    const auto publishPair = [&](unsigned n) {
++        const auto a = ranked.publishVga4(w,h,gw,gh,76,n,0,cells,&target,{},mask.get());
++        const auto b = ranked.publishVga4(w,h,gw,gh,76,n+1,0,cells,&other,{},light.get());
++        thumb.captureUs = b + 24000;
++        return a && b;
++    };
++    const bool initialized = syncReady && synced.initialize(ctx.device(),w,h,w/2,h/2) && publishPair(30);
++    const auto seed = initialized ? synced.select({},w,h,true,0,&thumb,false) : aux::Selection{};
++    check("aux-ui: first depth-only luma acquisition suppresses the mask",
++          seed.depthValid && !seed.mvValid && render(synced,0,false) && pair(15,false));
++    // The next expected frame has only the light mask. A later strong mask
++    // must not leak forward or backward when several slots are available.
++    thumb = luma_sync_test::captureThumb(1,luma_sync_test::Curve::Pq);
++    const bool next = initialized && publishPair(32);
++    const auto selected = next ? synced.select({},w,h,false,1,&thumb,false) : aux::Selection{};
++    check("aux-ui: luma sync does not borrow a later mask",selected.mvValid &&
++          synced.syncStats().match.frame == 31 && render(synced,1,true) && pair(15,false));
++    const auto capture = thumb.captureUs;
++    thumb = luma_sync_test::captureThumb(0,luma_sync_test::Curve::Pq);
++    thumb.captureUs = capture + 25000;
++    const auto match = next ? synced.select({},w,h,false,0,&thumb,false) : aux::Selection{};
++    check("aux-ui: exact luma-selected slot wins over newer mask-less geometry",
++          match.mvValid && synced.syncStats().match.frame == 32 && render(synced,0,true) && pair(15,true));
++}
 diff --git a/tests/integration/AuxVga3Fixture.h b/tests/integration/AuxVga3Fixture.h
 new file mode 100644
-index 0000000..76c3782
+index 0000000..40593fb
 --- /dev/null
 +++ b/tests/integration/AuxVga3Fixture.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,236 @@
 +#pragma once
 +
 +#include <winsock2.h>
@@ -10699,6 +11142,7 @@ index 0000000..76c3782
 +class AuxVga3Fixture {
 +    using LumaFingerprint = pipeline::aux::LumaFingerprint;
 +    using SparseBgCell = pipeline::aux::SparseBgCell;
++    using UiMask = pipeline::aux::UiMask;
 +    using Bytes = std::vector<uint8_t>;
 +
 +public:
@@ -10727,11 +11171,26 @@ index 0000000..76c3782
 +    uint64_t publish(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
 +                     uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
 +                     const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
++        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,flags,cells,fp,sparse,nullptr,3);
++    }
++
++    uint64_t publishVga4(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                         uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
++                         const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui) {
++        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,flags,cells,fp,sparse,ui,4);
++    }
++
++private:
++    uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
++                          const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
++                          unsigned version) {
 +        if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
 +        if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
 +        if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
-+        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse);
-+        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags));
++        if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
++        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui);
++        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
 +        for (const auto& packet : packets) {
 +            const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
 +                0, reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
@@ -10741,16 +11200,18 @@ index 0000000..76c3782
 +        while (std::chrono::steady_clock::now() < deadline) {
 +            const auto snapshot = receiver_->snapshot(frame % pipeline::aux::slots);
 +            if (snapshot && snapshot.entry.stream == stream && snapshot.entry.frame == frame)
-+                return snapshot.entry.receivedUs;
++                return snapshot.hasUiMask == (ui != nullptr) ? snapshot.entry.receivedUs : 0;
 +            std::this_thread::yield();
 +        }
 +        return 0;
 +    }
 +
++public:
 +    static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
-+                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
++                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {},
++                            const UiMask* ui = nullptr) {
 +        Bytes wire(8);
-+        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u)));
++        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u)));
 +        putBe(wire, 2, uint16_t(sparse.size()));
 +        if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
 +        const auto primary = wire.size();
@@ -10793,6 +11254,15 @@ index 0000000..76c3782
 +                previous = c.index;
 +            }
 +        }
++        if (ui) {
++            const auto pos = wire.size();
++            wire.resize(pos + 16 + sizeof(*ui));
++            putBe(wire,pos,uint16_t(960));
++            putBe(wire,pos+2,uint16_t(540));
++            putBe(wire,pos+4,uint16_t(2));
++            putBe(wire,pos+8,uint32_t(sizeof(*ui)));
++            std::memcpy(wire.data()+pos+16,ui->data(),sizeof(*ui));
++        }
 +        return wire;
 +    }
 +
@@ -10801,7 +11271,7 @@ index 0000000..76c3782
 +                                          uint32_t stream, uint32_t frame, uint8_t flags,
 +                                          unsigned version = 3) {
 +        constexpr size_t metaSize = 52, headerSize = 60, chunkSize = 1140;
-+        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3"};
++        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3", "VGA4"};
 +        Bytes meta(metaSize);
 +        std::memcpy(meta.data(), magic[version], 4);
 +        meta[4] = uint8_t(version);
@@ -10867,7 +11337,7 @@ index 0000000..76c3782
 +
 +} // namespace veyra::testing
 diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
-index aeb175a..f5e83aa 100644
+index aeb175a..690670d 100644
 --- a/tests/integration/GuidanceProviderTests.cpp
 +++ b/tests/integration/GuidanceProviderTests.cpp
 @@ -3,12 +3,25 @@
@@ -10931,7 +11401,7 @@ index aeb175a..f5e83aa 100644
      back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
      list->ResourceBarrier(1, &back);
      list->Close();
-@@ -92,22 +105,1359 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+@@ -92,22 +105,1360 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
      ctx.directQueue()->Signal(ctx.fence(), v);
      if (!ctx.waitForFenceValue(v)) { return false; }
  
@@ -12264,6 +12734,7 @@ index aeb175a..f5e83aa 100644
 +}
 +
 +#include "AuxLumaSyncTests.h"
++#include "AuxUiMaskGpuTests.h"
 +
  } // namespace
  
@@ -12298,7 +12769,7 @@ index aeb175a..f5e83aa 100644
      Status status;
      if (!ctx.initialize(desc, status)) {
          std::printf("guidance-provider: device init FAILED (no GPU run)\n");
-@@ -177,6 +1527,41 @@ int main() {
+@@ -177,6 +1528,42 @@ int main() {
          check("zero:confidence-gpu-all-zero", false);
      }
  
@@ -12315,6 +12786,7 @@ index aeb175a..f5e83aa 100644
 +    testAuxCameraLifecycle(ctx);
 +    testAuxFuseCamera(ctx);
 +    testAuxSparseBackground(ctx);
++    testAuxUiMask(ctx);
 +    testAuxSilhouette(ctx);
 +    testAuxNrHud(ctx);
 +    testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);
@@ -12341,7 +12813,7 @@ index aeb175a..f5e83aa 100644
      std::printf("guidance-provider: %d checks, %d failures\n", g_checks, g_failures);
      return g_failures == 0 ? 0 : 1;
 diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
-index 9c329e3..623a346 100644
+index 9c329e3..2bbef53 100644
 --- a/tests/integration/RepairFgTests.cpp
 +++ b/tests/integration/RepairFgTests.cpp
 @@ -1,5 +1,6 @@
@@ -12351,7 +12823,7 @@ index 9c329e3..623a346 100644
  #include "veyra/pipeline/EnhanceGraph.h"
  #include "veyra/gfx/D3D12DeviceContext.h"
  #include "veyra/gfx/CommandSlotRing.h"
-@@ -17,7 +18,31 @@ extern "C" {
+@@ -17,7 +18,39 @@ extern "C" {
  #include <libavutil/pixfmt.h>
  }
  namespace {
@@ -12359,7 +12831,7 @@ index 9c329e3..623a346 100644
 +constexpr unsigned auxFallbackFrame = 5;
 +
 +veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox* mailbox,
-+                                             veyra::testing::AuxVga3Fixture* udp, unsigned frame) {
++                                             veyra::testing::AuxVga3Fixture* udp, unsigned frame, bool vga4) {
 +    using namespace veyra;
 +    constexpr uint16_t width = 1920, height = 1080, gridW = 320, gridH = 180;
 +    constexpr unsigned stream = 7;
@@ -12373,7 +12845,15 @@ index 9c329e3..623a346 100644
 +        }
 +    }
 +    const uint32_t flags = frame == auxFallbackFrame ? pipeline::aux::FLAG_MV_INVALID : 0;
-+    if (udp) {
++    if (vga4) {
++        // Strong UI over the moving square, followed by one omitted mask.
++        // The invalid-MV packet still has a mask to exercise fallback gating.
++        auto ui = std::make_unique<pipeline::aux::UiMask>();
++        for (unsigned y = 180; y < 196; ++y)
++            (*ui)[y*60+14] = 0xffaa5500u;
++        if (!udp->publishVga4(width,height,gridW,gridH,stream,frame+1,flags,cells,nullptr,{},
++                               frame == 4 ? nullptr : ui.get())) return {};
++    } else if (udp) {
 +        if (!udp->publish(width,height,gridW,gridH,stream,frame+1,flags,cells)) return {};
 +    } else mailbox->publish(width,height,width,height,gridW,gridH,stream,frame+1,flags,cells);
 +    return {stream,frame+1};
@@ -12384,12 +12864,13 @@ index 9c329e3..623a346 100644
  double latticeValue(unsigned x,unsigned y){
      uint32_t value=x*0x9e3779b9u+y*0x85ebca6bu;
      value^=value>>16;value*=0x7feb352du;value^=value>>15;
-@@ -173,7 +198,40 @@ int wmain(int argc,wchar_t** argv){
+@@ -173,7 +206,42 @@ int wmain(int argc,wchar_t** argv){
      if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
      if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
      if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
 -    if(mode=="sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;}
-+    const bool udpAux=mode=="sr3-aux-protected-vga3";
++    const bool vga4=mode=="sr3-aux-protected-vga4";
++    const bool udpAux=mode=="sr3-aux-protected-vga3"||vga4;
 +    const bool protectedAux=mode=="sr3-aux-protected"||udpAux;
 +    const bool lazyAux=mode=="sr3-aux"||protectedAux;
 +    const bool srNr3x=mode=="sr3"||lazyAux;
@@ -12404,6 +12885,7 @@ index 9c329e3..623a346 100644
 +        if (udpAux) {
 +            udpFixture=std::make_unique<testing::AuxVga3Fixture>();
 +            ok=ok&&bool(*udpFixture);
++            if(vga4)ok=ok&&SetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",L"1");
 +        } else {
 +            mailbox=std::make_unique<testing::AuxMailbox>(L"lazy-nvof");
 +            gd.auxTestMailbox=mailbox->channel;
@@ -12426,7 +12908,7 @@ index 9c329e3..623a346 100644
      const bool textured=mode.ends_with("-textured");
      const bool exact=mode.find("-exact")!=std::string::npos;
      const bool vertical=mode.find("-vertical")!=std::string::npos;
-@@ -189,6 +247,7 @@ int wmain(int argc,wchar_t** argv){
+@@ -189,6 +257,7 @@ int wmain(int argc,wchar_t** argv){
      std::unique_ptr<pipeline::EnhanceGraph> companion;
      if(ok&&argc>5){auto cd=gd;cd.frameGenerationBackend=std::wstring(argv[5])==L"anr"?engine::FrameGenerationBackend::Anr:engine::FrameGenerationBackend::Dlss;cd.fgMultiplier=2;companion=std::make_unique<pipeline::EnhanceGraph>(ctx,ring);ok=companion->initialize(cd)&&companion->createViews();}
      if(ok)ok=graph.initialize(gd)&&graph.createViews();
@@ -12434,7 +12916,7 @@ index 9c329e3..623a346 100644
      AVFrame* f=av_frame_alloc();f->format=AV_PIX_FMT_RGBA;f->width=1920;f->height=1080;f->color_range=AVCOL_RANGE_JPEG;ok=ok&&av_frame_get_buffer(f,32)>=0;
      AVFrame* hdrFrame=nullptr;
      if(gd.hdrInput){
-@@ -222,9 +281,63 @@ int wmain(int argc,wchar_t** argv){
+@@ -222,9 +291,64 @@ int wmain(int argc,wchar_t** argv){
              const double pq=std::pow((.8359375+18.8515625*v)/(1+18.6875*v),78.84375);
              reinterpret_cast<uint16_t*>(hdrFrame->data[0]+y*hdrFrame->linesize[0])[x]=uint16_t(std::lround(64+876*pq))<<6;
          }
@@ -12444,7 +12926,8 @@ index 9c329e3..623a346 100644
 +        const auto fenceBefore=lazyAux?graph.nvofNextOutValue():0;
 +        pipeline::EnhanceGraph::FrameOutputs out;
 +        if(lazyAux){
-+            const auto marker=publishAuxMotion(mailbox.get(),udpFixture.get(),i);
++            const auto marker=publishAuxMotion(mailbox.get(),udpFixture.get(),i,vga4);
++            if(!marker){ok=false;break;}
 +            ok=bool(marker)&&graph.process(f,i*20.0,i==0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,marker);
 +        }else ok=graph.process(hdrFrame?hdrFrame:f,i*20.0,i==0,out);
 +        if(!ok)break;
@@ -12499,7 +12982,7 @@ index 9c329e3..623a346 100644
          // Completed queue timestamps, including reverse flow and refinement.
          // Keep CPU readback/fixture work outside the measured GPU interval.
          if(i>=2){
-@@ -270,12 +383,17 @@ int wmain(int argc,wchar_t** argv){
+@@ -270,12 +394,17 @@ int wmain(int argc,wchar_t** argv){
          if(i==10)retained=out.batch;
      }
      if(qualityFrames)std::cout<<"QUALITY_SUMMARY frames="<<qualityFrames<<" hudMae="<<hudSum/qualityFrames<<" edgeMae="<<edgeSum/qualityFrames<<" interiorMae="<<interiorSum/qualityFrames<<std::endl;

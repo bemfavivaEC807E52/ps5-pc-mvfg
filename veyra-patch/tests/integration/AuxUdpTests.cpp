@@ -413,6 +413,131 @@ void vga3Protocol() {
     std::cout << "PASS VGA3 malformed/truncated rejection cases=71\n";
 }
 
+void appendUiMask(Bytes& wire, const Bytes& mask, bool compress) {
+    wire[1] |= 8;
+    const size_t header = wire.size();
+    wire.resize(header + 8);
+    putBe(wire, header, uint16_t(960));
+    putBe(wire, header + 2, uint16_t(540));
+    putBe(wire, header + 4, uint16_t(2));
+    putBe(wire, header + 6, uint16_t(0));
+    appendBlock(wire, mask, compress);
+}
+
+void verifyUiMask(const aux::AuxUdpReceiver& receiver, const aux::AuxUdpReceiver::Snapshot& s, const Bytes& mask) {
+    const unsigned slot = s.entry.frame % aux::slots;
+    std::vector<uint32_t> words(aux::uiWords);
+    require(mask.size() == aux::uiRawBytes && s.hasUiMask && (s.entry.flags & aux::FLAG_HAS_UI_MASK) &&
+            !s.entry.reserved && receiver.copyUiMask(slot, s, words) &&
+            !std::memcmp(words.data(), mask.data(), mask.size()), "VGA4 exact UI word parity");
+    require(!receiver.copyUiMask((slot + 1) % aux::slots, s, words) &&
+            !receiver.copyUiMask(slot, s, std::span(words).first(words.size() - 1)), "VGA4 slot and size checks");
+}
+
+void vga4Protocol() {
+    static_assert(sizeof(aux::Entry) == 64 && aux::FLAG_HAS_UI_MASK == 0x10 && aux::uiRawBytes == 129600);
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
+    constexpr uint8_t extras = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_HAS_UI_MASK;
+    Bytes primary(aux::maxPayload), mask(aux::uiRawBytes);
+    aux::LumaFingerprint fp{};
+    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
+    for (size_t i = 0; i < primary.size(); ++i) primary[i] = uint8_t(i * 157 + i / 13);
+    for (size_t i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i);
+    for (unsigned i = 0; i < sparse.size(); ++i)
+        sparse[i] = {i * 11, int16_t(i), int16_t(-int(i)), uint16_t(i * 5), uint8_t(i & 15)};
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(0xe4 + i * 73 + i / 11);
+    auto full = makeVga3(primary, w, h, &fp, sparse, false);
+    appendUiMask(full, mask, false);
+    auto packets = makePackets(full, 1, w, h, 4, 11, extras);
+    require(full.size() == 512288 && packets.size() == 450, "VGA4 maximum raw layout");
+    std::reverse(packets.begin(), packets.end());
+    sender.send(packets);
+    verifyVga3(*receiver, 1, primary, &fp, sparse);
+    verifyUiMask(*receiver, received(*receiver, 1), mask);
+    std::cout << "PASS VGA4 raw bytes=" << full.size() << " reverse fragments=" << packets.size()
+              << " UI words=" << aux::uiWords << " Entry=" << sizeof(aux::Entry) << '\n';
+
+    // Use a single datagram for each negative case, so reject counters cannot
+    // be advanced by a trailing fragment from an earlier case.
+    constexpr uint16_t sw = 32, sh = 8;
+    const Bytes cells(sw * sh * 6, 0x55);
+    const auto noMask = makeVga3(cells, sw, sh, nullptr, {});
+    auto compressed = noMask;
+    std::fill(mask.begin(), mask.end(), uint8_t{0});
+    mask.front() = 0xe4; // classes 0,1,2,3, LSB first
+    mask.back() = 0xc0;
+    appendUiMask(compressed, mask, true);
+    const size_t ui = noMask.size();
+    require(compressed.size() < chunkSize && compressed.size() > ui + 19, "VGA4 compressed UI fixture");
+    uint32_t frame = 1;
+    const auto publish = [&](const Bytes& wire, unsigned version, uint8_t flags) {
+        frame += aux::slots;
+        sender.send(makePackets(wire, frame, sw, sh, version, 11, flags));
+        return received(*receiver, frame);
+    };
+    std::vector<uint32_t> words(aux::uiWords);
+    for (unsigned version : {4u, 3u, 2u, 1u}) {
+        const auto s = publish(compressed, 4, aux::FLAG_HAS_UI_MASK);
+        verifyUiMask(*receiver, s, mask);
+        const auto replacement = publish(version >= 3 ? noMask :
+            version == 2 ? packPrimary(cells, sw, sh, true) : cells, version, 0);
+        require(!replacement.hasUiMask && !replacement.entry.reserved && !replacement.entry.flags &&
+                !receiver->copyUiMask(1, replacement, words) && !receiver->copyUiMask(1, s, words),
+                "VGA4 stale mask cleared across slot wrap");
+        if (version >= 3) verifyVga3(*receiver, frame, cells, nullptr, {});
+    }
+    std::cout << "PASS VGA4 LZ4 UI bytes=" << compressed.size() - ui - 16
+              << " mask cleared on VGA4/VGA3/VGA2/VGA1 slot reuse\n";
+
+    const auto good = publish(compressed, 4, aux::FLAG_HAS_UI_MASK);
+    const auto completed = receiver->stats().completedFrames;
+    frame += aux::slots;
+    auto crc = makePackets(compressed, frame, sw, sh, 4, 11, aux::FLAG_HAS_UI_MASK);
+    crc.back().back() ^= 1;
+    sender.send(crc);
+    require(await([&] { return receiver->stats().badCrc == 1; }), "VGA4 UI bytes covered by CRC");
+    unsigned rejected = 0;
+    const auto malformed = [&](const Bytes& wire, uint8_t flags = aux::FLAG_HAS_UI_MASK, unsigned version = 4) {
+        frame += aux::slots;
+        const auto before = receiver->stats();
+        sender.send(makePackets(wire, frame, sw, sh, version, 11, flags));
+        require(await([&] {
+            const auto after = receiver->stats();
+            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
+        }) && receiver->stats().completedFrames == completed, "malformed VGA4 rejected with valid CRC");
+        ++rejected;
+    };
+    malformed(compressed, aux::FLAG_HAS_UI_MASK, 3);
+    malformed(compressed, 0);
+    malformed(noMask);
+    auto bad = compressed;
+    bad[1] ^= 8;
+    malformed(bad);
+    for (const auto offset : {0u, 2u, 4u, 6u, 8u}) {
+        bad = compressed;
+        bad[ui + offset] ^= 1;
+        malformed(bad);
+    }
+    bad = compressed;
+    putBe(bad, ui + 12, uint32_t(aux::uiRawBytes));
+    malformed(bad);
+    bad = compressed;
+    bad[ui + 16] = bad[ui + 17] = bad[ui + 18] = 0; // invalid LZ4 offset
+    malformed(bad);
+    bad = compressed;
+    bad.push_back(0);
+    malformed(bad);
+    bad.resize(compressed.size() - 1);
+    malformed(bad);
+    bad.resize(ui + 15);
+    malformed(bad);
+    verifyUiMask(*receiver, good, mask);
+    std::cout << "PASS VGA4 CRC and malformed UI rejection cases=" << rejected
+              << " previous slot preserved\n";
+}
+
 Bytes loadFixture(const std::filesystem::path& file) {
     std::ifstream stream(file, std::ios::binary | std::ios::ate);
     const auto end = stream.tellg();
@@ -423,10 +548,10 @@ Bytes loadFixture(const std::filesystem::path& file) {
     return data;
 }
 
-void ps5Fixture(const std::filesystem::path& dir) {
+void ps5Fixture(const std::filesystem::path& dir, bool vga4) {
     auto receiver = listen();
     Sender sender(receiver->port());
-    const auto wire = loadFixture(dir / "vga3-payload.bin");
+    const auto wire = loadFixture(dir / (vga4 ? "vga4-payload.bin" : "vga3-payload.bin"));
     const auto primary = loadFixture(dir / "vga3-primary.bin");
     const auto fpBytes = loadFixture(dir / "vga3-fingerprint.bin");
     const auto sparseBytes = loadFixture(dir / "vga3-sparse.bin");
@@ -436,11 +561,12 @@ void ps5Fixture(const std::filesystem::path& dir) {
     std::copy(fpBytes.begin(), fpBytes.end(), fp.begin());
     std::vector<aux::SparseBgCell> sparse(sparseBytes.size() / sizeof(aux::SparseBgCell));
     std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
-    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, 3, 11,
-                            aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG));
+    const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | (vga4 ? aux::FLAG_HAS_UI_MASK : 0));
+    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, vga4 ? 4 : 3, 11, flags));
     verifyVga3(*receiver, 1, primary, &fp, sparse);
+    if (vga4) verifyUiMask(*receiver, received(*receiver, 1), loadFixture(dir / "vga4-ui.bin"));
     std::cout << "PASS exact PS5 encoder -> loopback PC decoder bytes=" << wire.size()
-              << " sparse=" << sparse.size() << '\n';
+              << " sparse=" << sparse.size() << (vga4 ? " VGA4 UI verified" : "") << '\n';
 }
 
 void assemblyLimits() {
@@ -699,12 +825,14 @@ void gpuIntegration() {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--ps5-vga3-fixture") {
-            ps5Fixture(argv[2]);
+        if (argc == 3 && (std::wstring_view(argv[1]) == L"--ps5-vga3-fixture" ||
+                          std::wstring_view(argv[1]) == L"--ps5-vga4-fixture")) {
+            ps5Fixture(argv[2], std::wstring_view(argv[1]) == L"--ps5-vga4-fixture");
             return 0;
         }
         protocol();
         vga3Protocol();
+        vga4Protocol();
         assemblyLimits();
         seqlockStress();
         registryOverlap();

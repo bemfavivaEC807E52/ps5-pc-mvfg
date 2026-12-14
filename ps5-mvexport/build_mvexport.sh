@@ -14,21 +14,24 @@ O="$(mktemp -d "$SCRATCH/mvexport-build.XXXXXXXX")"
 mkdir "$O/driver"
 printf 'Build workspace: %s\n' "$O"
 
-echo "=== 1. Compile mvexport.comp -> mvexport_spv.h ==="
-glslangValidator -V --target-env vulkan1.1 "$EXP/mvexport.comp" -o "$O/mvexport.spv"
-python3 - "$O/mvexport.spv" "$O/mvexport_spv.h" <<'PY'
+echo "=== 1. Compile MV and native UI compute shaders ==="
+for shader in mvexport mvexport_ui; do
+  glslangValidator -V --target-env vulkan1.1 "$EXP/$shader.comp" -o "$O/$shader.spv"
+  python3 - "$O/$shader.spv" "$O/${shader}_spv.h" "$shader" <<'PY'
 import struct, sys
+shader = sys.argv[3]
 b = open(sys.argv[1], 'rb').read()
 w = struct.unpack('<%dI' % (len(b) // 4), b)
 with open(sys.argv[2], 'w') as f:
     f.write("#pragma once\n#include <stdint.h>\n")
-    f.write(f"static const uint32_t g_mvexport_spv_words = {len(w)}u;\n")
-    f.write("static const uint32_t g_mvexport_spv[] = {\n")
+    f.write(f"static const uint32_t g_{shader}_spv_words = {len(w)}u;\n")
+    f.write(f"static const uint32_t g_{shader}_spv[] = {{\n")
     for i in range(0, len(w), 8):
         f.write("  " + ", ".join(f"0x{x:08x}" for x in w[i:i+8]) + ",\n")
     f.write("};\n")
-print(f"mvexport_spv.h: {len(w)} words")
+print(f"{shader}_spv.h: {len(w)} words")
 PY
+done
 
 CC="$NAT/tooling/prospero-clang18"
 SDK="$PS5_PAYLOAD_SDK"
@@ -58,7 +61,9 @@ for a in "$O/driver/libps5vk.ps5.a" "$O/driver/libpsbc_driver.ps5.a"; do
 done
 
 STUB_DIR="$SDK/target/lib"
-STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.so' ! -name 'libSceGLSlimVSH.so' | sort)
+STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.so' \
+  ! -name 'libSceGLSlimVSH.so' ! -name 'libSceVideoOut.so' | sort)
+# Keep the weak FlipStatus import even when the driver has no other VideoOut references.
 "$LLD" -m elf_x86_64 -pie ${LLD_EXTRA:-} -z max-page-size=0x4000 -mllvm -emulated-tls --hash-style=gnu \
   -T "$NAT/tooling/native/ps5-pie.ld" -T "$HERE_ORBIS/orbis-shims/ehframe.ld" --eh-frame-hdr \
   --version-script "$M3/module.map" -e module_start --no-dynamic-linker \
@@ -70,7 +75,7 @@ STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.
   "$O/driver/libps5vk.ps5.a" "$VK/lib/libvk_runtime.ps5.a" \
   "$O/driver/libpsbc_driver.ps5.a" "$VK/lib/libpsbc_support.ps5.a" \
   --no-whole-archive \
-  --as-needed $STUBS -L "$SDK/target/lib" \
+  --no-as-needed "$STUB_DIR/libSceVideoOut.so" --as-needed $STUBS -L "$SDK/target/lib" \
   "$SDK/target/lib/libc++.a" "$SDK/target/lib/libc++abi.a" \
   "$SDK/target/lib/libunwind.a" "$SDK/target/lib/libc.a" -lpthread
 

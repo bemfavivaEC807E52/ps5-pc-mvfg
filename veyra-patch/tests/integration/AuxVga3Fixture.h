@@ -40,6 +40,7 @@ private:
 class AuxVga3Fixture {
     using LumaFingerprint = pipeline::aux::LumaFingerprint;
     using SparseBgCell = pipeline::aux::SparseBgCell;
+    using UiMask = pipeline::aux::UiMask;
     using Bytes = std::vector<uint8_t>;
 
 public:
@@ -68,11 +69,26 @@ public:
     uint64_t publish(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
                      uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
                      const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,flags,cells,fp,sparse,nullptr,3);
+    }
+
+    uint64_t publishVga4(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                         uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                         const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui) {
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,flags,cells,fp,sparse,ui,4);
+    }
+
+private:
+    uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                          const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
+                          unsigned version) {
         if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
         if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
         if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
-        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse);
-        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags));
+        if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
+        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui);
+        const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
         for (const auto& packet : packets) {
             const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
                 0, reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
@@ -82,16 +98,18 @@ public:
         while (std::chrono::steady_clock::now() < deadline) {
             const auto snapshot = receiver_->snapshot(frame % pipeline::aux::slots);
             if (snapshot && snapshot.entry.stream == stream && snapshot.entry.frame == frame)
-                return snapshot.entry.receivedUs;
+                return snapshot.hasUiMask == (ui != nullptr) ? snapshot.entry.receivedUs : 0;
             std::this_thread::yield();
         }
         return 0;
     }
 
+public:
     static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
-                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {}) {
+                            const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {},
+                            const UiMask* ui = nullptr) {
         Bytes wire(8);
-        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u)));
+        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u)));
         putBe(wire, 2, uint16_t(sparse.size()));
         if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
         const auto primary = wire.size();
@@ -134,6 +152,15 @@ public:
                 previous = c.index;
             }
         }
+        if (ui) {
+            const auto pos = wire.size();
+            wire.resize(pos + 16 + sizeof(*ui));
+            putBe(wire,pos,uint16_t(960));
+            putBe(wire,pos+2,uint16_t(540));
+            putBe(wire,pos+4,uint16_t(2));
+            putBe(wire,pos+8,uint32_t(sizeof(*ui)));
+            std::memcpy(wire.data()+pos+16,ui->data(),sizeof(*ui));
+        }
         return wire;
     }
 
@@ -142,7 +169,7 @@ public:
                                           uint32_t stream, uint32_t frame, uint8_t flags,
                                           unsigned version = 3) {
         constexpr size_t metaSize = 52, headerSize = 60, chunkSize = 1140;
-        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3"};
+        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3", "VGA4"};
         Bytes meta(metaSize);
         std::memcpy(meta.data(), magic[version], 4);
         meta[4] = uint8_t(version);

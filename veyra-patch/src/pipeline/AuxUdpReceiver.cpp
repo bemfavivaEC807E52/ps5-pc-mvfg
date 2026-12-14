@@ -24,8 +24,10 @@ namespace veyra::pipeline::aux {
 namespace {
 
 constexpr unsigned metaBytes = 52, headerBytes = 60, chunkBytes = 1140;
-constexpr unsigned maxWireBytes = Vga2Decoder::maxVga3Bytes(maxGridW, maxGridH, FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG);
-constexpr unsigned maxFragments = (maxWireBytes + chunkBytes - 1) / chunkBytes;
+constexpr unsigned maxWireBytes = 540000, maxFragments = 480;
+static_assert(Vga2Decoder::maxVga4Bytes(maxGridW, maxGridH,
+    FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK) <= maxWireBytes);
+static_assert(maxFragments * chunkBytes >= maxWireBytes);
 constexpr uint64_t assemblyUs = 50'000, retiredUs = 250'000, statsUs = 10'000'000;
 constexpr int receiveBufferBytes = 4 * 1024 * 1024;
 
@@ -88,7 +90,8 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
     if (be16(p + 6) != headerBytes ||
         !((version == 1 && std::memcmp(p, "VGA1", 4) == 0) ||
           (version == 2 && std::memcmp(p, "VGA2", 4) == 0) ||
-          (version == 3 && std::memcmp(p, "VGA3", 4) == 0))) return false;
+          (version == 3 && std::memcmp(p, "VGA3", 4) == 0) ||
+          (version == 4 && std::memcmp(p, "VGA4", 4) == 0))) return false;
 
     e = {{'V','G','M','2'}, be32(p + 8), be32(p + 12), be32(p + 16),
          (uint64_t(be32(p + 20)) << 32) | be32(p + 24),
@@ -98,7 +101,8 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
          0, p[5], 0, 0};
     wireBytes = be32(p + 48);
     const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
-        (version == 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
+        (version >= 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0) |
+        (version == 4 ? FLAG_HAS_UI_MASK : 0);
     if (!e.stream || !e.frame || e.previous != e.frame - 1 || !e.sourceUs ||
         (e.flags & ~allowedFlags) ||
         !e.gridW || e.gridW > std::min<unsigned>(e.renderW, maxGridW) ||
@@ -110,7 +114,9 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
     e.bytes = unsigned(e.gridW) * e.gridH * 6;
     if (version == 1) return wireBytes == e.bytes;
     if (version == 2) return wireBytes && wireBytes <= Vga2Decoder::maxPrimaryBytes(e.gridW, e.gridH);
-    return wireBytes >= vga3HeaderBytes && wireBytes <= Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
+    const auto limit = version == 4 ? Vga2Decoder::maxVga4Bytes(e.gridW, e.gridH, e.flags) :
+                                     Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
+    return wireBytes >= vga3HeaderBytes && wireBytes <= limit;
 }
 
 uint64_t frameKey(const Entry& e) {
@@ -144,6 +150,8 @@ struct RingSlot {
     std::array<std::atomic<uint64_t>, FingerprintWords{}.size()> fingerprint{};
     std::array<std::atomic<uint64_t>, maxSparse * sizeof(SparseBgCell) / sizeof(uint64_t)> sparse{};
     std::atomic<unsigned> sparseCount{0};
+    std::array<std::atomic<uint64_t>, uiRawBytes / sizeof(uint64_t)> uiMask{};
+    std::atomic<bool> hasUiMask{false};
     uint32_t stream = 0, frame = 0; // only the producer checks publish order
 
     bool unchanged(uint64_t before) const {
@@ -298,7 +306,8 @@ struct AuxUdpReceiver::Impl {
         auto& slot = ring[entry.frame % slots];
         if (slot.stream == entry.stream && entry.frame <= slot.frame) return;
         if ((version == 2 && !decoder.prepare(wire, entry.gridW, entry.gridH)) ||
-            (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags))) {
+            (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags)) ||
+            (version == 4 && !decoder.prepareVga4(wire, entry.gridW, entry.gridH, entry.flags, version))) {
             decodeErrors.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -316,6 +325,14 @@ struct AuxUdpReceiver::Impl {
                 slot.sparseCount.store(unsigned(sparse.size()), std::memory_order_relaxed);
             }
         }
+        // A reused slot may still hold an old mask. Publish availability on
+        // every frame, including all legacy and mask-less packets.
+        const bool hasUiMask = (entry.flags & FLAG_HAS_UI_MASK) != 0;
+        if (hasUiMask) {
+            storeWords(slot.uiMask, decoder.uiMask());
+            entry.reserved = decoder.uiFlags();
+        }
+        slot.hasUiMask.store(hasUiMask, std::memory_order_relaxed);
         entry.receivedUs = qpcUs();
         const auto header = std::bit_cast<EntryWords>(entry);
         for (size_t i = 0; i < header.size(); ++i)
@@ -517,6 +534,7 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
     if (result.entry.flags & FLAG_HAS_LUMA_FP) loadWords(slot.fingerprint, result.lumaFp);
     if (result.entry.flags & FLAG_HAS_SPARSE_BG)
         result.sparseCount = slot.sparseCount.load(std::memory_order_relaxed);
+    result.hasUiMask = slot.hasUiMask.load(std::memory_order_relaxed);
     return slot.unchanged(sequence) ? result : Snapshot{};
 }
 
@@ -535,6 +553,16 @@ bool AuxUdpReceiver::copySparse(unsigned index, const Snapshot& snapshot, std::s
     const auto& slot = impl_->ring[index];
     if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
     loadWords(slot.sparse, {reinterpret_cast<uint8_t*>(cells.data()), cells.size_bytes()});
+    return slot.unchanged(snapshot.sequence);
+}
+
+bool AuxUdpReceiver::copyUiMask(unsigned index, const Snapshot& snapshot, std::span<uint32_t> words) const {
+    if (index != snapshot.entry.frame % slots || !snapshot || (snapshot.sequence & 1) ||
+        !snapshot.hasUiMask || !(snapshot.entry.flags & FLAG_HAS_UI_MASK) || words.size() != uiWords)
+        return false;
+    const auto& slot = impl_->ring[index];
+    if (slot.sequence.load(std::memory_order_acquire) != snapshot.sequence) return false;
+    loadWords(slot.uiMask, {reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()});
     return slot.unchanged(snapshot.sequence);
 }
 

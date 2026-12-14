@@ -86,13 +86,40 @@ bool Vga2Decoder::prepare(std::span<const uint8_t> wire, unsigned width, unsigne
 }
 
 bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
+    return !(flags & FLAG_HAS_UI_MASK) && prepareLayers(wire, width, height, flags) && wire.empty();
+}
+
+bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
+                             unsigned version) {
+    if (version != 4 || !prepareLayers(wire, width, height, flags)) return false;
+    if (!(flags & FLAG_HAS_UI_MASK)) return wire.empty();
+    if (wire.size() < uiHeaderBytes + stripHeader) return false;
+    uiFlags_ = readBe16(wire.data() + 6);
+    if (readBe16(wire.data()) != uiWidth || readBe16(wire.data() + 2) != uiHeight ||
+        readBe16(wire.data() + 4) != uiBpp || uiFlags_ != 0) return false;
+    wire = wire.subspan(uiHeaderBytes);
+    const auto raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
+    wire = wire.subspan(stripHeader);
+    if (raw != uiRawBytes || comp >= raw || wire.size() != (comp ? comp : raw)) return false;
+    // Only the headers are big-endian; packed little-endian UI words pass through unchanged.
+    if (!comp) {
+        std::copy(wire.begin(), wire.end(), uiMask_.begin());
+        return true;
+    }
+    return validLz4Block(wire.data(), comp, raw) &&
+           LZ4_decompress_safe(reinterpret_cast<const char*>(wire.data()), reinterpret_cast<char*>(uiMask_.data()),
+                               int(comp), int(raw)) == int(raw);
+}
+
+bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags) {
     if (wire.size() < vga3HeaderBytes) return false;
     const unsigned subFlags = readBe16(wire.data());
     const unsigned count = readBe16(wire.data() + 2);
     const unsigned primaryBytes = readBe32(wire.data() + 4);
     const bool hasLuma = (flags & FLAG_HAS_LUMA_FP) != 0;
     const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
-    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u)) ||
+    const bool hasUi = (flags & FLAG_HAS_UI_MASK) != 0;
+    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u)) ||
         count > std::min(maxSparse, width * height) || hasSparse != (count != 0)) return false;
 
     wire = wire.subspan(vga3HeaderBytes);
@@ -104,14 +131,15 @@ bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, uns
     if (!prepare(wire.first(primaryBytes), width, height)) return false;
     wire = wire.subspan(primaryBytes);
     sparseCount_ = 0;
-    if (!hasSparse) return wire.empty();
+    if (!hasSparse) return true;
     if (wire.size() < stripHeader) return false;
 
     const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
     wire = wire.subspan(stripHeader);
-    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) ||
-        wire.size() != (comp ? comp : raw)) return false;
+    const unsigned stored = comp ? comp : raw;
+    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) || stored > wire.size()) return false;
     const auto* planes = wire.data();
+    wire = wire.subspan(stored);
     if (comp) {
         if (!validLz4Block(planes, comp, raw) ||
             LZ4_decompress_safe(reinterpret_cast<const char*>(planes), reinterpret_cast<char*>(sparsePlanes_.data()),

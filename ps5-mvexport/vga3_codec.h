@@ -17,10 +17,15 @@ constexpr uint32_t fingerprint_height = 9;
 constexpr size_t fingerprint_bytes = fingerprint_width * fingerprint_height;
 constexpr size_t max_primary_bytes = max_width * max_height * 6 +
     ((max_height + strip_rows - 1) / strip_rows) * 8;
-constexpr size_t max_payload = 8 + fingerprint_bytes + max_primary_bytes + 8 + sparse_limit * 9;
+constexpr uint32_t ui_width = 960, ui_height = 540, ui_bpp = 2;
+constexpr size_t ui_raw_bytes = (ui_width * ui_height * ui_bpp) / 8;
+constexpr size_t max_vga3_payload = 8 + fingerprint_bytes + max_primary_bytes + 8 + sparse_limit * 9;
+constexpr size_t max_payload = max_vga3_payload + 16 + ui_raw_bytes;
+static_assert(ui_raw_bytes == 129600 && max_payload == 512288);
 
 constexpr uint8_t has_luma_fp = 0x04;
 constexpr uint8_t has_sparse_bg = 0x08;
+constexpr uint8_t has_ui_mask = 0x10;
 constexpr uint32_t cell_has_sparse_bg = 0x80000000u;
 
 struct Cell {
@@ -203,6 +208,31 @@ inline Payload encode_vga3_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
     store_be32(output + 4, uint32_t(primary_bytes));
     make_fingerprint(cells, gw, gh, output + 8);
     return {position, uint8_t(has_luma_fp | (count ? has_sparse_bg : 0))};
+}
+
+// A mask-less VGA4 frame carries the byte-identical VGA3 sections. The GPU
+// produces little-endian packed words, so only the section headers need swapping.
+inline Payload encode_vga4_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
+                                   size_t capacity, Workspace& workspace, const uint32_t* ui_words)
+{
+    auto payload = encode_vga3_payload(cells, gw, gh, output, capacity, workspace);
+    if (!payload.bytes || !ui_words)
+        return payload;
+    if (capacity - payload.bytes < 16 + ui_raw_bytes)
+        return {};
+    auto* header = output + payload.bytes;
+    store_be16(header, ui_width);
+    store_be16(header + 2, ui_height);
+    store_be16(header + 4, ui_bpp);
+    store_be16(header + 6, 0);
+    const auto bytes = encode_block(reinterpret_cast<const uint8_t*>(ui_words), uint32_t(ui_raw_bytes),
+                                    header + 8, capacity - payload.bytes - 8);
+    if (!bytes)
+        return {};
+    output[1] |= 0x08u;
+    payload.flags |= has_ui_mask;
+    payload.bytes += 8 + bytes;
+    return payload;
 }
 
 } // namespace vga3

@@ -2,19 +2,50 @@
 
 namespace veyra::pipeline::aux {
 
-// All motion is current-to-previous in working pixels. Depth stays in the
-// source's reversed-infinite domain until the final write.
-inline constexpr char fuseShader[] = R"hlsl(
+// Common to unpack, fuse and clean. A colourless FG call uses unpack, while
+// the NR pass normally runs fuse without an RGB pair.
+inline constexpr char auxShaderCommon[] = R"hlsl(
 cbuffer Params : register(b0) {
     uint workW, workH, gridW, gridH, renderW, renderH;
     float sourceNear;
     uint useFlow, resetHud, hasColor;
-    uint sparseCount;
+    uint sparseCount, uiHistory;
     float4 camRow0, camRow1, camRow2;
     float2 camScale;
     uint useCamCandidate;
     float camPad;
+    uint uiW, uiH, uiFlags, hasUiMask;
 };
+ByteAddressBuffer uiMask : register(t6);
+RWTexture2D<float> hudHistory : register(u2);
+
+bool nativeUiAt(uint2 p) {
+    bool nativeUi = false;
+    [branch] if (hasUiMask != 0 && uiW > 0 && uiH > 0) {
+        uint2 u = min(uint2((float2(p) + 0.5) * float2(uiW, uiH) / float2(workW, workH)),
+                      uint2(uiW, uiH) - 1u);
+        uint wordIndex = u.y * ((uiW + 15u) >> 4u) + (u.x >> 4u);
+        uint uiClass = (uiMask.Load(wordIndex * 4u) >> ((u.x & 15u) * 2u)) & 3u;
+        nativeUi = uiClass >= 2u;
+    }
+    return nativeUi;
+}
+
+// No RGB vote is possible here. Only carry a native lock across a dropout.
+bool colorlessHud(uint2 p, float2 mv, bool nativeUi) {
+    float age = 0;
+    [branch] if (uiHistory != 0) {
+        age = resetHud != 0 ? 0.0 : hudHistory[p];
+        age = nativeUi ? 0.625 : saturate(age - (dot(mv,mv) >= 0.25 * 0.25 ? 0.016 : 0.0));
+        hudHistory[p] = age;
+    }
+    return age > 0.5;
+}
+)hlsl";
+
+// All motion is current-to-previous in working pixels. Depth stays in the
+// source's reversed-infinite domain until the final write.
+inline constexpr char fuseShader[] = R"hlsl(
 ByteAddressBuffer cells : register(t0);
 Texture2D<float4> currentColor : register(t1);
 Texture2D<float4> previousColor : register(t2);
@@ -23,7 +54,6 @@ ByteAddressBuffer sparseIndexMap : register(t4);
 ByteAddressBuffer sparseBg : register(t5);
 RWTexture2D<float2> motion : register(u0);
 RWTexture2D<float> depth : register(u1);
-RWTexture2D<float> hudHistory : register(u2);
 SamplerState linearClamp : register(s0);
 
 float3 cell(int2 grid) {
@@ -286,10 +316,16 @@ void main(uint3 thread : SV_DispatchThreadID) {
     }
 #endif
 
-    // Either motion can follow the moving background at a stationary rim.
-    // Accumulate HUD evidence only when both warps contradict the pixel.
+    const bool nativeUi = nativeUiAt(p);
     bool hud = false;
-    if (hasColor != 0) {
+    if (hasColor == 0) {
+        hud = colorlessHud(p, geometric.xy, nativeUi);
+    } else if (nativeUi) {
+        hudHistory[p] = 0.625;
+        hud = true;
+    } else {
+        // Either motion can follow the moving background at a stationary rim.
+        // Accumulate HUD evidence only when both warps contradict the pixel.
         const float selectedSq = dot(selected.xy, selected.xy);
         const float geometricSq = dot(geometric.xy, geometric.xy);
         bool contradiction = false;
@@ -321,7 +357,6 @@ void main(uint3 thread : SV_DispatchThreadID) {
 
 // FG only. The inputs already contain half-precision motion and normal-Z depth.
 inline constexpr char cleanShader[] = R"hlsl(
-cbuffer Params : register(b0) { uint workW, workH; };
 Texture2D<float2> rawMotion : register(t1);
 Texture2D<float> rawDepth : register(t2);
 RWTexture2D<float2> motion : register(u0);
@@ -367,7 +402,11 @@ void cleanPair(int2 p, inout float3 c) {
 void main(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= workW || thread.y >= workH) return;
     float3 result = pairAt(thread.xy);
-    cleanPair(thread.xy, result);
+    // At small extents a confirmed glyph may cover just one output pixel.
+    // Keep its pair even during the short dropout grace period.
+    bool locked = false;
+    [branch] if (uiHistory != 0 && all(result == 0.0)) locked = hudHistory[thread.xy] > 0.5;
+    if (!locked) cleanPair(thread.xy, result);
     motion[thread.xy] = result.xy;
     depth[thread.xy] = result.z;
 }

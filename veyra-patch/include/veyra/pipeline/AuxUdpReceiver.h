@@ -8,7 +8,7 @@
 namespace veyra::pipeline::aux {
 
 // One receiver per configured IPv4 endpoint tuple. Input attaches during graph
-// initialization, and the render thread uses only snapshot() and copy().
+// initialization. Every data copy is checked against the selected snapshot.
 class AuxUdpReceiver {
 public:
     struct Stats {
@@ -22,6 +22,7 @@ public:
         uint64_t sequence = 0;
         LumaFingerprint lumaFp{};
         unsigned sparseCount = 0;
+        bool hasUiMask = false;
         explicit operator bool() const { return sequence != 0; }
     };
 
@@ -34,6 +35,7 @@ public:
     Snapshot snapshot(unsigned slot) const;
     bool copy(unsigned slot, const Snapshot& snapshot, std::span<uint8_t> cells) const;
     bool copySparse(unsigned slot, const Snapshot& snapshot, std::span<SparseBgCell> cells) const;
+    bool copyUiMask(unsigned slot, const Snapshot& snapshot, std::span<uint32_t> words) const;
 
 private:
     AuxUdpReceiver();

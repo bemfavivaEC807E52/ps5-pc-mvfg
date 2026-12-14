@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// One group packs 16 horizontally adjacent 4x4 cells on each of four rows.
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform texture2D ui_tex;
+layout(std430, set = 0, binding = 1) writeonly buffer UiOut { uint words[]; } mask;
+shared uint packed[4];
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_LocalInvocationID.y;
+    const uint dst = gl_GlobalInvocationID.y * 60u + gl_WorkGroupID.x;
+    if (textureSize(ui_tex, 0) != ivec2(3840, 2160))
+    {
+        if (lane == 0u)
+            mask.words[dst] = 0u;
+        return;
+    }
+
+    if (lane == 0u)
+        packed[row] = 0u;
+    barrier();
+    bool anyDrawn = false;
+    float minA = 1.0, maxA = 0.0;
+    const ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * 4;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+        {
+            const vec4 c = texelFetch(ui_tex, origin + ivec2(x, y), 0);
+            anyDrawn = anyDrawn || max(max(c.a, c.r), max(c.g, c.b)) > 4.0 / 255.0;
+            minA = min(minA, c.a);
+            maxA = max(maxA, c.a);
+        }
+
+    const uint cls = !anyDrawn ? 0u : maxA < 128.0 / 255.0 ? 1u : minA < 250.0 / 255.0 ? 2u : 3u;
+    if (cls != 0u)
+        atomicOr(packed[row], cls << (lane * 2u));
+    barrier();
+    if (lane == 0u)
+        mask.words[dst] = packed[row];
+}

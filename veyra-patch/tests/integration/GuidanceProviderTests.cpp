@@ -1429,6 +1429,7 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
 }
 
 #include "AuxLumaSyncTests.h"
+#include "AuxUiMaskGpuTests.h"
 
 } // namespace
 
@@ -1540,6 +1541,7 @@ int wmain(int argc, wchar_t** argv) {
     testAuxCameraLifecycle(ctx);
     testAuxFuseCamera(ctx);
     testAuxSparseBackground(ctx);
+    testAuxUiMask(ctx);
     testAuxSilhouette(ctx);
     testAuxNrHud(ctx);
     testAuxFuse(ctx,L"hybrid",aux::Mode::Hybrid);

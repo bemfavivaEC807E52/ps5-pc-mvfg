@@ -207,6 +207,85 @@ void write_bytes(const std::filesystem::path& path, const uint8_t* data, size_t 
     require(bool(file), "write fixture");
 }
 
+using UiWords = std::vector<uint32_t>;
+
+void test_ui(const Cells& cells, const Bytes& v3, vga3::Payload prefix, bool noisy,
+             const std::filesystem::path* directory)
+{
+    vga3::Workspace workspace{};
+    Bytes wire(vga3::max_payload + 1, 0x96u);
+    const auto encode = [&](const uint32_t* mask, size_t capacity) {
+        return vga3::encode_vga4_payload(cells.data(), width, height, wire.data(), capacity, workspace, mask);
+    };
+    const auto empty = encode(nullptr, vga3::max_payload);
+    require(empty.bytes == prefix.bytes && empty.flags == prefix.flags &&
+            !std::memcmp(wire.data(), v3.data(), prefix.bytes), "maskless VGA4 preserves VGA3 bytes");
+
+    UiWords words(vga3::ui_raw_bytes / sizeof(uint32_t));
+    uint32_t seed = 0x69412477u;
+    for (unsigned y = 0; y < vga3::ui_height; ++y)
+        for (unsigned x = 0; x < vga3::ui_width; x += 16)
+        {
+            // Text-like strips on the scoreboard and a translucent minimap.
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            const bool text = x >= 672 && x < 928 && y >= 24 && y < 104 && (y % 12) < 8;
+            const bool map = x >= 32 && x < 160 && y >= 390 && y < 510;
+            words[(y * vga3::ui_width + x) / 16] = noisy || text ? seed : map ? 0x55555555u : 0u;
+        }
+    words.front() = 0xe41b72c9u;
+    words.back() = 0xc0000000u;
+    const auto result = encode(words.data(), vga3::max_payload);
+    require(result.bytes > prefix.bytes + 16 && result.bytes <= vga3::max_payload && wire.back() == 0x96u &&
+            result.flags == (prefix.flags | 0x10u) && get_be16(wire.data()) == (get_be16(v3.data()) | 8u) &&
+            !std::memcmp(wire.data()+2, v3.data()+2, prefix.bytes-2), "VGA4 flags and VGA3 sections");
+    const uint8_t* p = wire.data() + prefix.bytes;
+    require(get_be16(p) == 960 && get_be16(p+2) == 540 && get_be16(p+4) == 2 && get_be16(p+6) == 0,
+            "VGA4 UI header");
+    p += 8;
+    const auto compressed = get_be32(p+4);
+    const auto* end = wire.data() + result.bytes;
+    const auto raw = read_block(p, end, 129600);
+    require(p == end && (noisy ? compressed == 0 : compressed > 0 && compressed < 10240),
+            "VGA4 UI compression or raw fallback");
+    for (size_t i = 0; i < words.size(); ++i)
+        require(get_le32(raw.data()+4*i) == words[i], "VGA4 little-endian UI words");
+    if (directory && !noisy)
+    {
+        write_bytes(*directory / "vga4-payload.bin", wire.data(), result.bytes);
+        write_bytes(*directory / "vga4-ui.bin", raw.data(), raw.size());
+    }
+    std::printf("VGA4 sparse=%u uiRaw=%zu uiCompressed=%u payload=%zu capacity=%zu words=%zu exact\n",
+                unsigned(get_be16(wire.data()+2)), raw.size(), compressed, result.bytes, vga3::max_payload, words.size());
+    if (noisy)
+    {
+        // Materialize every block in raw mode at once. Real sparse index
+        // deltas often compress even with incompressible motion and UI.
+        const size_t start = 8 + vga3::fingerprint_bytes;
+        Bytes full(wire.begin(), wire.begin() + start);
+        const uint8_t* source = wire.data() + start;
+        const auto append_raw = [&](size_t size) {
+            const auto decoded = read_block(source, end, size);
+            const auto offset = full.size();
+            full.resize(offset + 8);
+            vga3::store_be32(full.data() + offset, uint32_t(size));
+            full.insert(full.end(), decoded.begin(), decoded.end());
+        };
+        for (unsigned y = 0; y < height; y += vga3::strip_rows)
+            append_raw(width * std::min(vga3::strip_rows, height-y) * 6);
+        vga3::store_be32(full.data()+4, uint32_t(full.size()-start));
+        append_raw(vga3::sparse_limit * 9);
+        require(source == wire.data()+prefix.bytes, "VGA4 exact sparse extent");
+        full.insert(full.end(), source, end);
+        require(full.size() == vga3::max_payload &&
+                decode_primary(full.data()+start,full.data()+start+get_be32(full.data()+4),true) == expected_primary(cells),
+                "VGA4 maximum raw payload and exact primary");
+        std::printf("VGA4 all-raw payload=%zu datagrams=%zu\n",full.size(),(full.size()+1139)/1140);
+        wire[result.bytes-1] = 0xee;
+        require(!encode(words.data(), result.bytes-1).bytes && wire[result.bytes-1] == 0xee,
+                "VGA4 undersized output rejected without overflow");
+    }
+}
+
 void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path* directory)
 {
     std::vector<uint32_t> eligible;
@@ -286,6 +365,9 @@ void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path*
         write_bytes(*directory / "vga3-fingerprint.bin", fp, vga3::fingerprint_bytes);
         write_bytes(*directory / "vga3-sparse.bin", sparse_reference.data(), sparse_reference.size());
     }
+    test_ui(cells, wire, payload, false, directory);
+    if (qualifying > vga3::sparse_limit)
+        test_ui(cells, wire, payload, true, nullptr);
 }
 
 void benchmark(const char* name, const Cells& cells)

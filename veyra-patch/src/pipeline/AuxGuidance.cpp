@@ -202,7 +202,7 @@ bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
 
 bool validEntry(const Entry& e, uint64_t now, bool embedded = false) {
     const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
-        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0);
+        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK : 0);
     return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
         !(e.flags & ~allowedFlags) && !e.reserved &&
@@ -342,7 +342,8 @@ struct CleanSync {
                 if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
                     mismatch = e;
             }
-            if (!c.fresh || std::memcmp(&c.entry, &e, sizeof(e)) == 0) continue;
+            if (!c.fresh || (snapshot.sequence == c.udpSnapshot.sequence &&
+                             std::memcmp(&c.entry, &e, sizeof(e)) == 0)) continue;
             if (udp) {
                 if (!udp->copy(i, snapshot, {c.payload,e.bytes})) {
                     c.fresh = false;
@@ -798,9 +799,6 @@ private:
 // Two Q12.4 motion components + UNORM16 reversed-infinite depth in 6 bytes.
 // Convert geometry to FSR's existing normal-Z 0.1..1000 metre projection.
 constexpr char unpack[] = R"(
-cbuffer Params : register(b0) {
-    uint workW, workH, gridW, gridH, renderW, renderH; float sourceNear;
-};
 ByteAddressBuffer cells : register(t0);
 RWTexture2D<float2> motion : register(u0);
 RWTexture2D<float>  depth  : register(u1);
@@ -813,11 +811,13 @@ void main(uint3 p : SV_DispatchThreadID) {
     uint xy = (index&1) ? ((words.x>>16) | (words.y<<16)) : words.x;
     uint z = (index&1) ? (words.y>>16) : (words.y&65535u);
     int2 pixels = int2(asint(xy<<16)>>16, asint(xy)>>16);
-    motion[p.xy] = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
+    float2 mv = (float2(pixels)/16.0) * float2(workW,workH)/float2(renderW,renderH);
+    bool hud = colorlessHud(p.xy, mv, nativeUiAt(p.xy));
+    motion[p.xy] = hud ? float2(0,0) : mv;
 #if AUX_NR
-    depth[p.xy] = z/65535.0;
+    depth[p.xy] = hud ? 1.0 : z/65535.0;
 #else
-    depth[p.xy] = saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
+    depth[p.xy] = hud ? 0.0 : saturate((1000.0/999.9) * (1.0 - 0.1*(z/65535.0)/sourceNear));
 #endif
 })";
 
@@ -908,17 +908,20 @@ struct alignas(16) AuxDispatchParams {
     uint32_t w, h, gw, gh, rw, rh;
     float nearM;
     uint32_t flow, resetHud, hasColor;
-    uint32_t sparseCount = 0, padding = 0;
+    uint32_t sparseCount = 0, uiHistory = 0;
     float camRows[3][4]{};
     float camScale[2]{};
     uint32_t useCamCandidate = 0;
     float camPad = 0;
+    uint32_t uiW = 0, uiH = 0, uiFlags = 0, hasUiMask = 0;
 };
 static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
+static_assert(offsetof(AuxDispatchParams,uiHistory) == 44);
 static_assert(offsetof(AuxDispatchParams,camRows) == 48);
 static_assert(offsetof(AuxDispatchParams,camScale) == 96);
 static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
-static_assert(sizeof(AuxDispatchParams) == 112);
+static_assert(offsetof(AuxDispatchParams,uiW) == 112 && offsetof(AuxDispatchParams,hasUiMask) == 124);
+static_assert(sizeof(AuxDispatchParams) == 128);
 
 struct Input::Impl {
     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
@@ -931,7 +934,7 @@ struct Input::Impl {
     ULONGLONG retryAt = 0;
     struct Outputs {
         unsigned width = 0, height = 0, descriptorBase = 0;
-        bool ready = false, hudReset = true;
+        bool ready = false, hudReset = true, uiHistory = false;
         ComPtr<ID3D12PipelineState> unpack, fuse, clean;
         ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
     } fg, nr;
@@ -943,6 +946,8 @@ struct Input::Impl {
     static constexpr size_t sparseIndexOffset = (maxPayload + 4 + 15) & ~size_t{15};
     static constexpr size_t sparseEntryOffset = sparseIndexOffset + maxGridW * maxGridH * sizeof(uint16_t);
     static constexpr size_t sparseUploadBytes = sparseEntryOffset + maxSparse * sizeof(SparseBgCell);
+    static constexpr size_t uiOffset = (sparseUploadBytes + 15) & ~size_t{15};
+    static_assert(uiOffset % 16 == 0);
     static_assert(sparseIndexOffset % 16 == 0 && sparseEntryOffset % 16 == 0);
     static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,quadMask) == 10);
     Marker last{};
@@ -972,6 +977,7 @@ struct Input::Impl {
     uint8_t* mapped[2]{};
     unsigned sparseCounts[2]{};
     bool sparseEnabled = false;
+    bool uiEnabled = false, uiValid[2]{};
     // These bits belong to the next graph submission for this upload parity.
     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
     bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -1031,6 +1037,7 @@ struct Input::Impl {
     void invalidateOutputs() {
         fg.ready = nr.ready = false;
         fg.hudReset = nr.hudReset = true;
+        fg.uiHistory = nr.uiHistory = false;
         clearCameraMotion();
     }
 
@@ -1116,10 +1123,13 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     wchar_t sparseSetting[2]{};
     p.sparseEnabled = p.udp && p.configured != Mode::Raw &&
         (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
+    wchar_t uiSetting[2]{};
+    p.uiEnabled = p.udp && (GetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",uiSetting,2) != 1 || uiSetting[0] != L'0');
     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
-    D3D12_ROOT_PARAMETER params[6]{};
+    // 32 constants, four root SRVs and two tables = 42 DWORDs.
+    D3D12_ROOT_PARAMETER params[7]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -1132,6 +1142,8 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     params[4].Descriptor={4,0};
     params[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[5].Descriptor={5,0};
+    params[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[6].Descriptor={6,0};
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -1146,7 +1158,9 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
                              ComPtr<ID3D12PipelineState>& pso) {
         ComPtr<ID3DBlob> shader, errors;
         const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {nullptr,nullptr}};
-        if (FAILED(D3DCompile(text, bytes, name, defines, nullptr, "main", "cs_5_1",
+        std::string source(auxShaderCommon);
+        source.append(text,bytes);
+        if (FAILED(D3DCompile(source.data(), source.size(), name, defines, nullptr, "main", "cs_5_1",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors))) {
             if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
             return false;
@@ -1186,7 +1200,14 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
         if (!compile(unpack,sizeof(unpack)-1,reversed ? "AuxUnpackNr" : "AuxUnpack",reversed,out.unpack) ||
             !texture(DXGI_FORMAT_R16G16_FLOAT,out.motion,D3D12_RESOURCE_STATE_COMMON) ||
             !texture(DXGI_FORMAT_R32_FLOAT,out.depth,D3D12_RESOURCE_STATE_COMMON)) return false;
-        if (p.configured == Mode::Raw) return true;
+        if (p.configured == Mode::Raw) {
+            if (p.uiEnabled) return texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC nullHud{};
+            nullHud.Format = DXGI_FORMAT_R32_FLOAT;
+            nullHud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nullHud,handle);
+            return true;
+        }
         if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
             !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
         if (reversed) return true;
@@ -1202,7 +1223,7 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     if (!initializeOutput(p.fg,width,height,false) || (nrW && !initializeOutput(p.nr,nrW,nrH,true))) return false;
     heap.Type=D3D12_HEAP_TYPE_UPLOAD; desc={};
     desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width=p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
+    desc.Width=p.uiEnabled ? Impl::uiOffset + uiRawBytes : p.sparseEnabled ? Impl::sparseUploadBytes : maxPayload+4;
     desc.Height=1;
     desc.DepthOrArraySize=desc.MipLevels=1; desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     const D3D12_RANGE noRead{0,0};
@@ -1218,6 +1239,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     auto& p = *p_;
     // The next FG record can only expose a solution for this fresh upload.
     p.clearCameraMotion();
+    p.uiValid[0] = p.uiValid[1] = false;
     const Marker previous = p.last;
     p.last = current;
     if (reset || (current && current.stream != p.meta.stream)) {
@@ -1232,11 +1254,18 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
     // If a discarded list never reached submitted(), its outputs are not ready.
     p.fgRecorded[parity] = p.nrRecorded[parity] = false;
     const auto now = qpcUs();
-    const auto stageSparse = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
-        if (!p.sparseEnabled || !selection.mvValid || !snapshot.sparseCount || snapshot.sparseCount > maxSparse) return;
-        auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
+    const auto stageLayers = [&](const AuxUdpReceiver::Snapshot& snapshot, const Selection& selection) {
+        if (!snapshot || !selection.mvValid) return;
         const auto index = snapshot.entry.frame % slots;
-        if (p.udp->copySparse(index, snapshot, cells)) p.stageSparse(parity, cells);
+        if (p.uiEnabled && snapshot.hasUiMask) {
+            // A failed sequence check leaves any copied bytes inaccessible to the GPU.
+            auto* words = reinterpret_cast<uint32_t*>(p.mapped[parity] + Impl::uiOffset);
+            p.uiValid[parity] = p.udp->copyUiMask(index,snapshot,{words,uiWords});
+        }
+        if (p.sparseEnabled && snapshot.sparseCount && snapshot.sparseCount <= maxSparse) {
+            auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
+            if (p.udp->copySparse(index,snapshot,cells)) p.stageSparse(parity,cells);
+        }
     };
     if (current || !thumbnail || !thumbnail->valid) {
         if (current && p.sync.previous.valid) {
@@ -1277,7 +1306,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
                 }
                 const bool bad = (e.flags & FLAG_MV_INVALID) || motionFailsSanity(payload, unsigned(e.gridW)*e.gridH);
                 result = p.stage(e, payload, parity, bad);
-                stageSparse(udpSnapshot, result);
+                stageLayers(udpSnapshot, result);
                 if (!p.udp && estimateFgCameraMotion && result.mvValid)
                     std::memcpy(p.markerCameraPayload.data(),payload,e.bytes);
             }
@@ -1321,7 +1350,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
 
     auto result = p.stage(candidate->entry, candidate->payload, parity, candidate->badMotion());
     if (p.sync.depthOnly) result.mvValid = false;
-    stageSparse(candidate->udpSnapshot, result);
+    if (p.sync.stats.state != SyncState::Search) stageLayers(candidate->udpSnapshot, result);
     if (!result.mvValid) ++p.sync.stats.mvFallback;
     if (estimateFgCameraMotion && result.depthValid && result.mvValid &&
         !reset && !p.sync.cut && !p.sync.streamChanged && !p.sync.slipped)
@@ -1355,8 +1384,17 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     list->SetDescriptorHeaps(1,heaps);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
+    // Fallback suppresses the current mask. Only invalidateOutputs resets history.
+    out.uiHistory |= uiValid[parity];
     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
+    c.uiHistory = out.uiHistory;
+    if (uiValid[parity]) {
+        c.uiW = uiWidth;
+        c.uiH = uiHeight;
+        c.uiFlags = meta.reserved;
+        c.hasUiMask = 1;
+    }
     if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
     if (active != Mode::Raw && hasColor && camera && camera->valid) {
         for (unsigned row = 0; row < 3; ++row) {
@@ -1370,6 +1408,7 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     list->SetComputeRoot32BitConstants(0,sizeof(c)/sizeof(uint32_t),&c,0);
     const auto uploadAddress = upload[parity]->GetGPUVirtualAddress();
     list->SetComputeRootShaderResourceView(1,uploadAddress);
+    list->SetComputeRootShaderResourceView(6,uploadAddress + (c.hasUiMask ? uiOffset : 0));
     if (active != Mode::Raw) {
         list->SetComputeRootShaderResourceView(4,uploadAddress + (c.sparseCount ? sparseIndexOffset : 0));
         list->SetComputeRootShaderResourceView(5,uploadAddress + (c.sparseCount ? sparseEntryOffset : 0));
@@ -1384,24 +1423,25 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         const unsigned base = out.descriptorBase + 3 + 3*parity;
         writeSrvs(base,inputs.current,inputs.previous,inputs.flow);
         list->SetComputeRootDescriptorTable(3,gpu(base));
-        out.hudReset = !hasColor;
+        out.hudReset = !hasColor && !out.uiHistory;
     }
+    if (out.uiHistory) out.hudReset = false;
     list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
+    D3D12_RESOURCE_BARRIER hudBarrier{};
+    hudBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    hudBarrier.UAV.pResource = out.hud.Get();
     if (clean) {
         const D3D12_RESOURCE_BARRIER between[] = {
-            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv)};
-        list->ResourceBarrier(2,between);
+            change(out.rawMotion.Get(),uav,srv), change(out.rawDepth.Get(),uav,srv), hudBarrier};
+        list->ResourceBarrier(out.uiHistory ? 3 : 2,between);
         list->SetPipelineState(out.clean.Get());
         list->SetComputeRootDescriptorTable(2,gpu(out.descriptorBase));
         list->SetComputeRootDescriptorTable(3,gpu(rawSrvs));
         list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
     }
-    D3D12_RESOURCE_BARRIER after[] = {change(mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
-        change(z,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON), {}};
-    after[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    after[2].UAV.pResource = out.hud.Get();
-    // This UAV is private to AuxFuse and stays in UAV state between passes.
-    list->ResourceBarrier(active == Mode::Raw || !hasColor ? 2 : 3, after);
+    const D3D12_RESOURCE_BARRIER after[] = {change(mv,uav,D3D12_RESOURCE_STATE_COMMON),
+        change(z,uav,D3D12_RESOURCE_STATE_COMMON), hudBarrier};
+    list->ResourceBarrier(out.uiHistory || (active != Mode::Raw && hasColor) ? 3 : 2, after);
 }
 
 Mode Input::record(ID3D12GraphicsCommandList* list, unsigned parity, const FusionInputs& inputs) {

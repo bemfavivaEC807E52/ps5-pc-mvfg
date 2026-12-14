@@ -20,6 +20,12 @@ constexpr uint32_t FLAG_CUT = 0x01u;
 constexpr uint32_t FLAG_MV_INVALID = 0x02u;
 constexpr uint32_t FLAG_HAS_LUMA_FP = 0x04u;
 constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
+constexpr uint32_t FLAG_HAS_UI_MASK = 0x10u;
+constexpr unsigned uiWidth = 960, uiHeight = 540, uiBpp = 2;
+constexpr unsigned uiRawBytes = uiWidth * uiHeight * uiBpp / 8;
+constexpr unsigned uiWords = uiRawBytes / sizeof(uint32_t);
+using UiMask = std::array<uint32_t, uiWords>;
+static_assert(sizeof(UiMask) == 129600 && uiWords == 32400);
 constexpr unsigned lumaFpW = 16, lumaFpH = 9, maxSparse = 4096;
 using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
 

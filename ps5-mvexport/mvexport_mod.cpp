@@ -3,20 +3,23 @@
  * Zero Lossless.dll, zero reghook, zero extra 4K display buffers, zero on-console frame generation,
  * zero flip-rate override. Hooks:
  *   1. Fallback upscaler vtable slot 13 (0xb3d2db0) -> copies MV/Depth/Colour 32B GPU descriptors.
- *   2. sceAgcDcbSetFlip GOT (0xa3eb6c0) -> flushes L2, inlines 1 compute dispatch (320x180 closest-depth
- *      downsample + bad-vector scan), then forwards original sceAgcDcbSetFlip untouched.
+ *   2. sceAgcDcbSetFlip -> inlines the 320x180 export and optional VGA4 UI dispatch, stamps
+ *      a separate GPU completion label, then forwards original sceAgcDcbSetFlip untouched.
+ *   3. scePadReadState -> optional pre-input pacing (/data/ps5-mv-antilag, default off).
  *
  * The build worker records PM4 for the next flip. The send worker:
  *   - Polls GPU completion marker, flushes CPU cache on the ring slot, computes live bad-vector stats.
  *   - Logs telemetry every 120 frames to /data/ps5-framegen-logs/ps5-mvexport.txt.
  *   - On /data/ps5-mv-capture: saves 5 binary snapshots (/data/ps5-mvexport-00-<seq>.bin .. 04-<seq>.bin).
- *   - On /data/ps5-mv-udp.txt ("<ip> <port> <vga3|vga2|vga1|raw160>"): streams live UDP packets to PC.
- *   - On /data/ps5-mvexport-stop: restores both hooks cleanly and exits.
+ *   - On /data/ps5-mv-udp.txt ("<ip> <port> <vga4|vga3|vga2|vga1|raw160>"): streams UDP packets to PC.
+ *   - On /data/ps5-mvexport-stop: restores the hooks and exits.
  */
 #include "GS/Renderers/Vulkan/VKLoader.h"
 #include "vk_mem_alloc.h"
 #include "alloc_shared.h"
 #include "mvexport_spv.h"
+#include "mvexport_ui_spv.h"
+#include "mvexport_ui.h"
 #include "vga3_codec.h"
 
 #include <arpa/inet.h>
@@ -54,6 +57,7 @@ int mprotect(void *addr, size_t len, int prot);
 int setenv(const char *name, const char *value, int overwrite);
 uint64_t sceKernelGetTscFrequency(void);
 int64_t sceKernelGetDirectMemorySize(void);
+int sceKernelQueryMemoryProtection(void *addr, void **start, void **end, uint32_t *prot) __attribute__((weak));
 int32_t sceKernelAllocateDirectMemory(int64_t searchStart, int64_t searchEnd, size_t len, size_t alignment,
                                       int memoryType, int64_t *physAddrOut);
 int32_t sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags, int64_t directMemoryStart,
@@ -168,6 +172,13 @@ static uint64_t g_mv_slot_addr = 0;
 static uint64_t g_mv_orig = 0;
 static uint64_t g_mv_seq = 0;
 static uint64_t g_mv_revision = 0;
+// A nonzero token publishes one verified descriptor to the build and flip threads.
+// Revoking it also invalidates already-recorded UI passes and pending ring readbacks.
+static uint64_t g_ui_mapped = 0;
+static uint64_t g_ui_revision = 0;
+static uint32_t g_ui_words[8];
+static bool g_ui_ready = false;
+static bool g_ui_auto_disarmed = false;
 static uint64_t g_mv_words[3][4];
 static uint64_t g_mv_projection = 0;
 static uint32_t g_mv_cut = 0;
@@ -203,7 +214,10 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
             __atomic_store_n(&g_mv_projection, projection, __ATOMIC_RELAXED);
             __atomic_store_n(&g_mv_cut, uint32_t(((q[7] >> 40) & 0xffu) != 0), __ATOMIC_RELAXED);
             if (changed)
+            {
                 __atomic_add_fetch(&g_mv_revision, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&g_mv_seq, s + 2, __ATOMIC_RELEASE);
         }
     }
@@ -306,6 +320,9 @@ struct inline_slot
     uint32_t cut;
     float fov, near_m;
     uint32_t buf[INLINE_MAX_WORDS];
+    uint64_t ui_generation;
+    uint32_t ui_words;
+    uint32_t ui_buf[INLINE_MAX_WORDS];
 };
 
 static inline_slot g_slots[RING_N];
@@ -315,10 +332,16 @@ static VkCommandPool g_cpool = VK_NULL_HANDLE;
 static VkCommandBuffer g_cmds[RING_N] = {};
 static VkPipelineLayout g_playout = VK_NULL_HANDLE;
 static VkPipeline g_pipe = VK_NULL_HANDLE;
-static VkImageView g_views[3] = {};
+static VkImageView g_views[4] = {};
 static VkDescriptorSet g_sets[RING_N] = {};
 static VkBuffer g_ring_bufs[RING_N] = {};
 static vga3::Cell *g_ring_mapped[RING_N] = {};
+static VkPipelineLayout g_ui_layout = VK_NULL_HANDLE;
+static VkPipeline g_ui_pipe = VK_NULL_HANDLE;
+static VkCommandBuffer g_ui_cmds[RING_N] = {};
+static VkDescriptorSet g_ui_sets[RING_N] = {};
+static VkBuffer g_ui_bufs[RING_N] = {};
+static uint32_t *g_ui_data[RING_N] = {};
 static volatile uint32_t *g_marker = nullptr;
 
 static uint64_t g_orig_setflip = 0;
@@ -336,6 +359,14 @@ static_assert(INLINED_Q_SIZE > RING_N && (INLINED_Q_SIZE & (INLINED_Q_SIZE - 1))
 static uint64_t g_inlined_q[INLINED_Q_SIZE];
 alignas(64) static uint32_t g_q_write = 0;
 alignas(64) static uint32_t g_q_read = 0;
+
+static uint64_t ui_generation(uint64_t revision)
+{
+    const uint64_t token = __atomic_load_n(&g_ui_mapped, __ATOMIC_ACQUIRE);
+    return token && __atomic_load_n(&g_ui_ready, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_ui_revision, __ATOMIC_RELAXED) == revision &&
+           __atomic_load_n(&g_mv_revision, __ATOMIC_ACQUIRE) == revision ? token : 0;
+}
 
 static void inline_export_into(void *cb, uint64_t prev)
 {
@@ -395,11 +426,16 @@ static void inline_export_into(void *cb, uint64_t prev)
         __atomic_store_n(&s.state, SLOT_FREE, __ATOMIC_RELEASE);
         return;
     }
+    // The mapping, UDP mode or content guard may have changed since recording.
+    // Only one stream is submitted. Both use this slot's original completion marker.
+    if (s.ui_generation && s.ui_generation != ui_generation(revision))
+        s.ui_generation = 0;
+    const uint32_t nw = s.ui_generation ? s.ui_words : s.words;
     /* Flush game render targets right before inlining our compute dispatch (skip during 2D idle flips). */
     (void)sceAgcCbReleaseMem(cb, 45, 12, 1, 0, nullptr, 0, 0, 0, 1, 0, 0);
-    uint32_t *const p = sceAgcCbNop(cb, s.words);
+    uint32_t *const p = sceAgcCbNop(cb, nw);
     const int64_t delta = p ? (int64_t)(c->up - p) : -1;
-    if (!p || (delta != (int64_t)s.words && delta != (int64_t)s.words + 1))
+    if (!p || (delta != (int64_t)nw && delta != (int64_t)nw + 1))
     {
         if (__atomic_load_n(&g_inline_hits, __ATOMIC_RELAXED) == 0)
             g_inline_ok = false;
@@ -407,9 +443,9 @@ static void inline_export_into(void *cb, uint64_t prev)
         __atomic_store_n(&s.state, SLOT_FREE, __ATOMIC_RELEASE);
         return;
     }
-    memcpy(p, s.buf, (size_t)s.words * sizeof(uint32_t));
-    if (delta == (int64_t)s.words + 1)
-        p[s.words] = 0xffff1000u;
+    memcpy(p, s.ui_generation ? s.ui_buf : s.buf, (size_t)nw * sizeof(uint32_t));
+    if (delta == (int64_t)nw + 1)
+        p[nw] = 0xffff1000u;
     s.flip_tsc = tsc();
     g_last_flip_mv_seq = mv_seq;
     g_inlined_q[write & (INLINED_Q_SIZE - 1)] = prev;
@@ -417,13 +453,19 @@ static void inline_export_into(void *cb, uint64_t prev)
     __atomic_add_fetch(&g_inline_hits, 1, __ATOMIC_RELAXED);
 }
 
+#include "antilag_mv.h"
+
 static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
     if (__atomic_load_n(&g_armed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE))
     {
+        const uint64_t flip_entry = tsc();
         const uint64_t prev = __atomic_load_n(&g_flip_seq, __ATOMIC_RELAXED);
+        const uint64_t n = prev + 1;
+        al_flip_entry(prev, flip_entry);
         inline_export_into((void *)a, prev);
-        __atomic_store_n(&g_flip_seq, prev + 1, __ATOMIC_RELEASE);
+        al_flip((void *)a, (int32_t)b, n);
+        __atomic_store_n(&g_flip_seq, n, __ATOMIC_RELEASE);
     }
     /* Variant T: always forward the original flip completely untouched (zero added PS5 display latency). */
     return ((fn6_t)g_orig_setflip)(a, b, c, d, e, f);
@@ -435,10 +477,12 @@ static bool write_setflip_got(uint64_t val)
     if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
         return false;
     *(volatile uint64_t *)(uintptr_t)SETFLIP_GOT = val;
+    if (mprotect((void *)(uintptr_t)page, 0x4000, 0x1) != 0)
+        flog(EXP_LOG, "mvexport: failed to restore read-only SetFlip page errno=%d\n", errno);
     return true;
 }
 
-/* ---------------- CRC32 + VGA1/VGA2 UDP streaming ---------------- */
+/* ---------------- CRC32 + VGA1..VGA4 UDP streaming ---------------- */
 static uint32_t g_crc_tbl[256];
 static void init_crc32(void)
 {
@@ -475,7 +519,7 @@ static bool parse_ipv4(const char *s, uint32_t *out_net)
     return true;
 }
 
-enum UdpMode { UDP_OFF = 0, UDP_VGA2 = 1, UDP_VGA1_320 = 2, UDP_VGA1_160 = 3, UDP_VGA3 = 4 };
+enum UdpMode { UDP_OFF = 0, UDP_VGA2 = 1, UDP_VGA1_320 = 2, UDP_VGA1_160 = 3, UDP_VGA3 = 4, UDP_VGA4 = 5 };
 static int g_udp_fd = -1;
 static struct sockaddr_in g_udp_dst = {};
 static UdpMode g_udp_mode = UDP_OFF;
@@ -484,28 +528,24 @@ static uint16_t g_disp_w = 2560u, g_disp_h = 1440u;
 static uint64_t g_udp_ok = 0, g_udp_err = 0, g_udp_bytes_acc = 0, g_udp_enc_us_acc = 0, g_udp_send_us_acc = 0;
 static int g_udp_last_errno = 0;
 
-static void poll_udp_cfg(void)
+static UdpMode poll_udp_cfg(void)
 {
     FILE *f = fopen("/data/ps5-mv-udp.txt", "r");
     if (!f)
-    {
-        g_udp_mode = UDP_OFF;
-        return;
-    }
+        return UDP_OFF;
     char ip[64] = {}, mode_str[32] = {};
     unsigned port = 45941, dw = 0, dh = 0;
     int got = fscanf(f, "%63s %u %31s %u %u", ip, &port, mode_str, &dw, &dh);
     fclose(f);
     uint32_t net_ip = 0;
     if (got < 2 || !parse_ipv4(ip, &net_ip) || port == 0 || port > 65535)
-    {
-        g_udp_mode = UDP_OFF;
-        return;
-    }
+        return UDP_OFF;
     UdpMode m = UDP_VGA2;
     if (got >= 3)
     {
-        if (strcmp(mode_str, "vga3") == 0)
+        if (strcmp(mode_str, "vga4") == 0)
+            m = UDP_VGA4;
+        else if (strcmp(mode_str, "vga3") == 0)
             m = UDP_VGA3;
         else if (strcmp(mode_str, "vga1") == 0 || strcmp(mode_str, "raw320") == 0)
             m = UDP_VGA1_320;
@@ -529,8 +569,7 @@ static void poll_udp_cfg(void)
         {
             g_udp_last_errno = errno;
             flog(EXP_LOG, "udp: socket() failed errno=%d\n", g_udp_last_errno);
-            g_udp_mode = UDP_OFF;
-            return;
+            return UDP_OFF;
         }
         int sndbuf = 1024 * 1024;
         (void)setsockopt(g_udp_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -542,8 +581,132 @@ static void poll_udp_cfg(void)
     g_udp_dst.sin_family = AF_INET;
     g_udp_dst.sin_port = htons((uint16_t)port);
     memcpy(&g_udp_dst.sin_addr, &net_ip, 4);
-    g_udp_mode = m;
+    return m;
 }
+
+// The sender owns file I/O, memory queries and content checks. The build and
+// render threads only inspect the published token and immutable slot data.
+struct ui_control
+{
+    static constexpr const char *path = "/data/ps5-mv-uidesc.txt";
+    uint64_t revision = UINT64_MAX, serial = 0, addr = 0;
+    uint64_t high_since = 0, last_sample = 0;
+    struct timespec mtime = {};
+    bool present = false, manual = false;
+    uint32_t descriptor[8] = {};
+
+    bool refresh_override()
+    {
+        struct stat st = {};
+        const bool found = stat(path, &st) == 0;
+        if (found == present && (!found || (mtime.tv_sec == st.st_mtim.tv_sec && mtime.tv_nsec == st.st_mtim.tv_nsec)))
+            return false;
+        present = found;
+        mtime = st.st_mtim;
+        manual = false;
+        if (found)
+        {
+            char text[256] = {};
+            FILE *f = fopen(path, "r");
+            if (f)
+            {
+                const size_t bytes = fread(text, 1, sizeof(text), f);
+                manual = !ferror(f) && bytes < sizeof(text) && !memchr(text, 0, bytes) &&
+                         mv_ui::parse_descriptor(text, descriptor);
+                fclose(f);
+            }
+            if (!manual)
+                flog(EXP_LOG, "ui_mask: invalid %s, using built-in profile\n", path);
+        }
+        return true;
+    }
+
+    void poll(bool periodic)
+    {
+        if (g_udp_mode != UDP_VGA4 || !__atomic_load_n(&g_ui_ready, __ATOMIC_ACQUIRE))
+            return;
+        const uint64_t rev = __atomic_load_n(&g_mv_revision, __ATOMIC_ACQUIRE);
+        if (!periodic && revision == rev)
+            return;
+        const bool changed = (periodic && refresh_override()) || revision != rev;
+        if (changed)
+        {
+            __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            revision = rev;
+            g_ui_auto_disarmed = false;
+            high_since = 0;
+        }
+        if (g_ui_auto_disarmed)
+            return;
+
+        uint32_t images[3][8], rw, rh;
+        uint64_t snapshot_rev;
+        if (!mv_snapshot(images, &rw, &rh, &snapshot_rev) || snapshot_rev != rev)
+        {
+            __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        const int64_t direct_bytes = sceKernelGetDirectMemorySize();
+        if (!manual && (direct_bytes < 0 || !mv_ui::known_descriptor(uint64_t(direct_bytes), rh, descriptor)))
+        {
+            __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            if (changed || addr)
+                flog(EXP_LOG, "ui_mask: untrusted direct memory (%lld bytes), no built-in profile\n",
+                     (long long)direct_bytes);
+            addr = high_since = 0;
+            return;
+        }
+        const bool valid = mv_ui::mapped(sceKernelQueryMemoryProtection, descriptor);
+        const bool was_valid = ui_generation(rev) != 0;
+        if (!valid || !was_valid || addr != mv_ui::base(descriptor))
+        {
+            __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            high_since = 0;
+            addr = mv_ui::base(descriptor);
+            if (changed || valid != was_valid)
+                flog(EXP_LOG, "ui_mask: %s base=%#llx meta=%#llx render=%ux%u mapped=%d\n",
+                     manual ? "override" : "profile", (unsigned long long)addr,
+                     (unsigned long long)descriptor[7] << 16, rw, rh, valid);
+            if (!valid)
+                return;
+            for (int i = 0; i < 8; ++i)
+                __atomic_store_n(&g_ui_words[i], descriptor[i], __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ui_revision, rev, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ui_mapped, ++serial, __ATOMIC_RELEASE);
+            // An apply or a failed UI recording can race a mapping query.
+            if (__atomic_load_n(&g_mv_revision, __ATOMIC_ACQUIRE) != rev ||
+                !__atomic_load_n(&g_ui_ready, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+        }
+    }
+
+    const uint32_t *read_mask(const inline_slot &s, uint32_t si)
+    {
+        if (!s.ui_generation || s.ui_generation != ui_generation(s.mv_revision))
+        {
+            high_since = 0;
+            return nullptr;
+        }
+        const uint32_t *words = g_ui_data[si];
+        ps5vk_flush_cpu_cache(words, vga3::ui_raw_bytes);
+        const uint32_t count = mv_ui::nonempty_cells(words);
+        // Time the actual exported flips, excluding pauses and gaps in the stream.
+        if (count <= vga3::ui_width * vga3::ui_height / 2)
+            high_since = 0;
+        else if (!high_since || s.flip_tsc - last_sample > g_tsc_hz / 4)
+            high_since = s.flip_tsc;
+        else if (s.flip_tsc - high_since > 2 * g_tsc_hz)
+        {
+            __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+            g_ui_auto_disarmed = true;
+            flog(EXP_LOG, "ui_mask: auto-disarmed (>50%% non-zero for >2s; base=%#llx; override via %s)\n",
+                 (unsigned long long)addr, path);
+            return nullptr;
+        }
+        last_sample = s.flip_tsc;
+        return s.ui_generation == ui_generation(s.mv_revision) ? words : nullptr;
+    }
+};
 
 static uint8_t g_raw_payload[GRID_CELLS * 6u];
 static uint8_t g_comp_payload[vga3::max_payload];
@@ -554,7 +717,8 @@ static bool valid_fov(float fov)
     return fov >= 0.1f && fov <= 3.1f;
 }
 
-static void send_udp_frame(const vga3::Cell *cells, uint64_t frame_b, uint32_t rw, uint32_t rh, uint32_t flags,
+static void send_udp_frame(const vga3::Cell *cells, const uint32_t *ui_words,
+                           uint64_t frame_b, uint32_t rw, uint32_t rh, uint32_t flags,
                            float camera_near, float fov_y, uint64_t src_us)
 {
     if (g_udp_mode == UDP_OFF || g_udp_fd < 0)
@@ -567,12 +731,15 @@ static void send_udp_frame(const vga3::Cell *cells, uint64_t frame_b, uint32_t r
     const char *magic = "VGA1";
     uint8_t ver = 1;
 
-    if (g_udp_mode == UDP_VGA3)
+    if (g_udp_mode == UDP_VGA3 || g_udp_mode == UDP_VGA4)
     {
-        magic = "VGA3";
-        ver = 3;
-        const vga3::Payload encoded = vga3::encode_vga3_payload(cells, GRID_W, GRID_H, g_comp_payload,
-                                                               sizeof(g_comp_payload), g_codec_workspace);
+        const bool vga4 = g_udp_mode == UDP_VGA4;
+        magic = vga4 ? "VGA4" : "VGA3";
+        ver = vga4 ? 4 : 3;
+        const vga3::Payload encoded = vga4 ?
+            vga3::encode_vga4_payload(cells, GRID_W, GRID_H, g_comp_payload, sizeof(g_comp_payload),
+                                      g_codec_workspace, ui_words) :
+            vga3::encode_vga3_payload(cells, GRID_W, GRID_H, g_comp_payload, vga3::max_vga3_payload, g_codec_workspace);
         payload_len = encoded.bytes;
         flags |= encoded.flags;
         payload = g_comp_payload;
@@ -582,7 +749,7 @@ static void send_udp_frame(const vga3::Cell *cells, uint64_t frame_b, uint32_t r
         magic = "VGA2";
         ver = 2;
         payload_len = vga3::encode_primary_strips<false>(cells, GRID_W, GRID_H, g_comp_payload,
-                                                         sizeof(g_comp_payload), g_codec_workspace);
+                                                         vga3::max_vga3_payload, g_codec_workspace);
         payload = g_comp_payload;
     }
     else if (g_udp_mode == UDP_VGA1_160)
@@ -758,12 +925,9 @@ alignas(0x4000) static uint8_t g_build_stack[4u * 1024u * 1024u];
 alignas(0x4000) static uint8_t g_send_stack[8u * 1024u * 1024u];
 static pthread_t g_build_thread;
 
-static uint32_t record_inline(uint32_t si, uint64_t seq, uint32_t words[3][8], uint32_t rw, uint32_t rh)
+static uint32_t record_inline(uint32_t si, uint64_t seq, uint32_t rw, uint32_t rh, const uint32_t *ui_words)
 {
-    for (int i = 0; i < 3; i++)
-        ps5vk_ps5_set_raw_view(g_views[i], words[i]);
-
-    VkCommandBuffer cmd = g_cmds[si];
+    VkCommandBuffer cmd = ui_words ? g_ui_cmds[si] : g_cmds[si];
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return 0;
@@ -773,11 +937,18 @@ static uint32_t record_inline(uint32_t si, uint64_t seq, uint32_t words[3][8], u
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_playout, 0, 1, &g_sets[si], 0, nullptr);
     vkCmdPushConstants(cmd, g_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (GRID_W + 7u) / 8u, (GRID_H + 7u) / 8u, 1u);
+    if (ui_words)
+    {
+        ps5vk_ps5_set_raw_view(g_views[3], ui_words);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ui_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ui_layout, 0, 1, &g_ui_sets[si], 0, nullptr);
+        vkCmdDispatch(cmd, vga3::ui_width / 16u, vga3::ui_height / 4u, 1u);
+    }
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
         return 0;
 
-    return ps5vk_ps5_build_inline(cmd, g_slots[si].buf, INLINE_MAX_WORDS, nullptr, 0,
-                                  (uint32_t *)g_marker, (uint32_t)seq);
+    uint32_t *dst = ui_words ? g_slots[si].ui_buf : g_slots[si].buf;
+    return ps5vk_ps5_build_inline(cmd, dst, INLINE_MAX_WORDS, nullptr, 0, (uint32_t *)g_marker, (uint32_t)seq);
 }
 
 static void *build_worker(void *)
@@ -817,7 +988,33 @@ static void *build_worker(void *)
             continue;
         }
 
-        const uint32_t nw = record_inline(si, next_build_seq, words, rw, rh);
+        for (int i = 0; i < 3; i++)
+            ps5vk_ps5_set_raw_view(g_views[i], words[i]);
+
+        // The primary recording keeps its own live descriptor tables, so a
+        // late UI revocation never requires recording inside SetFlip.
+        const uint32_t nw = record_inline(si, next_build_seq, rw, rh, nullptr);
+        s.ui_generation = 0;
+        const uint64_t token = ui_generation(revision);
+        if (nw && token)
+        {
+            uint32_t ui_words[8];
+            for (int i = 0; i < 8; ++i)
+                ui_words[i] = __atomic_load_n(&g_ui_words[i], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (ui_generation(revision) == token)
+            {
+                s.ui_words = record_inline(si, next_build_seq, rw, rh, ui_words);
+                if (s.ui_words)
+                    s.ui_generation = token;
+                else
+                {
+                    __atomic_store_n(&g_ui_ready, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+                    flog(EXP_LOG, "ui_mask: inline recording failed (limit=%u), disabling UI pass\n", INLINE_MAX_WORDS);
+                }
+            }
+        }
         last_built_seq = next_build_seq;
         if (!nw || __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) != next_build_seq)
         {
@@ -857,10 +1054,14 @@ static void *send_worker(void *)
     uint64_t burst_cap_next_seq = 0;
     bool burst_cap_armed = false;
     float previous_fov = 0.0f;
+    ui_control ui;
+    uint64_t ui_pass = 0;
+    uint32_t max_inline_words = 0;
 
     while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE))
     {
         const uint64_t now = tsc();
+        bool periodic = false;
         if (!t_switches || tsc_to_us(now - t_switches) >= 25000ull)
         {
             t_switches = now;
@@ -882,10 +1083,17 @@ static void *send_worker(void *)
             if (!t_udp || tsc_to_us(now - t_udp) >= 1000000ull)
             {
                 t_udp = now;
-                poll_udp_cfg();
+                periodic = true;
+                const UdpMode mode = poll_udp_cfg();
+                if (mode != UDP_VGA4)
+                    __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
+                g_udp_mode = mode;
+                al_poll_switch();
             }
         }
 
+        ui.poll(periodic);
+        al_worker_poll();
         const uint32_t read = __atomic_load_n(&g_q_read, __ATOMIC_RELAXED);
         if (read == __atomic_load_n(&g_q_write, __ATOMIC_ACQUIRE))
         {
@@ -1008,7 +1216,11 @@ static void *send_worker(void *)
 
         uint32_t vflags = (s.cut ? 1u : 0u) | (mv_invalid ? 2u : 0u);
         const uint64_t flip_us = (s.flip_tsc >= g_boot_tsc) ? (tsc_to_us(s.flip_tsc - g_boot_tsc) + 1ull) : 1ull;
-        send_udp_frame(cells, target, s.rw, s.rh, vflags, s.near_m, s.fov, flip_us);
+        const uint32_t submitted_words = s.ui_generation ? s.ui_words : s.words;
+        if (submitted_words > max_inline_words)
+            max_inline_words = submitted_words;
+        ui_pass += s.ui_generation != 0;
+        send_udp_frame(cells, ui.read_mask(s, si), target, s.rw, s.rh, vflags, s.near_m, s.fov, flip_us);
 
         if (frames_done % 120u == 0)
         {
@@ -1025,7 +1237,7 @@ static void *send_worker(void *)
                  "(bad_cells_cur=%u sent=%u valid=%u max_mv=%.1fpx d=[%.4f..%.4f] lum=[%.3f..%.3f] "
                  "buckets=%llu/%llu/%llu run_max=%u cuts=%llu) "
                  "inline=%llu/%llu idle_flips=%llu inline_bad=%llu slot_busy=%llu q_drops=%llu marker_to=%llu "
-                 "desc_revision=%llu desc_miss=%llu build_fail=%llu "
+                 "desc_revision=%llu desc_miss=%llu build_fail=%llu max_inline_words=%u ui_pass=%llu "
                  "udp_ok=%llu udp_err=%llu(errno=%d) avg_wire=%.0fB enc=%.0fus send=%.0fus\n",
                  game_fps, export_fps, s.rw, s.rh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
@@ -1042,6 +1254,7 @@ static void *send_worker(void *)
                  (unsigned long long)__atomic_load_n(&g_mv_revision, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_desc_misses, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_build_fail, __ATOMIC_RELAXED),
+                 max_inline_words, (unsigned long long)ui_pass,
                  (unsigned long long)g_udp_ok, (unsigned long long)g_udp_err, g_udp_last_errno,
                  avg_wire, avg_enc, avg_snd);
             t_report = report_at;
@@ -1053,6 +1266,7 @@ static void *send_worker(void *)
 
     __atomic_store_n(&g_armed, false, __ATOMIC_RELEASE);
     const bool flip_restored = write_setflip_got(g_orig_setflip);
+    al_uninstall();
     const bool mv_restored = uninstall_mv_hook();
     const int build_join = pthread_join(g_build_thread, nullptr);
     if (g_udp_fd >= 0)
@@ -1113,6 +1327,142 @@ static VkImageView make_dummy_view(VkDevice dev, VmaAllocator alloc, VkFormat fm
     return view;
 }
 
+static VkResult create_export_pipeline(bool ui, VkDescriptorSetLayout &dsl)
+{
+    const uint32_t images = ui ? 1u : 3u;
+    VkPipelineLayout &layout = ui ? g_ui_layout : g_playout;
+    VkPipeline &pipe = ui ? g_ui_pipe : g_pipe;
+    lsfg_heap_scope(1);
+    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = (ui ? g_mvexport_ui_spv_words : g_mvexport_spv_words) * 4u;
+    smi.pCode = ui ? g_mvexport_ui_spv : g_mvexport_spv;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(g_device, &smi, nullptr, &sm);
+    if (r != VK_SUCCESS)
+    {
+        lsfg_heap_scope(-1);
+        return r;
+    }
+    VkDescriptorSetLayoutBinding bindings[4] = {};
+    for (uint32_t i = 0; i <= images; i++)
+    {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = (i < images) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = images + 1;
+    dslci.pBindings = bindings;
+    r = vkCreateDescriptorSetLayout(g_device, &dslci, nullptr, &dsl);
+
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u};
+    VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &dsl;
+    plci.pushConstantRangeCount = ui ? 0 : 1;
+    plci.pPushConstantRanges = &pcr;
+    if (r == VK_SUCCESS) r = vkCreatePipelineLayout(g_device, &plci, nullptr, &layout);
+
+    if (r == VK_SUCCESS)
+    {
+        VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = sm;
+        cpci.stage.pName = "main";
+        cpci.layout = layout;
+        r = vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe);
+    }
+    vkDestroyShaderModule(g_device, sm, nullptr);
+    lsfg_heap_scope(-1);
+    return r;
+}
+
+static int create_export_ring(bool ui, VkDescriptorPool dpool, VkDescriptorSetLayout dsl)
+{
+    const uint32_t images = ui ? 1u : 3u;
+    const size_t bytes = ui ? vga3::ui_raw_bytes : SLOT_BYTES;
+    VkBuffer *bufs = ui ? g_ui_bufs : g_ring_bufs;
+    VkDescriptorSet *sets = ui ? g_ui_sets : g_sets;
+    for (uint32_t i = 0; i < RING_N; i++)
+    {
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VmaAllocationCreateInfo aci = {};
+        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocation va = VK_NULL_HANDLE;
+        VmaAllocationInfo info = {};
+        if (vmaCreateBuffer(g_allocator, &bci, &aci, &bufs[i], &va, &info) != VK_SUCCESS || !info.pMappedData)
+            return 13;
+        if (ui)
+            g_ui_data[i] = static_cast<uint32_t *>(info.pMappedData);
+        else
+            g_ring_mapped[i] = static_cast<vga3::Cell *>(info.pMappedData);
+        /* Clean any dirty CPU cache lines ONCE before GPU writes here */
+        ps5vk_flush_cpu_cache(info.pMappedData, bytes);
+
+        VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = dpool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl;
+        if (vkAllocateDescriptorSets(g_device, &dsai, &sets[i]) != VK_SUCCESS)
+            return 14;
+
+        VkDescriptorImageInfo ii[3] = {};
+        VkWriteDescriptorSet w[4] = {};
+        for (uint32_t k = 0; k < images; k++)
+        {
+            ii[k].imageView = g_views[ui ? 3 : k];
+            ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[k].dstSet = sets[i];
+            w[k].dstBinding = (uint32_t)k;
+            w[k].descriptorCount = 1;
+            w[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w[k].pImageInfo = &ii[k];
+        }
+        VkDescriptorBufferInfo dbi = {bufs[i], 0, bytes};
+        w[images].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[images].dstSet = sets[i];
+        w[images].dstBinding = images;
+        w[images].descriptorCount = 1;
+        w[images].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[images].pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(g_device, images + 1, w, 0, nullptr);
+    }
+    return 0;
+}
+
+static bool create_ui_resources(VkDescriptorPool pool, const VkCommandBufferAllocateInfo &cbai)
+{
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkResult result = create_export_pipeline(true, dsl);
+    if (result != VK_SUCCESS)
+    {
+        flog(EXP_LOG, "ui_mask: pipeline creation failed rc=%d\n", (int)result);
+        return false;
+    }
+    g_views[3] = make_dummy_view(g_device, g_allocator, VK_FORMAT_R8G8B8A8_UNORM);
+    if (!g_views[3])
+    {
+        flog(EXP_LOG, "ui_mask: could not create RGBA8 view\n");
+        return false;
+    }
+    const int ring = create_export_ring(true, pool, dsl);
+    if (ring)
+    {
+        flog(EXP_LOG, "ui_mask: ring setup failed (%s)\n", ring == 13 ? "SSBO" : "descriptor set");
+        return false;
+    }
+    result = vkAllocateCommandBuffers(g_device, &cbai, g_ui_cmds);
+    if (result != VK_SUCCESS)
+        flog(EXP_LOG, "ui_mask: command allocation failed rc=%d\n", (int)result);
+    return result == VK_SUCCESS;
+}
+
 static void write_ok_marker(const char *s)
 {
     int fd = open(MARKER_OK_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0777);
@@ -1167,7 +1517,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     const uint32_t sid = (uint32_t)(t_boot ^ (t_boot >> 32)) ^ 0x50350000u;
     g_stream_id = sid ? sid : 0x50353031u;
 
-    flog(EXP_LOG, "mvexport: boot (tsc=%llu Hz, stream_id=%#x, orig_setflip=%#llx)\n",
+    flog(EXP_LOG, "mvexport: boot v1.1.0 (tsc=%llu Hz, stream_id=%#x, orig_setflip=%#llx)\n",
          (unsigned long long)g_tsc_hz, g_stream_id, (unsigned long long)(sh ? sh->orig_setflip : 0));
 
     if (!Vulkan::LoadVulkanLibrary())
@@ -1218,46 +1568,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     if (vmaCreateAllocator(&vci, &g_allocator) != VK_SUCCESS)
         return 8;
 
-    /* Compile mvexport.comp compute pipeline */
-    lsfg_heap_scope(1);
-    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = g_mvexport_spv_words * 4u;
-    smi.pCode = g_mvexport_spv;
-    VkShaderModule sm = VK_NULL_HANDLE;
-    VkResult r = vkCreateShaderModule(g_device, &smi, nullptr, &sm);
-    VkDescriptorSetLayoutBinding bindings[4] = {};
-    for (uint32_t i = 0; i < 4; i++)
-    {
-        bindings[i].binding = i;
-        bindings[i].descriptorType = (i < 3) ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[i].descriptorCount = 1;
-        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 4;
-    dslci.pBindings = bindings;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    if (r == VK_SUCCESS) r = vkCreateDescriptorSetLayout(g_device, &dslci, nullptr, &dsl);
-
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u};
-    VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &dsl;
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
-    if (r == VK_SUCCESS) r = vkCreatePipelineLayout(g_device, &plci, nullptr, &g_playout);
-
-    if (r == VK_SUCCESS)
-    {
-        VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpci.stage.module = sm;
-        cpci.stage.pName = "main";
-        cpci.layout = g_playout;
-        r = vkCreateComputePipelines(g_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_pipe);
-    }
-    lsfg_heap_scope(-1);
+    const VkResult r = create_export_pipeline(false, dsl);
     if (r != VK_SUCCESS)
     {
         flog(EXP_LOG, "mvexport: pipeline creation failed rc=%d\n", (int)r);
@@ -1271,61 +1583,26 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     if (!g_views[0] || !g_views[1] || !g_views[2])
         return 11;
 
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3u * RING_N},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RING_N}};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4u * RING_N},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * RING_N}};
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = RING_N;
+    dpci.maxSets = 2u * RING_N;
     dpci.poolSizeCount = 2;
     dpci.pPoolSizes = ps;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
-    if (vkCreateDescriptorPool(g_device, &dpci, nullptr, &dpool) != VK_SUCCESS)
-        return 12;
-
-    for (uint32_t i = 0; i < RING_N; i++)
+    const bool ui_pool = vkCreateDescriptorPool(g_device, &dpci, nullptr, &dpool) == VK_SUCCESS;
+    if (!ui_pool)
     {
-        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = SLOT_BYTES;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VmaAllocationCreateInfo aci = {};
-        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocation va = VK_NULL_HANDLE;
-        VmaAllocationInfo info = {};
-        if (vmaCreateBuffer(g_allocator, &bci, &aci, &g_ring_bufs[i], &va, &info) != VK_SUCCESS || !info.pMappedData)
-            return 13;
-        g_ring_mapped[i] = static_cast<vga3::Cell *>(info.pMappedData);
-        /* Clean any dirty CPU cache lines ONCE before GPU writes here */
-        ps5vk_flush_cpu_cache(g_ring_mapped[i], SLOT_BYTES);
-
-        VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = dpool;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &dsl;
-        if (vkAllocateDescriptorSets(g_device, &dsai, &g_sets[i]) != VK_SUCCESS)
-            return 14;
-
-        VkDescriptorImageInfo ii[3] = {};
-        VkWriteDescriptorSet w[4] = {};
-        for (int k = 0; k < 3; k++)
-        {
-            ii[k].imageView = g_views[k];
-            ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w[k].dstSet = g_sets[i];
-            w[k].dstBinding = (uint32_t)k;
-            w[k].descriptorCount = 1;
-            w[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            w[k].pImageInfo = &ii[k];
-        }
-        VkDescriptorBufferInfo dbi = {g_ring_bufs[i], 0, SLOT_BYTES};
-        w[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[3].dstSet = g_sets[i];
-        w[3].dstBinding = 3;
-        w[3].descriptorCount = 1;
-        w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w[3].pBufferInfo = &dbi;
-        vkUpdateDescriptorSets(g_device, 4, w, 0, nullptr);
+        flog(EXP_LOG, "ui_mask: descriptor pool creation failed, retrying primary only\n");
+        ps[0].descriptorCount = 3u * RING_N;
+        ps[1].descriptorCount = dpci.maxSets = RING_N;
+        if (vkCreateDescriptorPool(g_device, &dpci, nullptr, &dpool) != VK_SUCCESS)
+            return 12;
     }
+
+    const int ring = create_export_ring(false, dpool, dsl);
+    if (ring)
+        return ring;
 
     /* One command buffer per slot keeps recorded descriptor tables in flight. */
     VkCommandPoolCreateInfo cpci2 = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1349,6 +1626,11 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     memset(maddr, 0, 0x4000);
     ps5vk_flush_cpu_cache(maddr, 0x4000);
     g_marker = (volatile uint32_t *)maddr;
+
+    // Complete all mandatory allocations before attempting optional UI setup.
+    g_ui_ready = ui_pool && create_ui_resources(dpool, cbai);
+    flog(EXP_LOG, "ui_mask: ready=%d grid=%ux%u bytes=%u\n", g_ui_ready, vga3::ui_width,
+         vga3::ui_height, (unsigned)vga3::ui_raw_bytes);
 
     const uint64_t orig = sh ? sh->orig_setflip : 0;
     if (!orig || (orig >= GAME_BASE && orig < GAME_BASE + 0xe7c8000ull))
@@ -1379,6 +1661,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     const int detach_rc = pthread_detach(send_thread);
     if (detach_rc != 0)
         flog(EXP_LOG, "mvexport: pthread_detach(send) failed rc=%d\n", detach_rc);
+    al_install(maddr);
     __atomic_store_n(&g_armed, true, __ATOMIC_RELEASE);
     write_ok_marker("mvexport armed\n");
     flog(EXP_LOG, "mvexport: ARMED cleanly (no reghook, no Lossless.dll, Variant T passthrough)\n");

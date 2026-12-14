@@ -1,0 +1,718 @@
+From 1d32eadc5c30cdfc6cc51e3996d101f542ce1d39 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:54:19 +0800
+Subject: [PATCH] Fix AuxFuse fast-orbit disocclusion blocks and harden
+ AuxClean discrete despeckle
+
+---
+ src/pipeline/AuxFuse.h                      | 146 ++++++++++++---
+ src/pipeline/AuxGuidance.cpp                |   6 +-
+ tests/integration/AuxSparseGpuTests.h       | 196 ++++++++++++++++++++
+ tests/integration/AuxUiMaskGpuTests.h       |  35 +++-
+ tests/integration/GuidanceProviderTests.cpp |  98 +++++++++-
+ 5 files changed, 446 insertions(+), 35 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 8df4b8f..80e2398 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -108,10 +108,39 @@ float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
+     return dot(abs(color - average * 0.2), rgbWeights);
+ }
+ 
++int2 cellCenter(int2 gridCell) {
++    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
++    return int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
++}
++
+ float spatialColorCost(float3 color, int2 gridCell) {
++    return crossColorCost(color, cellCenter(gridCell), int2(0, 0), int2(workW, workH) - 1);
++}
++
++uint sparseSlotAt(int2 gridCell) {
+     gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
+-    int2 center = int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
+-    return crossColorCost(color, center, int2(0, 0), int2(workW, workH) - 1);
++    const uint index = gridCell.y * gridW + gridCell.x;
++    const uint word = sparseIndexMap.Load((index & ~1u) * 2u);
++    return (word >> ((index & 1u) * 16u)) & 65535u;
++}
++
++float selfWarp5(int2 gridCell, float2 mv) {
++    const int2 cPos = cellCenter(gridCell);
++    const float2 warped = float2(cPos) + mv;
++    const int2 last = int2(workW, workH) - 1;
++    // The extrema of the entire cross must be in view. Clamped previous
++    // samples cannot establish that a near cell is contaminated.
++    float cost = 0.0;
++    [branch] if (all(warped >= 1.0) && all(warped <= float2(last) - 1.0)) {
++        float3 current = 0, prior = 0;
++        [unroll] for (int tap = 0; tap < 5; ++tap) {
++            current += currentColor.Load(int3(clamp(cPos + taps[tap], int2(0, 0), last), 0)).rgb;
++            float2 uv = (warped + float2(taps[tap]) + 0.5) / float2(workW, workH);
++            prior += previousColor.SampleLevel(linearClamp, uv, 0).rgb;
++        }
++        cost = dot(abs((current - prior) * 0.2), rgbWeights);
++    }
++    return cost;
+ }
+ 
+ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+@@ -153,6 +182,8 @@ float bilateralScore(bool visible, float spatial, float temporal, float distance
+     return visible ? spatial + 0.02 * distance
+                    : spatial + 0.004 * distance + 0.10 * min(temporal, 0.15);
+ }
++)hlsl"
++R"hlsl(
+ 
+ [numthreads(8, 8, 1)]
+ void main(uint3 thread : SV_DispatchThreadID) {
+@@ -172,11 +203,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+     uint sparseSlot = 0;
+-    [branch] if (sparseCount != 0) {
+-        const uint cellIdx = center.y * gridW + center.x;
+-        const uint word = sparseIndexMap.Load((cellIdx & ~1u) * 2u);
+-        sparseSlot = (word >> ((cellIdx & 1u) * 16u)) & 65535u;
+-    }
++    [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
+     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
+     bool selectedSparse = false;
+     if ((!interior || haveSparse) && hasColor != 0) {
+@@ -187,27 +214,36 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         }
+         const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
+         float temporal[9];
++        float3 cells9[9];
+         float bestT = 1.0;
+         float farDepth = 1.0, nearDepth = 0.0, distanceToFar = 3.0;
++        float2 nearMv = 0, farMv = 0;
+         int2 farCell = center;
+         [loop] for (int warp = 0; warp < 9; ++warp) {
+             const int2 offset = cellOffsets[warp];
+             const float3 candidateValue = cell(center + offset);
++            cells9[warp] = candidateValue;
+             float tCost = voteRgb(p, candidateValue.xy, colors);
+             temporal[warp] = tCost;
+             bestT = min(bestT, tCost);
+-            if (useCamCandidate != 0) {
+-                nearDepth = max(nearDepth, candidateValue.z);
+-                const float distance = abs(offset.x) + abs(offset.y);
+-                if (candidateValue.z < farDepth || (candidateValue.z == farDepth && distance < distanceToFar)) {
+-                    farDepth = candidateValue.z;
+-                    farCell = center + offset;
+-                    distanceToFar = distance;
+-                }
++            if (candidateValue.z > nearDepth) {
++                nearDepth = candidateValue.z;
++                nearMv = candidateValue.xy;
++            }
++            const float distance = abs(offset.x) + abs(offset.y);
++            if (candidateValue.z < farDepth || (candidateValue.z == farDepth && distance < distanceToFar)) {
++                farDepth = candidateValue.z;
++                farMv = candidateValue.xy;
++                farCell = center + offset;
++                distanceToFar = distance;
+             }
+         }
++        const float depthBand = max(3.0 / 65535.0, 0.08 * nearDepth);
++        const bool hasDepthJump = nearDepth - farDepth > depthBand;
++        const float motionJumpPx = 4.0 * float(workW) / 3840.0;
++        const bool highMotionJump = dot(nearMv - farMv, nearMv - farMv) > motionJumpPx * motionJumpPx;
+         float3 camera = 0;
+-        if (useCamCandidate != 0 && nearDepth - farDepth > max(3.0 / 65535.0, 0.08 * nearDepth))
++        if (useCamCandidate != 0 && hasDepthJump)
+             camera = cameraMotionAt(p, farDepth);
+         const bool haveCamera = camera.z != 0.0;
+         float cameraT = haveCamera ? voteRgb(p, camera.xy, colors) : 1.0;
+@@ -234,7 +270,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         bool visible = bestT < 0.05;
+         float bestScore = 2.0;
+         float bestTemporalScore = 2.0;
+-        int2 selectedCell = center;
++        const bool foregroundQuadrant = haveSparse && ((mask & (1u << quadrant)) != 0u);
++        int selectedIndex = 4;
+         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
+             float tCost = temporal[candidate];
+             if (visible && tCost > bestT + 0.025) continue;
+@@ -242,15 +279,28 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             int2 gridCell = center + offset;
+             float dist = abs(offset.x) + abs(offset.y);
+             float sCost = spatialColorCost(localColor, gridCell);
+-            float score = bilateralScore(visible, sCost, tCost, dist);
++            const float3 candVal = cells9[candidate];
++            const bool candNear = candVal.z > farDepth + depthBand;
++            float nearPrior = 0.0;
++            [branch] if (!visible && hasDepthJump && candNear) {
++                uint slot = 0;
++                [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
++                bool contaminated = slot != 0 && slot <= sparseCount;
++                [branch] if (!contaminated) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
++                // A dilated near sample can sit on background RGB. Floor that
++                // false match once, without stacking a second motion penalty.
++                if (contaminated) sCost = max(sCost, 0.12);
++                else if (highMotionJump && !foregroundQuadrant) nearPrior = 0.045;
++            }
++            float score = bilateralScore(visible, sCost, tCost, dist) + nearPrior;
+             float temporalScore = tCost + 0.015 * dist;
+             if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
+                 bestScore = score;
+                 bestTemporalScore = temporalScore;
+-                selectedCell = gridCell;
++                selectedIndex = candidate;
+             }
+         }
+-        selected = cell(selectedCell);
++        selected = cells9[selectedIndex];
+         bool selectedCamera = false;
+         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
+             // Match the current colour against the cell supplying the far
+@@ -373,7 +423,9 @@ bool sameLayer(float3 a, float3 b) {
+     return dot(delta, delta) <= 0.75 * 0.75 && abs(a.z - b.z) <= zBand;
+ }
+ 
+-void cleanPair(int2 p, inout float3 c) {
++// Only unchanged pairs without opposite axial support need the wider ring.
++void cleanPair(int2 p, inout float3 c, out bool checkRing) {
++    checkRing = false;
+     int2 lo = max(p - 1, int2(0, 0));
+     int2 hi = min(p + 1, int2(workW, workH) - 1);
+     float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
+@@ -381,7 +433,10 @@ void cleanPair(int2 p, inout float3 c) {
+     [branch] if (support == 2) return;
+ 
+     float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
+-    support += uint(sameLayer(c, u)) + uint(sameLayer(c, d));
++    uint vertical = uint(sameLayer(c, u)) + uint(sameLayer(c, d));
++    [branch] if (vertical == 2) return;
++    checkRing = true;
++    support += vertical;
+     // Two axial neighbours preserve a line or a square corner. A tooth
+     // sticking out of a flat edge has only one, even with two rear diagonals.
+     [branch] if (support >= 2) return;
+@@ -395,7 +450,41 @@ void cleanPair(int2 p, inout float3 c) {
+     votes += uint(sameLayer(candidate, pairAt(lo))) + uint(sameLayer(candidate, pairAt(hi)))
+            + uint(sameLayer(candidate, pairAt(int2(lo.x, hi.y))))
+            + uint(sameLayer(candidate, pairAt(int2(hi.x, lo.y))));
+-    if (votes >= 5) c = candidate;
++    if (votes >= 5) {
++        c = candidate;
++        checkRing = false;
++    }
++}
++
++void cleanRing(int2 p, inout float3 c) {
++    const int2 lo = max(p - 2, int2(0, 0));
++    const int2 hi = min(p + 2, int2(workW, workH) - 1);
++    const float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
++    const float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
++    // Seven votes require three axial votes, including one opposite pair.
++    const float3 candidate = sameLayer(l, r) ? l : u;
++    [branch] if (sameLayer(c, candidate)) return;
++    const int4 axial = int4(sameLayer(candidate,l), sameLayer(candidate,r),
++                            sameLayer(candidate,u), sameLayer(candidate,d));
++    int votes = axial.x + axial.y + axial.z + axial.w;
++    [branch] if (votes < 3) return;
++    const int4 diagonal = int4(sameLayer(candidate,pairAt(lo)), sameLayer(candidate,pairAt(hi)),
++                               sameLayer(candidate,pairAt(int2(lo.x,hi.y))),
++                               sameLayer(candidate,pairAt(int2(hi.x,lo.y))));
++    votes += diagonal.x + diagonal.y + diagonal.z + diagonal.w;
++    [branch] if (votes < 7) return;
++    // A 2px line end and the corner of a 2x3 speck have the same 7/8 ring.
++    // Only in that tie, follow the single dissenting tap for one more step.
++    [branch] if (votes == 7) {
++        const int2 step = axial.xz - axial.yw + (diagonal.x - diagonal.y) * int2(1,1)
++                         + (diagonal.z - diagonal.w) * int2(1,-1);
++        const int2 end = p + 3*step;
++        [branch] if (all(end >= 0) && all(end < int2(workW, workH))) {
++            if (sameLayer(c, pairAt(p+step)) && sameLayer(c, pairAt(p+2*step)) &&
++                sameLayer(c, pairAt(end))) return;
++        }
++    }
++    c = candidate;
+ }
+ 
+ [numthreads(8, 8, 1)]
+@@ -405,8 +494,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     // At small extents a confirmed glyph may cover just one output pixel.
+     // Keep its pair even during the short dropout grace period.
+     bool locked = false;
+-    [branch] if (uiHistory != 0 && all(result == 0.0)) locked = hudHistory[thread.xy] > 0.5;
+-    if (!locked) cleanPair(thread.xy, result);
++    [branch] if (all(result == 0.0)) {
++        [branch] if (hasUiMask != 0u) locked = nativeUiAt(thread.xy);
++        else if ((uiHistory & 2u) != 0u) locked = hudHistory[thread.xy] > 0.5;
++    }
++    [branch] if (!locked) {
++        bool checkRing;
++        cleanPair(thread.xy, result, checkRing);
++        [branch] if (checkRing && !all(result == 0.0)) cleanRing(thread.xy, result);
++    }
+     motion[thread.xy] = result.xy;
+     depth[thread.xy] = result.z;
+ }
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index f12fb00..a521cd6 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -934,6 +934,7 @@ struct Input::Impl {
+     ULONGLONG retryAt = 0;
+     struct Outputs {
+         unsigned width = 0, height = 0, descriptorBase = 0;
++        unsigned masklessFrames = 0;
+         bool ready = false, hudReset = true, uiHistory = false;
+         ComPtr<ID3D12PipelineState> unpack, fuse, clean;
+         ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
+@@ -1038,6 +1039,7 @@ struct Input::Impl {
+         fg.ready = nr.ready = false;
+         fg.hudReset = nr.hudReset = true;
+         fg.uiHistory = nr.uiHistory = false;
++        fg.masklessFrames = nr.masklessFrames = 0;
+         clearCameraMotion();
+     }
+ 
+@@ -1386,9 +1388,11 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
+     // Fallback suppresses the current mask. Only invalidateOutputs resets history.
+     out.uiHistory |= uiValid[parity];
++    out.masklessFrames = uiValid[parity] ? 0u : std::min(out.masklessFrames + 1u, 16u);
+     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
+                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
+-    c.uiHistory = out.uiHistory;
++    // Bit 0 retains the colourless history contract. Only AuxClean needs bit 1.
++    c.uiHistory = out.uiHistory ? (out.masklessFrames <= 8u ? 3u : 1u) : 0u;
+     if (uiValid[parity]) {
+         c.uiW = uiWidth;
+         c.uiH = uiHeight;
+diff --git a/tests/integration/AuxSparseGpuTests.h b/tests/integration/AuxSparseGpuTests.h
+index 43debfd..cc65456 100644
+--- a/tests/integration/AuxSparseGpuTests.h
++++ b/tests/integration/AuxSparseGpuTests.h
+@@ -122,3 +122,199 @@ void testAuxSparseBackground(gfx::D3D12DeviceContext& ctx) {
+     std::printf("aux-sparse-gpu: noisy reference paired far pixels=%u/25\n",paired);
+     check("aux-sparse-gpu: noisy quadrant centre preserves the disoccluded far pair",paired == 25);
+ }
++
++void testAuxDisocclusion(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned w = 240, h = 144, gw = 20, gh = 12, x0 = 96, y0 = 48;
++    constexpr AuxCell pole{0,0,24576}, wall{12*16,0,8192};
++    constexpr unsigned mixed = (y0/12)*gw+x0/12;
++    const aux::SparseBgCell background{mixed,wall.mx,wall.my,wall.z,7};
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparse(L"VEYRA_AUX_SPARSE_BG");
++    testing::AuxVga3Fixture wire;
++    aux::Input input;
++    const bool ready = wire && mode.set(L"hybrid") && sparse.set(nullptr) && input.initialize(ctx.device(),w,h);
++    check("aux-wake: hybrid loopback",ready);
++    if (!ready) return;
++    std::vector<AuxCell> cells(gw*gh,wall);
++    cells[mixed] = pole;
++    std::vector<uint32_t> now(w*h), prior(w*h);
++    std::vector<uint8_t> mv, z;
++    unsigned stream = 80;
++    const auto render = [&](bool marked) {
++        auto a = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,now);
++        auto b = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,prior);
++        ++stream;
++        (void)input.select({stream,1},w,h,true,1,nullptr,false);
++        TestCommands cmd;
++        if (!a || !b || !wire.publish(w,h,gw,gh,stream,2,0,cells,nullptr,{&background,marked ? 1u : 0u}) ||
++            !input.select({stream,2},w,h,false,0,nullptr,false).mvValid || !cmd.begin(ctx) ||
++            input.record(cmd.list.Get(),0,{a.Get(),b.Get(),nullptr}) != aux::Mode::Hybrid ||
++            !cmd.submit(ctx)) return false;
++        input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,w,h,mv,D3D12_RESOURCE_STATE_COMMON) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,w,h,z,D3D12_RESOURCE_STATE_COMMON);
++    };
++    const auto pair = [&](unsigned i, AuxCell cell) {
++        return halfMotion(mv,i) == cell.mx/16.f && halfMotion(mv,i,1) == 0.f &&
++               std::abs(depthPixel(z,i)-(1000.f/999.9f)*(1.f-2.f*cell.z/65535.f)) < 1e-6f;
++    };
++    const auto gray = [](unsigned v) { return 0xff000000u | (v*0x010101u); };
++    // 14/255 lies between the visibility and self-warp thresholds. In the
++    // marked case only the sparse index can identify the mixed near cell.
++    const auto patch = [&](bool marked, unsigned previous, unsigned outside, AuxCell expected) {
++        std::fill(prior.begin(),prior.end(),gray(previous));
++        std::fill(now.begin(),now.end(),gray(outside));
++        // Include the one-pixel colour footprint of the 12x12 test region.
++        for (unsigned y = y0-1; y < y0+13; ++y)
++            std::fill_n(now.begin()+y*w+x0-1,14,gray(112));
++        unsigned correct = 0;
++        if (render(marked))
++            for (unsigned y = y0; y < y0+12; ++y)
++                for (unsigned x = x0; x < x0+12; ++x) correct += pair(y*w+x,expected);
++        std::printf("aux-wake: marked=%d prior=%u outside=%u expectedMV=%d paired=%u/144\n",
++                    marked,previous,outside,expected.mx/16,correct);
++        return correct;
++    };
++    check("aux-wake: 12x12 sparse mixed cell clears",patch(true,98,132,wall) == 144);
++    check("aux-wake: 12x12 fallback self-warp clears",patch(false,0,132,wall) == 144);
++    check("aux-wake: weak uncontaminated tie favours fast background",patch(false,98,120,wall) == 144);
++    // 0.12 < 38/255 < 0.12 + 0.045. Stacking both penalties loses the interior.
++    check("aux-wake: contaminated floor never stacks with near prior",patch(false,0,150,pole) == 144);
++    // The candidate centre itself is in view at x=0, but its left tap is not.
++    // The weak prior alone cannot overturn a 20/255 spatial advantage.
++    cells[mixed].mx = -int16_t((x0+6)*16);
++    check("aux-wake: partial self-warp footprint remains unknown",patch(false,0,132,cells[mixed]) == 144);
++
++    // The marked centre has a floor, but its unmarked left neighbour can
++    // still supply a genuine near pair. Its 8/255 advantage loses if the
++    // background prior is incorrectly applied to a marked foreground quadrant.
++    cells[mixed-1] = cells[mixed] = pole;
++    std::fill(prior.begin(),prior.end(),gray(98));
++    std::fill(now.begin(),now.end(),gray(120));
++    for (unsigned y = y0-1; y < y0+13; ++y)
++        std::fill_n(now.begin()+y*w+x0-12,25,gray(112));
++    unsigned protectedPairs = 0;
++    if (render(true))
++        for (unsigned y = y0; y < y0+6; ++y)
++            for (unsigned x = x0; x < x0+6; ++x) protectedPairs += pair(y*w+x,pole);
++    check("aux-wake: foreground quadrant vetoes the prior for a clean neighbour",protectedPairs == 36);
++    cells[mixed-1] = wall;
++
++    for (unsigned y = 0; y < gh; ++y) cells[y*gw+x0/12] = pole;
++    for (unsigned width : {2u,4u}) {
++        // A static pole, with a low-contrast texture translating 12 px/frame.
++        const unsigned left = x0+6-width/2;
++        for (unsigned i = 0; i < w*h; ++i) {
++            const unsigned x = i%w, y = i/w;
++            const bool onPole = x >= left && x < left+width;
++            const auto texture = [&](unsigned u) { return gray(40 + (u*7+y*3)%11); };
++            now[i] = onPole ? gray(210) : texture(x);
++            prior[i] = onPole ? gray(210) : texture(x+w*11-12);
++        }
++        unsigned kept = 0;
++        if (render(false))
++            for (unsigned y = 0; y < h; ++y)
++                for (unsigned x = left; x < left+width; ++x) kept += pair(y*w+x,pole);
++        std::printf("aux-wake: pole=%u px near=%u/%u\n",width,kept,width*h);
++        check("aux-wake: static pole keeps the rc.1 near pairs",kept == width*h);
++    }
++
++    // Both layers warp exactly in this periodic scene. Compare every output
++    // byte against the corresponding uniform-layer reference on this GPU.
++    for (unsigned i = 0; i < w*h; ++i) now[i] = prior[i] = gray(32 + (i%12)*9 + i/w%16);
++    const auto layout = cells;
++    const bool rendered = render(false);
++    const auto actualMv = mv, actualZ = z;
++    unsigned same = 0;
++    for (const auto layer : {pole,wall}) {
++        std::fill(cells.begin(),cells.end(),layer);
++        if (!rendered || !render(false)) break;
++        for (unsigned i = 0; i < w*h; ++i) {
++            if (layout[(i/w/12)*gw+(i%w/12)].z != layer.z) continue;
++            same += !std::memcmp(actualMv.data()+4*i,mv.data()+4*i,4) &&
++                    !std::memcmp(actualZ.data()+4*i,z.data()+4*i,4);
++        }
++    }
++    std::printf("aux-wake: visible bit-exact pairs=%u/%u\n",same,w*h);
++    check("aux-wake: visible band bit-exact parity",same == w*h);
++}
++
++// Fixed pair from a synthetic fast orbit. The camera tracks the foreground
++// slats while a textured wall moves 32 px/frame. Every leading edge exposes
++// a strip where both the static and moving warps fail. Time the GPU dispatches
++// and their barriers only, excluding UDP, CPU selection, uploads and readback.
++bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned w = 3840, h = 2160, gw = 320, gh = 180;
++    constexpr AuxCell slat{0,0,24576}, wall{32*16,0,8192};
++    std::vector<AuxCell> cells(gw*gh,wall);
++    std::vector<aux::SparseBgCell> entries;
++    for (unsigned i = 0; i < cells.size(); ++i) {
++        const unsigned col = i%8;
++        if (col >= 1 && col <= 4) cells[i] = slat;
++        if (col == 1 && entries.size() < 4096)
++            entries.push_back({i,wall.mx,wall.my,wall.z,10});
++    }
++    std::vector<uint32_t> now(w*h), previous(w*h);
++    const auto foreground = [](unsigned x) { return x%96 >= 18 && x%96 < 54; };
++    const auto texture = [](unsigned x, unsigned y) {
++        return 0xff000000u | (40 + ((x/32)%2)*48 + (x*7+y*13)%17)*0x010101u;
++    };
++    unsigned exposed = 0;
++    for (unsigned i = 0; i < now.size(); ++i) {
++        const unsigned x = i%w, y = i/w;
++        now[i] = foreground(x) ? 0xffe0e0e0u : texture(x,y);
++        previous[i] = foreground(x) ? 0xffe0e0e0u : texture(x+w-32,y);
++        exposed += x+32 < w && !foreground(x) && foreground(x+32);
++    }
++    auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,now);
++    auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,previous);
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparse(L"VEYRA_AUX_SPARSE_BG"), ui(L"VEYRA_AUX_UI_MASK");
++    testing::AuxVga3Fixture wire;
++    aux::Input input;
++    if (!current || !prior || !wire || !mode.set(L"hybrid") || !sparse.set(nullptr) || !ui.set(nullptr) ||
++        !input.initialize(ctx.device(),w,h)) return false;
++    auto mask = std::make_unique<aux::UiMask>();
++    std::fill_n(mask->begin()+60*20,60,0xaaaaaaaau);
++    (void)input.select({90,1},w,h,true,1,nullptr,false);
++    if (!wire.publishVga4(w,h,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) ||
++        !input.select({90,2},w,h,false,0,nullptr,false).mvValid) return false;
++    gfx::ComPtr<ID3D12QueryHeap> queries;
++    gfx::ComPtr<ID3D12Resource> readback;
++    const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
++    D3D12_HEAP_PROPERTIES heap{};
++    heap.Type = D3D12_HEAP_TYPE_READBACK;
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    desc.Width = 2*sizeof(uint64_t);
++    desc.Height = desc.SampleDesc.Count = 1;
++    desc.DepthOrArraySize = desc.MipLevels = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    uint64_t hz = 0;
++    if (FAILED(ctx.directQueue()->GetTimestampFrequency(&hz)) || !hz ||
++        FAILED(ctx.device()->CreateQueryHeap(&queryDesc,IID_PPV_ARGS(&queries))) ||
++        FAILED(ctx.device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
++            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)))) return false;
++    std::array<double,120> ms{};
++    for (int i = -30; i < int(ms.size()); ++i) {
++        TestCommands cmd;
++        if (!cmd.begin(ctx)) return false;
++        cmd.list->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
++        if (input.record(cmd.list.Get(),0,{current.Get(),prior.Get(),nullptr}) != aux::Mode::Hybrid) return false;
++        cmd.list->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
++        cmd.list->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,readback.Get(),0);
++        if (!cmd.submit(ctx)) return false;
++        input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++        if (i < 0) continue;
++        uint64_t ticks[2];
++        void* data = nullptr;
++        if (FAILED(readback->Map(0,nullptr,&data))) return false;
++        std::memcpy(ticks,data,sizeof(ticks));
++        const D3D12_RANGE noWrite{};
++        readback->Unmap(0,&noWrite);
++        if (ticks[1] <= ticks[0]) return false;
++        ms[i] = 1000.0*double(ticks[1]-ticks[0])/double(hz);
++    }
++    std::sort(ms.begin(),ms.end());
++    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA4 warmup=30 n=%zu "
++                "median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),ms.size(),(ms[59]+ms[60])*0.5,ms[113]);
++    return true;
++}
+diff --git a/tests/integration/AuxUiMaskGpuTests.h b/tests/integration/AuxUiMaskGpuTests.h
+index 8f7ad65..4d91a12 100644
+--- a/tests/integration/AuxUiMaskGpuTests.h
++++ b/tests/integration/AuxUiMaskGpuTests.h
+@@ -18,6 +18,7 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
+         const auto x = i%w;
+         if (x >= 128 && x < 176) pixels[i] = x%8 < 4 ? 0xff101010u : 0xffeeeeeeu;
+     }
++    pixels[row*w+201] = 0xffffffffu; // isolated stationary contrast under a +4 px warp
+     auto color = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+     const aux::FusionInputs rgb{color.Get(),color.Get(),nullptr};
+     const bool ready = wire && color && mode.set(L"hybrid") && setting.set(nullptr);
+@@ -72,7 +73,7 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
+           first && pair(15,true) && pair(17,true) && pair(w-1,true,h-1));
+     check("aux-ui: empty and translucent classes retain motion and both depth conventions",
+           first && pair(11,false) && pair(13,false) && pair(147,false));
+-    unsigned held = 0;
++    unsigned held = 0, clearedGlyphs = 0;
+     bool overlay = first;
+     auto light = std::make_unique<aux::UiMask>();
+     (*light)[row*60+9] = 0x55555555u;
+@@ -81,14 +82,20 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
+         // threshold, and finish with legacy VGA3 on the same upload slots.
+         overlay = frame(active,71,n,n == 3 ? nullptr : light.get(),true,n > 6);
+         if (overlay) {
+-            held += pair(15,true) && pair(17,true);
++            // A valid mask explicitly excludes these two glyphs on frames
++            // 4..6. Only the colour FG clean pass should remove them.
++            const bool excluded = n >= 4 && n <= 6;
++            held += sample(15,row,true,true) && sample(17,row,true,true) &&
++                    sample(15,row,false,!excluded) && sample(17,row,false,!excluded);
++            if (excluded) clearedGlyphs += sample(15,row,false,false) && sample(17,row,false,false);
+             overlay = sample(135,row,false,n >= 6) && sample(147,row,false,n >= 6);
+         }
+     }
+-    std::printf("aux-ui: dropout held=%u/7 moving frames, eighth clear=%d\n",held,
++    std::printf("aux-ui: history matches=%u/7 moving frames, eighth clear=%d\n",held,
+                 int(overlay && pair(15,false) && pair(17,false)));
+     check("aux-ui: 0.625 latch bridges one dropout and expires on eighth moving frame",
+           overlay && held == 7 && pair(15,false) && pair(17,false));
++    check("aux-ui: explicit translucent mask clears isolated FG pairs without clearing NR",clearedGlyphs == 3);
+     check("aux-ui: dual-warp overlay still latches on fifth frame",overlay);
+     // x=15 is native, x=135 is FG-colour-only, x=21 first appears on the invalid frame.
+     const bool seeded = frame(active,71,11,mask.get(),true) && pair(15,true) && pair(21,false) &&
+@@ -105,6 +112,28 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
+           sent && hold.mvHoldActive && !hold.mvValid && render(active,1,true) &&
+           pair(15,true) && sample(135,row,false,true) && pair(21,false));
+ 
++    // A stationary high-contrast texel continues to accumulate colour evidence
++    // even after the native glyph drops out. Only the short bridge may protect
++    // it from the normal 3x3 despeckle. NR dispatches must not age FG twice.
++    aux::Input recency;
++    auto glyph = std::make_unique<aux::UiMask>();
++    (*glyph)[row*60+201/16] = 2u << (2*(201%16));
++    const bool native = start(recency,77) && frame(recency,77,2,glyph.get(),true) && pair(201,true);
++    unsigned bridge = 0;
++    bool ran = native;
++    for (unsigned n = 3; n <= 10 && ran; ++n) {
++        ran = frame(recency,77,n,nullptr,true);
++        bridge += ran && sample(201,row,false,true);
++    }
++    const bool ninth = ran && frame(recency,77,11,nullptr,true) && sample(201,row,false,false);
++    const bool fresh = ran && frame(recency,77,12,mask.get(),true) && pair(15,true) && sample(201,row,false,false);
++    const bool renewed = ran && frame(recency,77,13,nullptr,true) && sample(201,row,false,true);
++    std::printf("aux-ui: recency native=%d bridge=%u/8 ninth-clean=%d mask-veto=%d renewed=%d\n",
++                native,bridge,ninth,fresh,renewed);
++    check("aux-ui: native isolated pair and eight-frame dropout bridge",native && bridge == 8);
++    check("aux-ui: stale isolated colour latch is cleaned after eight maskless frames",ninth);
++    check("aux-ui: current mask protects only native glyphs and renews recency",fresh && renewed);
++
+     aux::Input noColor;
+     check("aux-ui: colourless FG unpack and NR lock both strong classes without RGB",
+           start(noColor,72) && frame(noColor,72,2,mask.get(),false) && pair(15,true) && pair(17,true) &&
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 690670d..2221834 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1246,14 +1246,26 @@ void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
+     check("aux-rim: matching geometric warp vetoes HUD even when both vectors are fast",matched == 15);
+     for (unsigned i = 7; i < cells.size(); i += gw) cells[i] = person;
+ 
+-    // Both warps fail on the newly exposed, low-contrast background. The
+-    // foreground-dilated cell centre must not win on distance or a noisy tap.
++    // Both warps fail, including the foreground-dilated cell's own centre.
++    // The entire low-contrast wake should take the far pair in this case.
+     auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
+     for (unsigned i = 0; i < pixels.size(); ++i)
+         pixels[i] = i%w < 93 || (i%w == 94 && i/w%3 == 0) ? 0xff707070u : 0xff6b6b6bu;
+     auto reveal = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+-    unsigned recovered = 0;
++    unsigned wake = 0;
+     if (render(reveal.Get(),prior.Get(),true)) {
++        for (unsigned y = 12; y < 132; ++y)
++            for (unsigned x = 92; x < 96; ++x) wake += pair(y*w+x,background);
++    }
++    std::printf("aux-rim: fully disoccluded wake=%u/480\n",wake);
++    check("aux-rim: a contaminated near centre cannot win the newly exposed strip",wake == 480);
++
++    // Restore the actual foreground history through the +2 tap of x=92.
++    // The same noisy edge must preserve that visible foreground pixel.
++    for (unsigned i = 0; i < pixels.size(); ++i) pixels[i] = i%w < 95 ? 0xff707070u : 0xff000000u;
++    auto edgePrior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    unsigned recovered = 0;
++    if (render(reveal.Get(),edgePrior.Get(),true)) {
+         for (unsigned y = 12; y < 132; ++y)
+             for (unsigned x = 92; x < 96; ++x) recovered += pair(y*w+x,x < 93 ? person : background);
+     }
+@@ -1275,6 +1287,56 @@ void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
+     }
+     std::printf("aux-rim: discrete-pair mismatches=%u/%u\n",wrong,unsigned(cells.size()));
+     check("aux-rim: dots, two-pixel specks and edge teeth removed with exact corners",cleaned && wrong == 0);
++
++    // With one grid sample per pixel and equal RGB, the first pass returns
++    // the centre exactly. Compare against the two GPU-encoded reference pairs.
++    std::fill(cells.begin(),cells.end(),farPair);
++    const auto rect = [&](unsigned x, unsigned y, unsigned dx, unsigned dy) {
++        for (unsigned j = y; j < y+dy; ++j)
++            std::fill_n(cells.begin()+j*w+x,dx,nearPair);
++    };
++    rect(20,20,2,2);
++    rect(40,20,2,3);
++    rect(60,20,3,2);
++    rect(80,20,3,3);
++    rect(100,20,6,6);
++    for (unsigned width : {1u,2u}) {
++        const unsigned base = width*48;
++        rect(20,base,24,width);
++        rect(60,base,width,24);
++        for (unsigned k = 0; k < 24; ++k) rect(92+k,base+k,width,1);
++    }
++    if (!render(prior.Get(),prior.Get(),true,true) || !pair(0,farPair) || !pair(102+22*w,nearPair)) {
++        check("aux-ring: exact GPU reference pairs",false);
++        return;
++    }
++    const auto exact = [&](unsigned i, bool nearLayer) {
++        const unsigned ref = nearLayer ? 102+22*w : 0;
++        return !std::memcmp(mv.data()+4*i,mv.data()+4*ref,4) && !std::memcmp(z.data()+4*i,z.data()+4*ref,4);
++    };
++    unsigned dots = 0, shortBlocks = 0, corners = 0, lines = 0;
++    for (unsigned y = 16; y < 128; ++y) {
++        for (unsigned x = 16; x < 120; ++x) {
++            const unsigned i = y*w+x;
++            const bool present = cells[i].z == nearPair.z;
++            if (y < 40) {
++                if (x < 32) dots += !exact(i,false);
++                else if (x < 72) shortBlocks += !exact(i,present && (x < 52 ? y == 21 : x == 61));
++                else corners += !exact(i,present);
++            } else {
++                // rc.1 removes a one-pixel diagonal and unsupported endpoints.
++                // All these narrow strokes have at most four same-layer neighbours.
++                const unsigned support = (cells[i-1].z == nearPair.z) + (cells[i+1].z == nearPair.z) +
++                                         (cells[i-w].z == nearPair.z) + (cells[i+w].z == nearPair.z);
++                lines += !exact(i,present && support >= 2);
++            }
++        }
++    }
++    std::printf("aux-ring: mismatches 2x2=%u 2x3/3x2=%u corners=%u lines=%u\n",dots,shortBlocks,corners,lines);
++    check("aux-ring: isolated 2x2 fully removed",dots == 0);
++    check("aux-ring: 2x3 and 3x2 each shrink to two centre pixels",shortBlocks == 0);
++    check("aux-ring: 3x3 and 6x6 corners are bit-exact",corners == 0);
++    check("aux-ring: 1px/2px horizontal, vertical and diagonal outputs match rc.1",lines == 0);
+ }
+ 
+ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
+@@ -1336,7 +1398,23 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+     }
+     auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,next);
+     fusion.current = current.Get();
+-    test("silhouette keeps separated MV and normal-Z depth", current && dispatch(fusion,expected) &&
++    // At x=30, two diagonal taps cross the edge. On this noise pattern
++    // their mean error is 0.057565, outside the 0.05 visibility band.
++    const bool noisyEdge = current && dispatch(fusion,expected);
++    if (noisyEdge) {
++        std::printf("aux-fuse:%s noisy edge x29..33=%g,%g,%g,%g,%g\n",aux::modeName(expected),
++                    halfMotion(mv,29),halfMotion(mv,30),halfMotion(mv,31),halfMotion(mv,32),halfMotion(mv,33));
++    }
++    test("noisy disocclusion retains visible pairs and resolves the weak tie",
++         noisyEdge && halfMotion(mv,29) == 4.f && halfMotion(mv,33) == -4.f &&
++         depthPixel(z,29) < .21f && depthPixel(z,33) > .89f &&
++         (expected == aux::Mode::Raw ? halfMotion(mv,30) == 4.f && depthPixel(z,30) < .21f :
++                                      halfMotion(mv,30) == -4.f && depthPixel(z,30) > .89f));
++    // Make the +4 warp at x=30 genuinely visible, including both +2 taps.
++    for (unsigned y : {0u,2u}) prev[y*w+36] = prev[y*w+28];
++    previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,prev);
++    fusion.previous = previous.Get();
++    test("silhouette keeps separated MV and normal-Z depth", current && previous && dispatch(fusion,expected) &&
+          halfMotion(mv,30) == 4.f && halfMotion(mv,33) == -4.f && depthPixel(z,30) < .21f && depthPixel(z,33) > .89f);
+ 
+     for (unsigned y = 0; y < h; ++y)
+@@ -1434,10 +1512,11 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+ } // namespace
+ 
+ int wmain(int argc, wchar_t** argv) {
+-    if (argc != 1) {
++    const bool orbit = argc == 2 && std::wstring_view(argv[1]) == L"--aux-orbit";
++    if (argc != 1 && !orbit) {
+         aux::SyncReplayStats replay;
+         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
+-            std::fputs("Expected --replay <valid paired dump>\n",stderr);
++            std::fputs("Expected --replay <valid paired dump> or --aux-orbit\n",stderr);
+             return 2;
+         }
+         const auto& s = replay.sync;
+@@ -1465,6 +1544,12 @@ int wmain(int argc, wchar_t** argv) {
+         return 1;
+     }
+ 
++    if (orbit) {
++        const bool ok = benchmarkAuxOrbit(ctx);
++        ctx.shutdown();
++        return ok ? 0 : 1;
++    }
++
+     std::printf("guidance-provider: zero provider initialize\n");
+     GuidanceConfig cfg;
+     cfg.workingWidth = 1920;
+@@ -1541,6 +1626,7 @@ int wmain(int argc, wchar_t** argv) {
+     testAuxCameraLifecycle(ctx);
+     testAuxFuseCamera(ctx);
+     testAuxSparseBackground(ctx);
++    testAuxDisocclusion(ctx);
+     testAuxUiMask(ctx);
+     testAuxSilhouette(ctx);
+     testAuxNrHud(ctx);
+-- 
+2.55.0.windows.5
+

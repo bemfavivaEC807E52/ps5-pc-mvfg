@@ -178,7 +178,8 @@ static uint64_t g_ui_mapped = 0;
 static uint64_t g_ui_revision = 0;
 static uint32_t g_ui_words[8];
 static bool g_ui_ready = false;
-static bool g_ui_auto_disarmed = false;
+static uint64_t g_ui_suppressed = 0, g_ui_disarms = 0;
+static uint32_t g_sparse_hits = 0;
 static uint64_t g_mv_words[3][4];
 static uint64_t g_mv_projection = 0;
 static uint32_t g_mv_cut = 0;
@@ -590,7 +591,8 @@ struct ui_control
 {
     static constexpr const char *path = "/data/ps5-mv-uidesc.txt";
     uint64_t revision = UINT64_MAX, serial = 0, addr = 0;
-    uint64_t high_since = 0, last_sample = 0;
+    uint64_t high_since = 0, last_sample = 0, disarm_until = 0;
+    uint32_t last_strong_pct = 0;
     struct timespec mtime = {};
     bool present = false, manual = false;
     uint32_t descriptor[8] = {};
@@ -626,17 +628,18 @@ struct ui_control
         if (g_udp_mode != UDP_VGA4 || !__atomic_load_n(&g_ui_ready, __ATOMIC_ACQUIRE))
             return;
         const uint64_t rev = __atomic_load_n(&g_mv_revision, __ATOMIC_ACQUIRE);
-        if (!periodic && revision == rev)
+        const bool expired = disarm_until && tsc() >= disarm_until;
+        if (!periodic && revision == rev && !expired)
             return;
         const bool changed = (periodic && refresh_override()) || revision != rev;
-        if (changed)
+        if (changed || expired)
         {
             __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
             revision = rev;
-            g_ui_auto_disarmed = false;
+            disarm_until = 0;
             high_since = 0;
         }
-        if (g_ui_auto_disarmed)
+        if (disarm_until)
             return;
 
         uint32_t images[3][8], rw, rh;
@@ -689,21 +692,31 @@ struct ui_control
         }
         const uint32_t *words = g_ui_data[si];
         ps5vk_flush_cpu_cache(words, vga3::ui_raw_bytes);
-        const uint32_t count = mv_ui::nonempty_cells(words);
-        // Time the actual exported flips, excluding pauses and gaps in the stream.
-        if (count <= vga3::ui_width * vga3::ui_height / 2)
+        constexpr uint32_t total = vga3::ui_width * vga3::ui_height;
+        const uint32_t strong = mv_ui::strong_cells(words);
+        last_strong_pct = uint32_t(strong * 100ull / total);
+        // Count consecutive sampled flips, including those suppressed below.
+        if (strong <= total * 85u / 100u)
             high_since = 0;
         else if (!high_since || s.flip_tsc - last_sample > g_tsc_hz / 4)
             high_since = s.flip_tsc;
-        else if (s.flip_tsc - high_since > 2 * g_tsc_hz)
+        else if (s.flip_tsc - high_since > 15 * g_tsc_hz)
         {
             __atomic_store_n(&g_ui_mapped, 0, __ATOMIC_RELEASE);
-            g_ui_auto_disarmed = true;
-            flog(EXP_LOG, "ui_mask: auto-disarmed (>50%% non-zero for >2s; base=%#llx; override via %s)\n",
-                 (unsigned long long)addr, path);
+            disarm_until = s.flip_tsc + 30 * g_tsc_hz;
+            ++g_ui_disarms;
+            high_since = 0;
+            last_sample = s.flip_tsc;
+            flog(EXP_LOG, "ui_mask: cooldown-disarmed 30s (>85%% strong for >15s; strong=%u%% base=%#llx; override via %s)\n",
+                 last_strong_pct, (unsigned long long)addr, path);
             return nullptr;
         }
         last_sample = s.flip_tsc;
+        if (strong > total / 2)
+        {
+            ++g_ui_suppressed;
+            return nullptr;
+        }
         return s.ui_generation == ui_generation(s.mv_revision) ? words : nullptr;
     }
 };
@@ -726,6 +739,7 @@ static void send_udp_frame(const vga3::Cell *cells, const uint32_t *ui_words,
 
     const uint64_t t0 = tsc();
     const uint8_t *payload = nullptr;
+    g_sparse_hits = 0;
     size_t payload_len = 0;
     uint16_t gw = GRID_W, gh = GRID_H;
     const char *magic = "VGA1";
@@ -741,6 +755,9 @@ static void send_udp_frame(const vga3::Cell *cells, const uint32_t *ui_words,
                                       g_codec_workspace, ui_words) :
             vga3::encode_vga3_payload(cells, GRID_W, GRID_H, g_comp_payload, vga3::max_vga3_payload, g_codec_workspace);
         payload_len = encoded.bytes;
+        // Both wire versions store the actual post-cap count as BE16 at +2.
+        if (payload_len)
+            g_sparse_hits = (uint32_t(g_comp_payload[2]) << 8) | g_comp_payload[3];
         flags |= encoded.flags;
         payload = g_comp_payload;
     }
@@ -1238,6 +1255,7 @@ static void *send_worker(void *)
                  "buckets=%llu/%llu/%llu run_max=%u cuts=%llu) "
                  "inline=%llu/%llu idle_flips=%llu inline_bad=%llu slot_busy=%llu q_drops=%llu marker_to=%llu "
                  "desc_revision=%llu desc_miss=%llu build_fail=%llu max_inline_words=%u ui_pass=%llu "
+                 "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u "
                  "udp_ok=%llu udp_err=%llu(errno=%d) avg_wire=%.0fB enc=%.0fus send=%.0fus\n",
                  game_fps, export_fps, s.rw, s.rh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
@@ -1255,6 +1273,8 @@ static void *send_worker(void *)
                  (unsigned long long)__atomic_load_n(&g_desc_misses, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_build_fail, __ATOMIC_RELAXED),
                  max_inline_words, (unsigned long long)ui_pass,
+                 (unsigned long long)g_ui_suppressed, (unsigned long long)g_ui_disarms,
+                 ui.last_strong_pct, g_sparse_hits,
                  (unsigned long long)g_udp_ok, (unsigned long long)g_udp_err, g_udp_last_errno,
                  avg_wire, avg_enc, avg_snd);
             t_report = report_at;

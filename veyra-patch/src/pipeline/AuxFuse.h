@@ -108,10 +108,39 @@ float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
     return dot(abs(color - average * 0.2), rgbWeights);
 }
 
-float spatialColorCost(float3 color, int2 gridCell) {
+int2 cellCenter(int2 gridCell) {
     gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
-    int2 center = int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
-    return crossColorCost(color, center, int2(0, 0), int2(workW, workH) - 1);
+    return int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
+}
+
+float spatialColorCost(float3 color, int2 gridCell) {
+    return crossColorCost(color, cellCenter(gridCell), int2(0, 0), int2(workW, workH) - 1);
+}
+
+uint sparseSlotAt(int2 gridCell) {
+    gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
+    const uint index = gridCell.y * gridW + gridCell.x;
+    const uint word = sparseIndexMap.Load((index & ~1u) * 2u);
+    return (word >> ((index & 1u) * 16u)) & 65535u;
+}
+
+float selfWarp5(int2 gridCell, float2 mv) {
+    const int2 cPos = cellCenter(gridCell);
+    const float2 warped = float2(cPos) + mv;
+    const int2 last = int2(workW, workH) - 1;
+    // The extrema of the entire cross must be in view. Clamped previous
+    // samples cannot establish that a near cell is contaminated.
+    float cost = 0.0;
+    [branch] if (all(warped >= 1.0) && all(warped <= float2(last) - 1.0)) {
+        float3 current = 0, prior = 0;
+        [unroll] for (int tap = 0; tap < 5; ++tap) {
+            current += currentColor.Load(int3(clamp(cPos + taps[tap], int2(0, 0), last), 0)).rgb;
+            float2 uv = (warped + float2(taps[tap]) + 0.5) / float2(workW, workH);
+            prior += previousColor.SampleLevel(linearClamp, uv, 0).rgb;
+        }
+        cost = dot(abs((current - prior) * 0.2), rgbWeights);
+    }
+    return cost;
 }
 
 float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
@@ -153,6 +182,8 @@ float bilateralScore(bool visible, float spatial, float temporal, float distance
     return visible ? spatial + 0.02 * distance
                    : spatial + 0.004 * distance + 0.10 * min(temporal, 0.15);
 }
+)hlsl"
+R"hlsl(
 
 [numthreads(8, 8, 1)]
 void main(uint3 thread : SV_DispatchThreadID) {
@@ -172,11 +203,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
     float3 selected = geometric;
     uint sparseSlot = 0;
-    [branch] if (sparseCount != 0) {
-        const uint cellIdx = center.y * gridW + center.x;
-        const uint word = sparseIndexMap.Load((cellIdx & ~1u) * 2u);
-        sparseSlot = (word >> ((cellIdx & 1u) * 16u)) & 65535u;
-    }
+    [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
     bool selectedSparse = false;
     if ((!interior || haveSparse) && hasColor != 0) {
@@ -187,27 +214,36 @@ void main(uint3 thread : SV_DispatchThreadID) {
         }
         const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
         float temporal[9];
+        float3 cells9[9];
         float bestT = 1.0;
         float farDepth = 1.0, nearDepth = 0.0, distanceToFar = 3.0;
+        float2 nearMv = 0, farMv = 0;
         int2 farCell = center;
         [loop] for (int warp = 0; warp < 9; ++warp) {
             const int2 offset = cellOffsets[warp];
             const float3 candidateValue = cell(center + offset);
+            cells9[warp] = candidateValue;
             float tCost = voteRgb(p, candidateValue.xy, colors);
             temporal[warp] = tCost;
             bestT = min(bestT, tCost);
-            if (useCamCandidate != 0) {
-                nearDepth = max(nearDepth, candidateValue.z);
-                const float distance = abs(offset.x) + abs(offset.y);
-                if (candidateValue.z < farDepth || (candidateValue.z == farDepth && distance < distanceToFar)) {
-                    farDepth = candidateValue.z;
-                    farCell = center + offset;
-                    distanceToFar = distance;
-                }
+            if (candidateValue.z > nearDepth) {
+                nearDepth = candidateValue.z;
+                nearMv = candidateValue.xy;
+            }
+            const float distance = abs(offset.x) + abs(offset.y);
+            if (candidateValue.z < farDepth || (candidateValue.z == farDepth && distance < distanceToFar)) {
+                farDepth = candidateValue.z;
+                farMv = candidateValue.xy;
+                farCell = center + offset;
+                distanceToFar = distance;
             }
         }
+        const float depthBand = max(3.0 / 65535.0, 0.08 * nearDepth);
+        const bool hasDepthJump = nearDepth - farDepth > depthBand;
+        const float motionJumpPx = 4.0 * float(workW) / 3840.0;
+        const bool highMotionJump = dot(nearMv - farMv, nearMv - farMv) > motionJumpPx * motionJumpPx;
         float3 camera = 0;
-        if (useCamCandidate != 0 && nearDepth - farDepth > max(3.0 / 65535.0, 0.08 * nearDepth))
+        if (useCamCandidate != 0 && hasDepthJump)
             camera = cameraMotionAt(p, farDepth);
         const bool haveCamera = camera.z != 0.0;
         float cameraT = haveCamera ? voteRgb(p, camera.xy, colors) : 1.0;
@@ -234,7 +270,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
         bool visible = bestT < 0.05;
         float bestScore = 2.0;
         float bestTemporalScore = 2.0;
-        int2 selectedCell = center;
+        const bool foregroundQuadrant = haveSparse && ((mask & (1u << quadrant)) != 0u);
+        int selectedIndex = 4;
         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
             float tCost = temporal[candidate];
             if (visible && tCost > bestT + 0.025) continue;
@@ -242,15 +279,28 @@ void main(uint3 thread : SV_DispatchThreadID) {
             int2 gridCell = center + offset;
             float dist = abs(offset.x) + abs(offset.y);
             float sCost = spatialColorCost(localColor, gridCell);
-            float score = bilateralScore(visible, sCost, tCost, dist);
+            const float3 candVal = cells9[candidate];
+            const bool candNear = candVal.z > farDepth + depthBand;
+            float nearPrior = 0.0;
+            [branch] if (!visible && hasDepthJump && candNear) {
+                uint slot = 0;
+                [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
+                bool contaminated = slot != 0 && slot <= sparseCount;
+                [branch] if (!contaminated) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
+                // A dilated near sample can sit on background RGB. Floor that
+                // false match once, without stacking a second motion penalty.
+                if (contaminated) sCost = max(sCost, 0.12);
+                else if (highMotionJump && !foregroundQuadrant) nearPrior = 0.045;
+            }
+            float score = bilateralScore(visible, sCost, tCost, dist) + nearPrior;
             float temporalScore = tCost + 0.015 * dist;
             if (score < bestScore || (score == bestScore && temporalScore < bestTemporalScore)) {
                 bestScore = score;
                 bestTemporalScore = temporalScore;
-                selectedCell = gridCell;
+                selectedIndex = candidate;
             }
         }
-        selected = cell(selectedCell);
+        selected = cells9[selectedIndex];
         bool selectedCamera = false;
         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
             // Match the current colour against the cell supplying the far
@@ -373,7 +423,9 @@ bool sameLayer(float3 a, float3 b) {
     return dot(delta, delta) <= 0.75 * 0.75 && abs(a.z - b.z) <= zBand;
 }
 
-void cleanPair(int2 p, inout float3 c) {
+// Only unchanged pairs without opposite axial support need the wider ring.
+void cleanPair(int2 p, inout float3 c, out bool checkRing) {
+    checkRing = false;
     int2 lo = max(p - 1, int2(0, 0));
     int2 hi = min(p + 1, int2(workW, workH) - 1);
     float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
@@ -381,7 +433,10 @@ void cleanPair(int2 p, inout float3 c) {
     [branch] if (support == 2) return;
 
     float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
-    support += uint(sameLayer(c, u)) + uint(sameLayer(c, d));
+    uint vertical = uint(sameLayer(c, u)) + uint(sameLayer(c, d));
+    [branch] if (vertical == 2) return;
+    checkRing = true;
+    support += vertical;
     // Two axial neighbours preserve a line or a square corner. A tooth
     // sticking out of a flat edge has only one, even with two rear diagonals.
     [branch] if (support >= 2) return;
@@ -395,7 +450,41 @@ void cleanPair(int2 p, inout float3 c) {
     votes += uint(sameLayer(candidate, pairAt(lo))) + uint(sameLayer(candidate, pairAt(hi)))
            + uint(sameLayer(candidate, pairAt(int2(lo.x, hi.y))))
            + uint(sameLayer(candidate, pairAt(int2(hi.x, lo.y))));
-    if (votes >= 5) c = candidate;
+    if (votes >= 5) {
+        c = candidate;
+        checkRing = false;
+    }
+}
+
+void cleanRing(int2 p, inout float3 c) {
+    const int2 lo = max(p - 2, int2(0, 0));
+    const int2 hi = min(p + 2, int2(workW, workH) - 1);
+    const float3 l = pairAt(int2(lo.x, p.y)), r = pairAt(int2(hi.x, p.y));
+    const float3 u = pairAt(int2(p.x, lo.y)), d = pairAt(int2(p.x, hi.y));
+    // Seven votes require three axial votes, including one opposite pair.
+    const float3 candidate = sameLayer(l, r) ? l : u;
+    [branch] if (sameLayer(c, candidate)) return;
+    const int4 axial = int4(sameLayer(candidate,l), sameLayer(candidate,r),
+                            sameLayer(candidate,u), sameLayer(candidate,d));
+    int votes = axial.x + axial.y + axial.z + axial.w;
+    [branch] if (votes < 3) return;
+    const int4 diagonal = int4(sameLayer(candidate,pairAt(lo)), sameLayer(candidate,pairAt(hi)),
+                               sameLayer(candidate,pairAt(int2(lo.x,hi.y))),
+                               sameLayer(candidate,pairAt(int2(hi.x,lo.y))));
+    votes += diagonal.x + diagonal.y + diagonal.z + diagonal.w;
+    [branch] if (votes < 7) return;
+    // A 2px line end and the corner of a 2x3 speck have the same 7/8 ring.
+    // Only in that tie, follow the single dissenting tap for one more step.
+    [branch] if (votes == 7) {
+        const int2 step = axial.xz - axial.yw + (diagonal.x - diagonal.y) * int2(1,1)
+                         + (diagonal.z - diagonal.w) * int2(1,-1);
+        const int2 end = p + 3*step;
+        [branch] if (all(end >= 0) && all(end < int2(workW, workH))) {
+            if (sameLayer(c, pairAt(p+step)) && sameLayer(c, pairAt(p+2*step)) &&
+                sameLayer(c, pairAt(end))) return;
+        }
+    }
+    c = candidate;
 }
 
 [numthreads(8, 8, 1)]
@@ -405,8 +494,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // At small extents a confirmed glyph may cover just one output pixel.
     // Keep its pair even during the short dropout grace period.
     bool locked = false;
-    [branch] if (uiHistory != 0 && all(result == 0.0)) locked = hudHistory[thread.xy] > 0.5;
-    if (!locked) cleanPair(thread.xy, result);
+    [branch] if (all(result == 0.0)) {
+        [branch] if (hasUiMask != 0u) locked = nativeUiAt(thread.xy);
+        else if ((uiHistory & 2u) != 0u) locked = hudHistory[thread.xy] > 0.5;
+    }
+    [branch] if (!locked) {
+        bool checkRing;
+        cleanPair(thread.xy, result, checkRing);
+        [branch] if (checkRing && !all(result == 0.0)) cleanRing(thread.xy, result);
+    }
     motion[thread.xy] = result.xy;
     depth[thread.xy] = result.z;
 }

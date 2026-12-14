@@ -80,6 +80,15 @@ inline bool mapped(Query query, const uint32_t *d)
            gpu_readable(query, uint64_t(d[7]) << 16, 0x10000ull);
 }
 
+inline uint32_t strong_cells(const uint32_t *words)
+{
+    // Only the high bit of a two-bit class locks a pixel in AuxFuse.
+    uint32_t cells = 0;
+    for (size_t i = 0; i < vga3::ui_raw_bytes / sizeof(uint32_t); ++i)
+        cells += __builtin_popcount(words[i] & 0xaaaaaaaau);
+    return cells;
+}
+
 inline uint32_t nonempty_cells(const uint32_t *words)
 {
     uint32_t cells = 0;

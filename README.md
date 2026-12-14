@@ -520,7 +520,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.5 primary + v2.2.4 / v2.2.3) ──
 │   ├── veyra-v2.2.5-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.5 (4be50a1)
-│   ├── patches-v225/0001…0030-*.patch    the v2.2.5 change as a `git am` series (recommended)
+│   ├── patches-v225/0001…0031-*.patch    the v2.2.5 change as a `git am` series (recommended)
 │   ├── veyra-v2.2.4-aux-guidance.patch   previous combined diff against v2.2.4 (d4f731f)
 │   ├── patches-v224/0001…0015-*.patch    previous v2.2.4 `git am` series
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)

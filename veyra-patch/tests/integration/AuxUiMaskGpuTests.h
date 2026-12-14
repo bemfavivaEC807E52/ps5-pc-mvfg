@@ -18,6 +18,7 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
         const auto x = i%w;
         if (x >= 128 && x < 176) pixels[i] = x%8 < 4 ? 0xff101010u : 0xffeeeeeeu;
     }
+    pixels[row*w+201] = 0xffffffffu; // isolated stationary contrast under a +4 px warp
     auto color = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
     const aux::FusionInputs rgb{color.Get(),color.Get(),nullptr};
     const bool ready = wire && color && mode.set(L"hybrid") && setting.set(nullptr);
@@ -72,7 +73,7 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
           first && pair(15,true) && pair(17,true) && pair(w-1,true,h-1));
     check("aux-ui: empty and translucent classes retain motion and both depth conventions",
           first && pair(11,false) && pair(13,false) && pair(147,false));
-    unsigned held = 0;
+    unsigned held = 0, clearedGlyphs = 0;
     bool overlay = first;
     auto light = std::make_unique<aux::UiMask>();
     (*light)[row*60+9] = 0x55555555u;
@@ -81,14 +82,20 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
         // threshold, and finish with legacy VGA3 on the same upload slots.
         overlay = frame(active,71,n,n == 3 ? nullptr : light.get(),true,n > 6);
         if (overlay) {
-            held += pair(15,true) && pair(17,true);
+            // A valid mask explicitly excludes these two glyphs on frames
+            // 4..6. Only the colour FG clean pass should remove them.
+            const bool excluded = n >= 4 && n <= 6;
+            held += sample(15,row,true,true) && sample(17,row,true,true) &&
+                    sample(15,row,false,!excluded) && sample(17,row,false,!excluded);
+            if (excluded) clearedGlyphs += sample(15,row,false,false) && sample(17,row,false,false);
             overlay = sample(135,row,false,n >= 6) && sample(147,row,false,n >= 6);
         }
     }
-    std::printf("aux-ui: dropout held=%u/7 moving frames, eighth clear=%d\n",held,
+    std::printf("aux-ui: history matches=%u/7 moving frames, eighth clear=%d\n",held,
                 int(overlay && pair(15,false) && pair(17,false)));
     check("aux-ui: 0.625 latch bridges one dropout and expires on eighth moving frame",
           overlay && held == 7 && pair(15,false) && pair(17,false));
+    check("aux-ui: explicit translucent mask clears isolated FG pairs without clearing NR",clearedGlyphs == 3);
     check("aux-ui: dual-warp overlay still latches on fifth frame",overlay);
     // x=15 is native, x=135 is FG-colour-only, x=21 first appears on the invalid frame.
     const bool seeded = frame(active,71,11,mask.get(),true) && pair(15,true) && pair(21,false) &&
@@ -104,6 +111,28 @@ void testAuxUiMask(gfx::D3D12DeviceContext& ctx) {
     check("aux-ui: MV hold keeps both histories but suppresses its own mask",
           sent && hold.mvHoldActive && !hold.mvValid && render(active,1,true) &&
           pair(15,true) && sample(135,row,false,true) && pair(21,false));
+
+    // A stationary high-contrast texel continues to accumulate colour evidence
+    // even after the native glyph drops out. Only the short bridge may protect
+    // it from the normal 3x3 despeckle. NR dispatches must not age FG twice.
+    aux::Input recency;
+    auto glyph = std::make_unique<aux::UiMask>();
+    (*glyph)[row*60+201/16] = 2u << (2*(201%16));
+    const bool native = start(recency,77) && frame(recency,77,2,glyph.get(),true) && pair(201,true);
+    unsigned bridge = 0;
+    bool ran = native;
+    for (unsigned n = 3; n <= 10 && ran; ++n) {
+        ran = frame(recency,77,n,nullptr,true);
+        bridge += ran && sample(201,row,false,true);
+    }
+    const bool ninth = ran && frame(recency,77,11,nullptr,true) && sample(201,row,false,false);
+    const bool fresh = ran && frame(recency,77,12,mask.get(),true) && pair(15,true) && sample(201,row,false,false);
+    const bool renewed = ran && frame(recency,77,13,nullptr,true) && sample(201,row,false,true);
+    std::printf("aux-ui: recency native=%d bridge=%u/8 ninth-clean=%d mask-veto=%d renewed=%d\n",
+                native,bridge,ninth,fresh,renewed);
+    check("aux-ui: native isolated pair and eight-frame dropout bridge",native && bridge == 8);
+    check("aux-ui: stale isolated colour latch is cleaned after eight maskless frames",ninth);
+    check("aux-ui: current mask protects only native glyphs and renews recency",fresh && renewed);
 
     aux::Input noColor;
     check("aux-ui: colourless FG unpack and NR lock both strong classes without RGB",

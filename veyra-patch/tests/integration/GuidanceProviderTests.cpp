@@ -1246,14 +1246,26 @@ void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
     check("aux-rim: matching geometric warp vetoes HUD even when both vectors are fast",matched == 15);
     for (unsigned i = 7; i < cells.size(); i += gw) cells[i] = person;
 
-    // Both warps fail on the newly exposed, low-contrast background. The
-    // foreground-dilated cell centre must not win on distance or a noisy tap.
+    // Both warps fail, including the foreground-dilated cell's own centre.
+    // The entire low-contrast wake should take the far pair in this case.
     auto prior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,std::vector<uint32_t>(w*h,0xff000000u));
     for (unsigned i = 0; i < pixels.size(); ++i)
         pixels[i] = i%w < 93 || (i%w == 94 && i/w%3 == 0) ? 0xff707070u : 0xff6b6b6bu;
     auto reveal = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
-    unsigned recovered = 0;
+    unsigned wake = 0;
     if (render(reveal.Get(),prior.Get(),true)) {
+        for (unsigned y = 12; y < 132; ++y)
+            for (unsigned x = 92; x < 96; ++x) wake += pair(y*w+x,background);
+    }
+    std::printf("aux-rim: fully disoccluded wake=%u/480\n",wake);
+    check("aux-rim: a contaminated near centre cannot win the newly exposed strip",wake == 480);
+
+    // Restore the actual foreground history through the +2 tap of x=92.
+    // The same noisy edge must preserve that visible foreground pixel.
+    for (unsigned i = 0; i < pixels.size(); ++i) pixels[i] = i%w < 95 ? 0xff707070u : 0xff000000u;
+    auto edgePrior = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+    unsigned recovered = 0;
+    if (render(reveal.Get(),edgePrior.Get(),true)) {
         for (unsigned y = 12; y < 132; ++y)
             for (unsigned x = 92; x < 96; ++x) recovered += pair(y*w+x,x < 93 ? person : background);
     }
@@ -1275,6 +1287,56 @@ void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
     }
     std::printf("aux-rim: discrete-pair mismatches=%u/%u\n",wrong,unsigned(cells.size()));
     check("aux-rim: dots, two-pixel specks and edge teeth removed with exact corners",cleaned && wrong == 0);
+
+    // With one grid sample per pixel and equal RGB, the first pass returns
+    // the centre exactly. Compare against the two GPU-encoded reference pairs.
+    std::fill(cells.begin(),cells.end(),farPair);
+    const auto rect = [&](unsigned x, unsigned y, unsigned dx, unsigned dy) {
+        for (unsigned j = y; j < y+dy; ++j)
+            std::fill_n(cells.begin()+j*w+x,dx,nearPair);
+    };
+    rect(20,20,2,2);
+    rect(40,20,2,3);
+    rect(60,20,3,2);
+    rect(80,20,3,3);
+    rect(100,20,6,6);
+    for (unsigned width : {1u,2u}) {
+        const unsigned base = width*48;
+        rect(20,base,24,width);
+        rect(60,base,width,24);
+        for (unsigned k = 0; k < 24; ++k) rect(92+k,base+k,width,1);
+    }
+    if (!render(prior.Get(),prior.Get(),true,true) || !pair(0,farPair) || !pair(102+22*w,nearPair)) {
+        check("aux-ring: exact GPU reference pairs",false);
+        return;
+    }
+    const auto exact = [&](unsigned i, bool nearLayer) {
+        const unsigned ref = nearLayer ? 102+22*w : 0;
+        return !std::memcmp(mv.data()+4*i,mv.data()+4*ref,4) && !std::memcmp(z.data()+4*i,z.data()+4*ref,4);
+    };
+    unsigned dots = 0, shortBlocks = 0, corners = 0, lines = 0;
+    for (unsigned y = 16; y < 128; ++y) {
+        for (unsigned x = 16; x < 120; ++x) {
+            const unsigned i = y*w+x;
+            const bool present = cells[i].z == nearPair.z;
+            if (y < 40) {
+                if (x < 32) dots += !exact(i,false);
+                else if (x < 72) shortBlocks += !exact(i,present && (x < 52 ? y == 21 : x == 61));
+                else corners += !exact(i,present);
+            } else {
+                // rc.1 removes a one-pixel diagonal and unsupported endpoints.
+                // All these narrow strokes have at most four same-layer neighbours.
+                const unsigned support = (cells[i-1].z == nearPair.z) + (cells[i+1].z == nearPair.z) +
+                                         (cells[i-w].z == nearPair.z) + (cells[i+w].z == nearPair.z);
+                lines += !exact(i,present && support >= 2);
+            }
+        }
+    }
+    std::printf("aux-ring: mismatches 2x2=%u 2x3/3x2=%u corners=%u lines=%u\n",dots,shortBlocks,corners,lines);
+    check("aux-ring: isolated 2x2 fully removed",dots == 0);
+    check("aux-ring: 2x3 and 3x2 each shrink to two centre pixels",shortBlocks == 0);
+    check("aux-ring: 3x3 and 6x6 corners are bit-exact",corners == 0);
+    check("aux-ring: 1px/2px horizontal, vertical and diagonal outputs match rc.1",lines == 0);
 }
 
 void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode expected) {
@@ -1336,7 +1398,23 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
     }
     auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,next);
     fusion.current = current.Get();
-    test("silhouette keeps separated MV and normal-Z depth", current && dispatch(fusion,expected) &&
+    // At x=30, two diagonal taps cross the edge. On this noise pattern
+    // their mean error is 0.057565, outside the 0.05 visibility band.
+    const bool noisyEdge = current && dispatch(fusion,expected);
+    if (noisyEdge) {
+        std::printf("aux-fuse:%s noisy edge x29..33=%g,%g,%g,%g,%g\n",aux::modeName(expected),
+                    halfMotion(mv,29),halfMotion(mv,30),halfMotion(mv,31),halfMotion(mv,32),halfMotion(mv,33));
+    }
+    test("noisy disocclusion retains visible pairs and resolves the weak tie",
+         noisyEdge && halfMotion(mv,29) == 4.f && halfMotion(mv,33) == -4.f &&
+         depthPixel(z,29) < .21f && depthPixel(z,33) > .89f &&
+         (expected == aux::Mode::Raw ? halfMotion(mv,30) == 4.f && depthPixel(z,30) < .21f :
+                                      halfMotion(mv,30) == -4.f && depthPixel(z,30) > .89f));
+    // Make the +4 warp at x=30 genuinely visible, including both +2 taps.
+    for (unsigned y : {0u,2u}) prev[y*w+36] = prev[y*w+28];
+    previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R10G10B10A2_UNORM,prev);
+    fusion.previous = previous.Get();
+    test("silhouette keeps separated MV and normal-Z depth", current && previous && dispatch(fusion,expected) &&
          halfMotion(mv,30) == 4.f && halfMotion(mv,33) == -4.f && depthPixel(z,30) < .21f && depthPixel(z,33) > .89f);
 
     for (unsigned y = 0; y < h; ++y)
@@ -1434,10 +1512,11 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 1) {
+    const bool orbit = argc == 2 && std::wstring_view(argv[1]) == L"--aux-orbit";
+    if (argc != 1 && !orbit) {
         aux::SyncReplayStats replay;
         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
-            std::fputs("Expected --replay <valid paired dump>\n",stderr);
+            std::fputs("Expected --replay <valid paired dump> or --aux-orbit\n",stderr);
             return 2;
         }
         const auto& s = replay.sync;
@@ -1463,6 +1542,12 @@ int wmain(int argc, wchar_t** argv) {
     if (!ctx.initialize(desc, status)) {
         std::printf("guidance-provider: device init FAILED (no GPU run)\n");
         return 1;
+    }
+
+    if (orbit) {
+        const bool ok = benchmarkAuxOrbit(ctx);
+        ctx.shutdown();
+        return ok ? 0 : 1;
     }
 
     std::printf("guidance-provider: zero provider initialize\n");
@@ -1541,6 +1626,7 @@ int wmain(int argc, wchar_t** argv) {
     testAuxCameraLifecycle(ctx);
     testAuxFuseCamera(ctx);
     testAuxSparseBackground(ctx);
+    testAuxDisocclusion(ctx);
     testAuxUiMask(ctx);
     testAuxSilhouette(ctx);
     testAuxNrHud(ctx);

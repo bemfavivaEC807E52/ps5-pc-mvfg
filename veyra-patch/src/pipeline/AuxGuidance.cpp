@@ -934,6 +934,7 @@ struct Input::Impl {
     ULONGLONG retryAt = 0;
     struct Outputs {
         unsigned width = 0, height = 0, descriptorBase = 0;
+        unsigned masklessFrames = 0;
         bool ready = false, hudReset = true, uiHistory = false;
         ComPtr<ID3D12PipelineState> unpack, fuse, clean;
         ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
@@ -1038,6 +1039,7 @@ struct Input::Impl {
         fg.ready = nr.ready = false;
         fg.hudReset = nr.hudReset = true;
         fg.uiHistory = nr.uiHistory = false;
+        fg.masklessFrames = nr.masklessFrames = 0;
         clearCameraMotion();
     }
 
@@ -1386,9 +1388,11 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
     // Fallback suppresses the current mask. Only invalidateOutputs resets history.
     out.uiHistory |= uiValid[parity];
+    out.masklessFrames = uiValid[parity] ? 0u : std::min(out.masklessFrames + 1u, 16u);
     AuxDispatchParams c{out.width,out.height,meta.gridW,meta.gridH,meta.renderW,meta.renderH,meta.nearM,
                         active == Mode::Hybrid && inputs.flow, out.hudReset, hasColor};
-    c.uiHistory = out.uiHistory;
+    // Bit 0 retains the colourless history contract. Only AuxClean needs bit 1.
+    c.uiHistory = out.uiHistory ? (out.masklessFrames <= 8u ? 3u : 1u) : 0u;
     if (uiValid[parity]) {
         c.uiW = uiWidth;
         c.uiH = uiHeight;

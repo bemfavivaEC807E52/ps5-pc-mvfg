@@ -371,21 +371,23 @@ void test_payload(Cells cells, uint32_t qualifying, const std::filesystem::path*
         test_ui(cells, wire, payload, true, nullptr);
 }
 
-void test_vga5(uint32_t hits, bool ui, const std::filesystem::path* directory = nullptr)
+void test_vga5(uint32_t gw, uint32_t gh, uint32_t hits, bool ui, const std::filesystem::path* directory = nullptr)
 {
-    constexpr uint32_t gw = 640, gh = 360;
-    static_assert(vga3::max_width == gw && vga3::max_height == gh && vga3::v5_sparse_limit == 12288);
+    static_assert(vga3::max_width == 640 && vga3::max_height == 360 && vga3::v5_sparse_limit == 12288);
+    static_assert(vga3::v5_width == 480 && vga3::v5_height == 270 && vga3::strip_rows == 32);
     Cells cells(gw * gh);
     for (uint32_t i = 0; i < cells.size(); ++i)
     {
         const uint32_t x = i % gw, y = i / gw;
-        // Known 40x40 tile means, including saturation and both w1 status bits.
-        const uint32_t luma = 16383u - (y / 40 * 16 + x / 40) * 113u;
+        // Constant luma per fingerprint tile, including both w1 status bits.
+        const uint32_t luma = 16383u - (y * 9 / gh * 16 + x * 16 / gw) * 113u;
         cells[i] = {uint16_t(x * 23 - y) | (uint32_t(uint16_t(y * 31 - x)) << 16),
                     uint16_t(i * 17) | (luma << 16) | ((i & 3u) << 30), 0, 0xffff0123u};
     }
     // A zero mask is valid. Only the full 0xffff high word means no entry.
-    const auto index_of = [](uint32_t ordinal) { return ordinal ? 199999u + ordinal : 0u; };
+    // Span the last partial strip at 480x270, keeping the 640x360 fixture stable.
+    const uint32_t wide_delta = std::min(200000u, gw * gh - hits + 1);
+    const auto index_of = [wide_delta](uint32_t ordinal) { return ordinal ? wide_delta + ordinal - 1 : 0u; };
     for (uint32_t i = 0; i < hits; ++i)
     {
         auto& cell = cells.at(index_of(i));
@@ -419,7 +421,7 @@ void test_vga5(uint32_t hits, bool ui, const std::filesystem::path* directory = 
     require(get_be32(wire.data()+4) <= size_t(end-primary), "VGA5 primary length");
     const auto* pos = primary + get_be32(wire.data()+4);
     const auto raw = expected_primary(cells);
-    require(decode_primary(primary, pos, true, gw, gh) == raw, "VGA5 lossless 12-strip primary");
+    require(decode_primary(primary, pos, true, gw, gh) == raw, "VGA5 lossless primary including partial last strip");
     Bytes reference;
     uint32_t max_delta = 0, seen_bits = 0;
     if (count)
@@ -446,7 +448,7 @@ void test_vga5(uint32_t hits, bool ui, const std::filesystem::path* directory = 
                 append16(reference, uint16_t(value >> 16));
             }
         }
-        require(max_delta == 200000 && seen_bits == 0xffffu, "VGA5 wide delta and all mask bits");
+        require(max_delta == wide_delta && max_delta > 65535 && seen_bits == 0xffffu, "VGA5 wide delta and all mask bits");
     }
     if (ui)
     {
@@ -465,8 +467,8 @@ void test_vga5(uint32_t hits, bool ui, const std::filesystem::path* directory = 
         }
     }
     require(pos == end, "VGA5 exact payload length");
-    std::printf("VGA5 grid=%ux%u hits=%u sparse=%u truncated=%d maxDelta=%u bits=%04x ui=%d payload=%zu exact\n",
-                gw, gh, hits, count, truncated, max_delta, seen_bits, ui, payload.bytes);
+    std::printf("VGA5 grid=%ux%u strips=%u lastRows=%u hits=%u sparse=%u truncated=%d maxDelta=%u bits=%04x ui=%d payload=%zu exact\n",
+                gw, gh, (gh + 31) / 32, (gh - 1) % 32 + 1, hits, count, truncated, max_delta, seen_bits, ui, payload.bytes);
 }
 
 void benchmark(const char* name, const Cells& cells)
@@ -510,10 +512,12 @@ int main(int argc, char** argv)
             test_payload(projection, count, nullptr);
         const std::filesystem::path directory = argc > 1 ? argv[1] : "";
         test_payload(projection, 7000, argc > 1 ? &directory : nullptr);
-        test_vga5(0, false);
-        test_vga5(17, true, argc > 1 ? &directory : nullptr);
-        test_vga5(12288, false);
-        test_vga5(12289, true);
+        test_vga5(640, 360, 0, false);
+        test_vga5(640, 360, 17, true, argc > 1 ? &directory : nullptr);
+        test_vga5(640, 360, 12288, false);
+        test_vga5(640, 360, 12289, true);
+        test_vga5(vga3::v5_width, vga3::v5_height, 17, true);
+        test_vga5(vga3::v5_width, vga3::v5_height, 12289, true);
         for (int i = 2; i < argc; ++i)
         {
             const std::filesystem::path capture = argv[i];

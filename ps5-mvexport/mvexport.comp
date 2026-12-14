@@ -140,7 +140,7 @@ void main()
     if (is_v5)
     {
         const bool sparse = have_valid && have_far && !cell_bad &&
-            best_d - far_d > max(best_d * 0.08, 3.0 / 65535.0) && dot(mv_span, mv_span) > 0.5625;
+            best_d - far_d > max(best_d * 0.08, 0.0005) && dot(mv_span, mv_span) > 2.25;
         uint mask16 = 0xffffu;
         if (sparse)
         {

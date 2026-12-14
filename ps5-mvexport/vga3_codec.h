@@ -9,7 +9,9 @@
 namespace vga3 {
 
 constexpr uint32_t legacy_width = 320, legacy_height = 180, legacy_sparse_limit = 4096;
+constexpr uint32_t v5_width = 480, v5_height = 270;
 constexpr uint32_t max_width = 640, max_height = 360;
+static_assert(v5_width <= max_width && v5_height <= max_height);
 constexpr uint32_t v5_sparse_limit = 12288, v5_sparse_cell_bytes = 11;
 constexpr uint32_t strip_rows = 32;
 constexpr uint32_t fingerprint_width = 16;

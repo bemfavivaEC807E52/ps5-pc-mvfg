@@ -491,7 +491,7 @@ static bool write_setflip_got(uint64_t val)
     return true;
 }
 
-/* ---------------- CRC32 + VGA1..VGA4 UDP streaming ---------------- */
+/* ---------------- CRC32 + VGA1..VGA5 UDP streaming ---------------- */
 static uint32_t g_crc_tbl[256];
 static void init_crc32(void)
 {
@@ -535,6 +535,7 @@ static uint64_t g_sparse_trunc = 0;
 static uint32_t g_stream_id = 0x50353031u; /* randomized per boot from tsc() */
 static uint16_t g_disp_w = 2560u, g_disp_h = 1440u;
 static uint64_t g_udp_ok = 0, g_udp_err = 0, g_udp_bytes_acc = 0, g_udp_enc_us_acc = 0, g_udp_send_us_acc = 0;
+static uint64_t g_udp_retries = 0;
 static int g_udp_last_errno = 0;
 
 static UdpMode poll_udp_cfg(void)
@@ -748,8 +749,8 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
     if (s.mode == UDP_OFF || g_udp_fd < 0)
         return;
     const bool vga5 = s.mode == UDP_VGA5;
-    if (s.gw != (vga5 ? vga3::max_width : vga3::legacy_width) ||
-        s.gh != (vga5 ? vga3::max_height : vga3::legacy_height))
+    if (s.gw != (vga5 ? vga3::v5_width : vga3::legacy_width) ||
+        s.gh != (vga5 ? vga3::v5_height : vga3::legacy_height))
     {
         ++g_udp_err;
         return;
@@ -883,22 +884,54 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
     put_be16(hdr + 58, chunks);
 
     uint8_t pkt[VGA_HDR_LEN + UDP_CHUNK_V5];
+    uint64_t send_origin_tsc = vga5 ? tsc() : 0;
+    uint64_t paced_bytes = 0;
+    unsigned frame_retries = 0;
     bool ok = true;
     for (uint16_t ci = 0; ci < chunks; ci++)
     {
+        if (vga5 && ci > 0 && (ci & 3u) == 0u)
+        {
+            // 650 Mbit/s on the wire. Account for actual successful packet
+            // lengths and the time already spent inside sendto().
+            const uint64_t target_tsc = send_origin_tsc + (paced_bytes * g_tsc_hz) / 81250000ull;
+            const uint64_t batch_cap = tsc() + (500ull * g_tsc_hz) / 1000000ull;
+            const uint64_t deadline = int64_t(target_tsc - batch_cap) > 0 ? batch_cap : target_tsc;
+            while (int64_t(deadline - tsc()) > 0)
+                __builtin_ia32_pause();
+        }
         const size_t off = (size_t)ci * chunk;
         const size_t len = (off + chunk <= payload_len) ? chunk : (payload_len - off);
         put_be16(hdr + 56, ci);
         memcpy(pkt, hdr, VGA_HDR_LEN);
         memcpy(pkt + VGA_HDR_LEN, payload + off, len);
-        ssize_t r = sendto(g_udp_fd, pkt, VGA_HDR_LEN + len, MSG_DONTWAIT,
-                           (const struct sockaddr *)&g_udp_dst, sizeof(g_udp_dst));
-        if (r < 0)
+        for (unsigned packet_retries = 0; ; ++packet_retries)
         {
-            g_udp_last_errno = errno;
-            ok = false;
-            break;
+            const ssize_t r = sendto(g_udp_fd, pkt, VGA_HDR_LEN + len, MSG_DONTWAIT,
+                                     (const struct sockaddr *)&g_udp_dst, sizeof(g_udp_dst));
+            if (r >= 0)
+                break;
+            const int error = errno;
+            if (!vga5 || packet_retries >= 3u || frame_retries >= 8u ||
+                (error != EAGAIN && error != EWOULDBLOCK && error != ENOBUFS))
+            {
+                g_udp_last_errno = error;
+                ok = false;
+                break;
+            }
+            ++frame_retries;
+            ++g_udp_retries;
+            const uint64_t retry_at = tsc() + (100ull * g_tsc_hz) / 1000000ull;
+            while (int64_t(retry_at - tsc()) > 0)
+                __builtin_ia32_pause();
+            // The backoff must not buy a catch-up burst on the next batch.
+            send_origin_tsc = tsc();
+            paced_bytes = 0;
         }
+        if (!ok)
+            break;
+        if (vga5)
+            paced_bytes += len + VGA_HDR_LEN + 42u;
     }
     const uint64_t t2 = tsc();
     if (ok)
@@ -1046,8 +1079,8 @@ static void *build_worker(void *)
         // Capture once while owning SLOT_BUILDING. Both command streams and
         // the eventual readback must use the same grid, even across a live switch.
         s.mode = __atomic_load_n(&g_udp_mode, __ATOMIC_ACQUIRE);
-        s.gw = s.mode == UDP_VGA5 ? vga3::max_width : vga3::legacy_width;
-        s.gh = s.mode == UDP_VGA5 ? vga3::max_height : vga3::legacy_height;
+        s.gw = s.mode == UDP_VGA5 ? vga3::v5_width : vga3::legacy_width;
+        s.gh = s.mode == UDP_VGA5 ? vga3::v5_height : vga3::legacy_height;
         for (int i = 0; i < 3; i++)
             ps5vk_ps5_set_raw_view(g_views[i], words[i]);
 
@@ -1226,8 +1259,8 @@ static void *send_worker(void *)
         }
         frames_done++;
         total_bad_cells += bad;
-        const uint32_t bad_thresh = cell_count >= 100000u ? 64u : 16u;
-        const uint32_t burst_thresh = cell_count >= 100000u ? 2304u : 576u;
+        const uint32_t bad_thresh = (cell_count * 16u + 57599u) / 57600u;
+        const uint32_t burst_thresh = (cell_count * 576u + 57599u) / 57600u;
         const bool mv_invalid = bad >= bad_thresh;
         const bool mv_burst = bad >= burst_thresh;
         if (mv_burst)
@@ -1303,7 +1336,7 @@ static void *send_worker(void *)
                  "inline=%llu/%llu idle_flips=%llu inline_bad=%llu slot_busy=%llu q_drops=%llu marker_to=%llu "
                  "desc_revision=%llu desc_miss=%llu build_fail=%llu max_inline_words=%u ui_pass=%llu "
                  "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u sparse_trunc=%llu "
-                 "udp_ok=%llu udp_err=%llu(errno=%d) avg_wire=%.0fB enc=%.0fus send=%.0fus\n",
+                 "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus\n",
                  game_fps, export_fps, s.rw, s.rh, s.gw, s.gh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
                  (double)min_l14 / 16383.0, (double)max_l14 / 16383.0,
@@ -1323,7 +1356,7 @@ static void *send_worker(void *)
                  (unsigned long long)g_ui_suppressed, (unsigned long long)g_ui_disarms,
                  ui.last_strong_pct, g_sparse_hits, (unsigned long long)g_sparse_trunc,
                  (unsigned long long)g_udp_ok, (unsigned long long)g_udp_err, g_udp_last_errno,
-                 avg_wire, avg_enc, avg_snd);
+                 (unsigned long long)g_udp_retries, avg_wire, avg_enc, avg_snd);
             t_report = report_at;
             flips_at_report = cur_flips;
             reported_frames = frames_done;

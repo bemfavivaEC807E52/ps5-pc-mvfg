@@ -78,16 +78,41 @@ public:
         return publishFrame(renderW,renderH,gridW,gridH,stream,frame,flags,cells,fp,sparse,ui,4);
     }
 
+    uint64_t publishVga5(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                         uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                         const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui) {
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
+                            flags | pipeline::aux::FLAG_SPARSE_MASK16,cells,fp,sparse,ui,5);
+    }
+
+    // VGA5.4: the same frame with the per-frame extension. The jitter is the
+    // render-pixel sample offset in Q14, as the exporter sends it.
+    uint64_t publishVga54(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                          std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
+                          const UiMask* ui = nullptr) {
+        const FrameExt ext{jitterX,jitterY,1};
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
+                            flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
+                            cells,nullptr,sparse,ui,5,&ext);
+    }
+
+    struct FrameExt {
+        int16_t jitterX, jitterY;
+        uint8_t source;
+    };
+
 private:
     uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
                           uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
                           const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
-                          unsigned version) {
+                          unsigned version, const FrameExt* ext = nullptr) {
         if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
         if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
         if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
         if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
-        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui);
+        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags);
+        if (ext) appendFrameExt(wire, *ext);
         const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
         for (const auto& packet : packets) {
             const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
@@ -107,9 +132,12 @@ private:
 public:
     static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
                             const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {},
-                            const UiMask* ui = nullptr) {
+                            const UiMask* ui = nullptr, uint32_t flags = 0) {
+        const bool v5 = (flags & pipeline::aux::FLAG_SPARSE_MASK16) != 0;
+        const bool truncated = (flags & pipeline::aux::FLAG_SPARSE_TRUNCATED) != 0;
         Bytes wire(8);
-        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u)));
+        putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u) |
+                                (v5 ? 16u : 0u) | (truncated ? 32u : 0u)));
         putBe(wire, 2, uint16_t(sparse.size()));
         if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
         const auto primary = wire.size();
@@ -138,17 +166,22 @@ public:
         if (!sparse.empty()) {
             const auto start = wire.size();
             const auto count = sparse.size();
-            wire.resize(start + 8 + count * 9);
-            putBe(wire, start, uint32_t(count * 9));
+            const auto size = count * (v5 ? 11u : 9u);
+            wire.resize(start + 8 + size);
+            putBe(wire, start, uint32_t(size));
             auto* planes = wire.data() + start + 8;
             uint32_t previous = 0;
             for (size_t i = 0; i < count; ++i) {
                 const auto& c = sparse[i];
-                putPlanes(planes, count, i, 0, uint16_t(c.index - previous));
-                putPlanes(planes, count, i, 1, uint16_t(c.x));
-                putPlanes(planes, count, i, 2, uint16_t(c.y));
-                putPlanes(planes, count, i, 3, c.depth);
-                planes[8 * count + i] = c.quadMask;
+                const auto delta = c.index - previous;
+                putPlanes(planes, count, i, 0, uint16_t(delta));
+                if (v5) planes[2 * count + i] = uint8_t(delta >> 16);
+                auto* fields = planes + (v5 ? 3u : 2u)*count;
+                putPlanes(fields, count, i, 0, uint16_t(c.x));
+                putPlanes(fields, count, i, 1, uint16_t(c.y));
+                putPlanes(fields, count, i, 2, c.depth);
+                fields[6 * count + i] = uint8_t(c.mask);
+                if (v5) fields[7 * count + i] = uint8_t(c.mask >> 8);
                 previous = c.index;
             }
         }
@@ -164,12 +197,25 @@ public:
         return wire;
     }
 
+    // The eight-byte VGA5.4 block closes the payload and sets section bit 0x40.
+    static void appendFrameExt(Bytes& wire, const FrameExt& ext) {
+        wire[1] |= 0x40u;
+        const auto pos = wire.size();
+        wire.resize(pos + pipeline::aux::frameExtBytes);
+        putBe(wire, pos, uint16_t(ext.jitterX));
+        putBe(wire, pos + 2, uint16_t(ext.jitterY));
+        wire[pos + 4] = ext.source;
+        wire[pos + 6] = uint8_t(pipeline::aux::frameExtBytes);
+        wire[pos + 7] = 1;
+    }
+
     static std::vector<Bytes> makePackets(std::span<const uint8_t> wire, uint16_t renderW,
                                           uint16_t renderH, uint16_t gridW, uint16_t gridH,
                                           uint32_t stream, uint32_t frame, uint8_t flags,
                                           unsigned version = 3) {
-        constexpr size_t metaSize = 52, headerSize = 60, chunkSize = 1140;
-        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3", "VGA4"};
+        constexpr size_t metaSize = 52, headerSize = 60;
+        const size_t chunkSize = version == 5 ? 1400 : 1140;
+        constexpr const char* magic[] = {"", "VGA1", "VGA2", "VGA3", "VGA4", "VGA5"};
         Bytes meta(metaSize);
         std::memcpy(meta.data(), magic[version], 4);
         meta[4] = uint8_t(version);

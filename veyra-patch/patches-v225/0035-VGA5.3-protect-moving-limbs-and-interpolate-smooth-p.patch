@@ -1,0 +1,386 @@
+From 856d2d24c98005f70257bea1d627da74199581f1 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:54:02 +0800
+Subject: [PATCH 35/36] VGA5.3: protect moving limbs and interpolate smooth
+ perspective motion in AuxFuse
+
+Use independent background references at mixed rims. Keep the disocclusion guard for ambiguous pixels and preserve legacy voting. Cover TAA-shifted heels, textured reveals and 4K shadow ramps through the bottom row.
+---
+ src/pipeline/AuxFuse.h              | 106 +++++++++++++-------
+ tests/integration/AuxVga5GpuTests.h | 144 +++++++++++++++++++++++++---
+ 2 files changed, 203 insertions(+), 47 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 4682f02..060ed41 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -165,26 +165,24 @@ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+     return subcellColorCost(color, 2 * gridCell + int2(quadrant & 1u, quadrant >> 1u), size);
+ }
+ 
+-float sparseColorCost16(float3 color, int2 gridCell, uint2 sub, uint mask) {
+-    uint background = ~mask & 0xffffu;
++// A displaced rim can mark a whole column of skin as background. Pick the
++// most distant other background bit, and the closest marked foreground bit.
++float sparseColorCost16(float3 color, int2 gridCell, uint2 sub, uint bits, bool foreground, out int distanceSq) {
+     int2 reference = int2(sub);
+-    // A jittered foreground bit can still pass the background warp. Find
+-    // its closest background reference in this cell before sampling RGB.
+-    [branch] if (mask & (1u << (sub.y * 4u + sub.x))) {
+-        int best = 19; // maximum squared distance on a 4x4 grid is 18
+-        [loop] while (background) {
+-            const uint bit = firstbitlow(background);
+-            const int2 pos = int2(bit & 3u, bit >> 2u);
+-            const int2 delta = pos - int2(sub);
+-            const int dist = delta.x * delta.x + delta.y * delta.y;
+-            if (dist < best) {
+-                best = dist;
+-                reference = pos;
+-                if (dist == 1) break;
+-            }
+-            background &= background - 1u;
++    int best = foreground ? 19 : -1;
++    [loop] while (bits) {
++        const uint bit = firstbitlow(bits);
++        const int2 pos = int2(bit & 3u, bit >> 2u);
++        const int2 delta = pos - int2(sub);
++        const int dist = delta.x * delta.x + delta.y * delta.y;
++        if (foreground ? dist < best : dist > best) {
++            best = dist;
++            reference = pos;
++            if (foreground && dist == 0) break;
+         }
++        bits &= bits - 1u;
+     }
++    distanceSq = best;
+     const float2 size = float2(workW, workH) / (4.0 * float2(gridW, gridH));
+     return subcellColorCost(color, 4 * gridCell + reference, size);
+ }
+@@ -217,7 +215,13 @@ R"hlsl(
+ void main(uint3 thread : SV_DispatchThreadID) {
+     if (thread.x >= workW || thread.y >= workH) return;
+     int2 p = thread.xy;
+-    float2 g = (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH) - 0.5;
++    const bool mask16Mode = (sparseMaskMode & 1u) != 0u;
++    // At 4K the live grid has exactly eight pixels per cell. Form the
++    // ratio first so reciprocal rounding cannot shift an FP16 ramp by a bin.
++    precise float2 gridScale = float2(gridW, gridH) / float2(workW, workH);
++    precise float2 gridPos = mask16Mode ? (float2(p) + 0.5) * gridScale :
++        (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH);
++    float2 g = gridPos - 0.5;
+     int2 lo = int2(floor(g));
+     int2 center = int2(floor(g + 0.5));
+     float2 f = frac(g);
+@@ -226,14 +230,23 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     float3 low = min(min(a, b), min(c, d));
+     float3 high = max(max(a, b), max(c, d));
+     float3 spread = high - low;
++    const bool sparseTruncated = (sparseMaskMode & 2u) != 0u;
+     bool depthInterior = spread.z <= max(3.0 / 65535.0, 0.08 * high.z);
+-    bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 && depthInterior;
++    // Perspective produces a smooth velocity ramp even on a single plane.
++    // Compare squared lengths to avoid a square root on every working pixel.
++    float motionTolSq = 0.75 * 0.75;
++    if (mask16Mode && depthInterior) {
++        const float speedSq = max(max(dot(a.xy,a.xy), dot(b.xy,b.xy)),
++                                  max(dot(c.xy,c.xy), dot(d.xy,d.xy)));
++        const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
++        motionTolSq = clamp(0.05 * 0.05 * speedSq, motionTolSq, cap * cap);
++    }
++    bool interior = dot(spread.xy, spread.xy) < motionTolSq && depthInterior;
+     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
+     float3 selected = geometric;
+     uint sparseSlot = 0;
+     [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
+     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
+-    const bool mask16Mode = (sparseMaskMode & 1u) != 0u;
+     // The render mask can jitter relative to HDMI, and a sky edge may
+     // have no sparse entry. Verify both against the displayed colours.
+     const bool needsVote = !interior || haveSparse;
+@@ -244,7 +257,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
+             colors[tap] = currentColor.Load(int3(q, 0)).rgb;
+         }
+-        const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
++        const float3 crossColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
+         float temporal[9];
+         float3 cells9[9];
+         float bestT = 1.0;
+@@ -293,7 +306,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                             (words.y & 65535u) / 65535.0);
+             mask = words.y >> 16u;
+             if (mask16Mode) {
+-                const float2 cellFrac = (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH) - float2(center);
++                const float2 cellFrac = gridPos - float2(center);
+                 sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
+                 foregroundSubcell = ((mask >> (sub.y * 4u + sub.x)) & 1u) != 0u;
+             } else {
+@@ -309,6 +322,33 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         // to keep smooth silhouettes stable. When the warp is unreliable,
+         // pick the current surface with only a capped temporal contribution.
+         bool visible = bestT < 0.05;
++        const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025);
++        // At an exposed rim a cross can include the moving limb. Give the
++        // centre more weight for all candidates but retain all five taps.
++        const float3 localColor = mask16Mode && haveSparse && !visible ?
++            lerp(crossColor, colors[0], 0.5) : crossColor;
++        float backgroundCost = 0.0, foregroundCost = 0.0;
++        const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0;
++        bool confirmedNear = pureGrid && !haveSparse && cells9[4].z > farDepth + depthBand;
++        [branch] if (mask16Mode && sparseEligible) {
++            // Never score the background against the pixel's own 2x2 box.
++            const uint others = ~mask & 0xffffu & ~(1u << (sub.y * 4u + sub.x));
++            const bool haveReference = others != 0u || (hasDepthJump && any(farCell != center));
++            int distanceSq;
++            [branch] if (others) backgroundCost = sparseColorCost16(localColor, center, sub, others, false, distanceSq);
++            else if (haveReference) backgroundCost = spatialColorCost(localColor, farCell);
++            [branch] if ((!visible || !haveReference) && mask != 0u) {
++                foregroundCost = sparseColorCost16(localColor, center, sub, mask, true, distanceSq);
++                // With only one background bit and no far neighbour, leave
++                // the colour vote tied instead of sampling the centre again.
++                if (!haveReference) backgroundCost = foregroundCost;
++                // Jitter can displace a moving rim by one sub-cell. A similar
++                // colour further out on a textured wall cannot extend it.
++                const float2 primary = cells9[4].xy;
++                confirmedNear = foregroundSubcell || (distanceSq <= 2 &&
++                    dot(primary,primary) > motionJumpPx * motionJumpPx && foregroundCost + 0.012 < backgroundCost);
++            }
++        }
+         float bestScore = 2.0;
+         float bestTemporalScore = 2.0;
+         int selectedIndex = 4;
+@@ -319,18 +359,21 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             int2 gridCell = center + offset;
+             float dist = abs(offset.x) + abs(offset.y);
+             float sCost = spatialColorCost(localColor, gridCell);
++            if (candidate == 4 && !visible && haveSparse && confirmedNear) sCost = foregroundCost;
+             const float3 candVal = cells9[candidate];
+             const bool candNear = candVal.z > farDepth + depthBand;
+             float nearPrior = 0.0;
+-            [branch] if (!visible && hasDepthJump && candNear) {
++            [branch] if (!visible && hasDepthJump && candNear && !(candidate == 4 && confirmedNear)) {
+                 uint slot = 0;
+                 [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
+                 bool contaminated = slot != 0 && slot <= sparseCount;
+-                [branch] if (!contaminated) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
++                // A complete VGA5 map already distinguishes a pure surface
++                // from a dilated mixed cell. Rotation alone can fail selfWarp5.
++                [branch] if (!contaminated && !pureGrid) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
+                 // A dilated near sample can sit on background RGB. Floor that
+                 // false match once, without stacking a second motion penalty.
+                 if (contaminated) sCost = max(sCost, 0.12);
+-                else if (highMotionJump && !foregroundSubcell) nearPrior = 0.045;
++                else if (highMotionJump && !foregroundSubcell && !confirmedNear) nearPrior = 0.045;
+             }
+             float score = bilateralScore(visible, sCost, tCost, dist) + nearPrior;
+             float temporalScore = tCost + 0.015 * dist;
+@@ -354,15 +397,14 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                 selected = float3(camera.xy, farDepth);
+             }
+         }
+-        if (haveSparse && (!visible || sparseT <= bestT + 0.025)) {
+-            // Break visible ties only inside the temporal band. Trust the
+-            // depth mask more when neither layer has a reliable warp.
++        if (sparseEligible) {
++            // The mask breaks colour ties. A failed warp on a rotating
++            // surface makes the jittered mask less reliable, not more.
+             float sCost, prior;
+             [branch] if (mask16Mode) {
+-                [branch] if (mask == 0xffffu) sCost = spatialColorCost(localColor, farCell);
+-                else sCost = sparseColorCost16(localColor, center, sub, mask);
+-                prior = visible ? (foregroundSubcell ? 0.045 : -0.025)
+-                                : (foregroundSubcell ? 0.060 : -0.045);
++                sCost = backgroundCost;
++                prior = visible ? (foregroundSubcell ? 0.035 : -0.020)
++                                : (foregroundSubcell ? 0.025 : -0.010);
+             } else {
+                 sCost = sparseColorCost(localColor, center, quadrant, mask);
+                 prior = foregroundSubcell ? 0.045 : -0.015;
+diff --git a/tests/integration/AuxVga5GpuTests.h b/tests/integration/AuxVga5GpuTests.h
+index 5d3b36b..8f6833e 100644
+--- a/tests/integration/AuxVga5GpuTests.h
++++ b/tests/integration/AuxVga5GpuTests.h
+@@ -2,7 +2,7 @@
+ 
+ constexpr uint32_t v5Skin = 0xff486accu, v5Concrete = 0xffabababu, v5Shadow = 0xff151515u;
+ 
+-void testAuxVga5Jitter(gfx::D3D12DeviceContext& ctx) {
++void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+     // A stationary foreground ends at x=164, halfway through cell 20.
+     // Each mask column covers two HDMI pixels. The wall moves +32 px.
+     constexpr unsigned w = 3840, h = 2160, gw = 480, gh = 270;
+@@ -31,15 +31,8 @@ void testAuxVga5Jitter(gfx::D3D12DeviceContext& ctx) {
+     std::vector<aux::SparseBgCell> sparse;
+     std::vector<uint8_t> mv, z;
+     unsigned stream = 200;
+-    const auto verify = [&](int shift, AuxCell farCell, bool mixed) {
++    const auto render = [&](unsigned width, unsigned height) {
+         ++stream;
+-        sparse.clear();
+-        const auto mask = uint16_t(0x1111u * ((1u << (2+shift/2))-1u));
+-        for (unsigned y = 0; y < gh; ++y) {
+-            std::fill_n(cells.begin()+y*gw,21,nearCell);
+-            std::fill_n(cells.begin()+y*gw+21,gw-21,farCell);
+-            if (mixed) sparse.push_back({y*gw+20,farCell.mx,farCell.my,farCell.z,mask});
+-        }
+         (void)input.select({stream,1},w/2,h/2,true,1,nullptr,false);
+         TestCommands commands;
+         if (!current || !previous ||
+@@ -49,16 +42,29 @@ void testAuxVga5Jitter(gfx::D3D12DeviceContext& ctx) {
+             !commands.submit(ctx)) return false;
+         input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
+         constexpr auto state = D3D12_RESOURCE_STATE_COMMON;
+-        if (!readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,stride,rows,mv,state) ||
+-            !readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,stride,rows,z,state)) return false;
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,width,height,mv,state) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,width,height,z,state);
++    };
++    const auto depthFor = [](float raw) { return std::min(1.f,(1000.f/999.9f)*(1.f-2.f*raw/65535.f)); };
++    const auto paired = [&](unsigned i, AuxCell layer) {
++        return halfMotion(mv,i) == layer.mx/8.f && halfMotion(mv,i,1) == layer.my/8.f &&
++               std::abs(depthPixel(z,i)-depthFor(layer.z)) < 1e-6f;
++    };
++    const auto verify = [&](int shift, AuxCell farCell, bool mixed) {
++        sparse.clear();
++        const auto mask = uint16_t(0x1111u * ((1u << (2+shift/2))-1u));
++        for (unsigned y = 0; y < gh; ++y) {
++            std::fill_n(cells.begin()+y*gw,21,nearCell);
++            std::fill_n(cells.begin()+y*gw+21,gw-21,farCell);
++            if (mixed) sparse.push_back({y*gw+20,farCell.mx,farCell.my,farCell.z,mask});
++        }
++        if (!render(stride,rows)) return false;
+         unsigned wrongFg = 0, wrongBg = 0;
+         for (unsigned y = 0; y < rows; ++y) {
+             for (unsigned x = edge-8; x < edge+8; ++x) {
+                 const unsigned i = y*stride+x;
+                 const auto layer = x < edge ? nearCell : farCell;
+-                const float expectedZ = std::min(1.f,(1000.f/999.9f)*(1.f-2.f*layer.z/65535.f));
+-                if (halfMotion(mv,i) != layer.mx/8.f || halfMotion(mv,i,1) != 0.f ||
+-                    !(std::abs(depthPixel(z,i)-expectedZ) < 1e-6f)) ++(x < edge ? wrongFg : wrongBg);
++                if (!paired(i,layer)) ++(x < edge ? wrongFg : wrongBg);
+             }
+         }
+         std::printf("aux-vga5: 4K %s shift=%+d px mask=%04x wrongFg=%u wrongBg=%u total=%u\n",
+@@ -68,10 +74,118 @@ void testAuxVga5Jitter(gfx::D3D12DeviceContext& ctx) {
+     check("aux-vga5: -2 px mask jitter cannot assign moving background to visible skin",verify(-2,wall,true));
+     check("aux-vga5: +2 px mask jitter cannot assign stationary skin to visible wall",verify(2,wall,true));
+     check("aux-vga5: sky without a sparse entry refines the dilated 8px silhouette",verify(0,sky,false));
++
++    // The previous appearance differs by >0.06 on both layers. A tan
++    // rotating heel and the ground differ by only 14/255 in weighted RGB.
++    // Keep both warps in bounds and separate the layers by 145 working px.
++    constexpr AuxCell foot{0,70*8,24576}, ground{0,-75*8,8192}, orbit{32*8,0,8192};
++    constexpr uint32_t tan = 0xff8196a8u, pavement = 0xff8f8f91u;
++    constexpr unsigned runStride = 448, firstY = 96, lastY = 192;
++    std::fill(cells.begin(),cells.end(),ground);
++    std::fill(pixels.begin(),pixels.end(),pavement);
++    for (unsigned y = 0; y < gh; ++y) {
++        const unsigned row = y*gw;
++        cells[row+12] = foot;
++        for (unsigned gx : {20u,28u,36u}) {
++            cells[row+gx] = foot;
++            sparse.push_back({row+gx,ground.mx,ground.my,ground.z,0x1111});
++        }
++        // A stationary pole and newly revealed wall. The primary samples
++        // around the pole cannot supply the +32 px background pair.
++        for (unsigned gx : {44u,52u}) {
++            cells[row+gx] = nearCell;
++            sparse.push_back({row+gx,orbit.mx,orbit.my,orbit.z,0x1111});
++        }
++    }
++    for (unsigned y = 0; y < h; ++y) {
++        const auto row = pixels.begin()+y*w;
++        std::fill_n(row+96,8,tan);   // pure cell
++        std::fill_n(row+160,2,tan);  // foreground bit, cell centre on ground
++        std::fill_n(row+224,4,tan);  // mask is two pixels short
++        std::fill_n(row+288,3,tan);  // mask is one pixel short
++        std::fill_n(row+352,2,0xffd2d2d2u);
++        std::fill_n(row+354,6,0xff707070u);
++        // The far side of this textured wall repeats the pole's colour.
++        std::fill_n(row+416,8,0xff808080u);
++        std::fill_n(row+418,2,0xff707070u);
++    }
++    current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    std::fill(pixels.begin(),pixels.end(),0xff626262u);
++    previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    const bool ran = render(runStride,lastY);
++    const auto band = [&](unsigned x0, unsigned width, AuxCell layer) {
++        if (!ran) return false;
++        unsigned wrong = 0;
++        for (unsigned y = firstY; y < lastY; ++y)
++            for (unsigned x = x0; x < x0+width; ++x) wrong += !paired(y*runStride+x,layer);
++        std::printf("aux-run: x=%u expected=(%d,%d) wrongPairs=%u/%u\n",
++                    x0,layer.mx/8,layer.my/8,wrong,width*(lastY-firstY));
++        return wrong == 0;
++    };
++    check("aux-run: pure tan foot retains +70 px through a failed self warp",band(96,8,foot));
++    check("aux-run: mixed cell foreground keeps the heel while its centre sees pavement",band(160,2,foot));
++    check("aux-run: 2px jittered zero bit cannot self-match to steal the heel",band(224,4,foot));
++    check("aux-run: 1px jittered zero bit cannot self-match to steal the heel",band(288,3,foot));
++    check("aux-run: no foreground bleed onto exposed pavement",
++          band(162,6,ground) && band(228,4,ground) && band(291,5,ground));
++    check("aux-run: fast-orbit disocclusion restores the exact sparse-only wall pair",band(354,6,orbit));
++    check("aux-run: repeating wall texture cannot extend a stationary pole",band(418,6,orbit));
++
++    // A moving diagonal shadow crosses a perspective ramp. At the bottom,
++    // the vertical warp reaches row 2084 and the horizontal ramp continues.
++    sparse.clear();
++    for (unsigned gy = 0; gy < gh; ++gy) {
++        const int t = std::clamp(int(gy)-259,0,10);
++        for (unsigned gx = 0; gx < gw; ++gx) {
++            const int dx = std::clamp(240-int(gx),-8,8);
++            auto& cell = cells[gy*gw+gx];
++            cell = {int16_t(12*dx),int16_t(-480-12*t),uint16_t(8192+32*t)};
++            // Slow ramps and true motion/depth steps must remain discrete.
++            if (gy >= 96 && gy < 104) cell = {0,int16_t(gx < 240 ? 96 : 108),8192};
++            if (gy >= 120 && gy < 128) cell = {0,int16_t(gx < 240 ? -600 : -568),8192};
++            if (gy >= 144 && gy < 152) cell = gx < 240 ? ground : AuxCell{0,-588,24576};
++        }
++    }
++    const auto shadow = [&](unsigned offset) {
++        std::fill(pixels.begin(),pixels.end(),pavement);
++        for (unsigned y = 1900; y < h; ++y)
++            std::fill_n(pixels.begin()+y*w+1800+(y-1900)/2+offset,80,0xff47423du);
++        return sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    };
++    current = shadow(0);
++    previous = shadow(160);
++    const bool ramp = render(w,h);
++    unsigned hops = 0, bottom = 0;
++    if (ramp) {
++        for (unsigned y = h-50; y < h; ++y) {
++            const float t = std::clamp((y+.5f)/8.f-.5f-259.f,0.f,10.f);
++            for (unsigned x = 0; x < w; ++x) {
++                const float dx = std::clamp(240.f-((x+.5f)/8.f-.5f),-8.f,8.f);
++                const unsigned i = y*w+x;
++                // Half a binary16 ULP at 75 px is 0.03125 px.
++                const bool match = std::abs(halfMotion(mv,i)-1.5f*dx) < .004f &&
++                    std::abs(halfMotion(mv,i,1)+60.f+1.5f*t) <= .03125f &&
++                    std::abs(depthPixel(z,i)-depthFor(8192.f+32.f*t)) < 1e-6f;
++                hops += !match;
++                bottom += !match && y == h-1;
++            }
++        }
++        std::printf("aux-run: ground y=2110..2159 wrongPairs=%u/%u lastRow=%u/%u\n",hops,50*w,bottom,w);
++    }
++    check("aux-run: smooth perspective under moving shadow through the last row",ramp && hops == 0);
++    const auto discrete = [&](unsigned gy) {
++        if (!ramp) return false;
++        for (unsigned x = 1916; x < 1924; ++x)
++            if (!paired(gy*8*w+x,cells[gy*gw+x/8])) return false;
++        return true;
++    };
++    check("aux-run: slow motion retains the original 0.75 px tolerance",discrete(100));
++    check("aux-run: fast same-depth 4px step stays sharp",discrete(124));
++    check("aux-run: fast 1.5px step never blends across depth",discrete(148));
+ }
+ 
+ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+-    testAuxVga5Jitter(ctx);
++    testAuxVga5At4K(ctx);
+     // At this work extent each 640x360 mask bit covers one pixel. The
+     // 480x270 grid also exercises fractional sub-cell coordinates.
+     // Multiples of 31 in render Q4 give exactly representable half motion.
+-- 
+2.55.0.windows.5
+

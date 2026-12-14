@@ -23,11 +23,15 @@
 namespace veyra::pipeline::aux {
 namespace {
 
-constexpr unsigned metaBytes = 52, headerBytes = 60, chunkBytes = 1140;
-constexpr unsigned maxWireBytes = 540000, maxFragments = 480;
-static_assert(Vga2Decoder::maxVga4Bytes(maxGridW, maxGridH,
-    FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK) <= maxWireBytes);
-static_assert(maxFragments * chunkBytes >= maxWireBytes);
+constexpr unsigned metaBytes = 52, headerBytes = 60;
+constexpr unsigned chunkBytesLegacy = 1140, chunkBytesV5 = 1400;
+constexpr unsigned maxWireBytes = 1660000, maxFragments = 1200;
+constexpr unsigned allLayers = FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK;
+static_assert(Vga2Decoder::maxVga5Bytes(maxGridW, maxGridH, allLayers | FLAG_SPARSE_MASK16 | FLAG_HAS_FRAME_EXT) <=
+              maxWireBytes);
+static_assert(maxFragments * chunkBytesV5 >= maxWireBytes);
+static_assert(maxFragments * chunkBytesLegacy >=
+              Vga2Decoder::maxVga4Bytes(legacyMaxGridW, legacyMaxGridH, allLayers));
 constexpr uint64_t assemblyUs = 50'000, retiredUs = 250'000, statsUs = 10'000'000;
 constexpr int receiveBufferBytes = 4 * 1024 * 1024;
 
@@ -91,7 +95,8 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
         !((version == 1 && std::memcmp(p, "VGA1", 4) == 0) ||
           (version == 2 && std::memcmp(p, "VGA2", 4) == 0) ||
           (version == 3 && std::memcmp(p, "VGA3", 4) == 0) ||
-          (version == 4 && std::memcmp(p, "VGA4", 4) == 0))) return false;
+          (version == 4 && std::memcmp(p, "VGA4", 4) == 0) ||
+          (version == 5 && std::memcmp(p, "VGA5", 4) == 0))) return false;
 
     e = {{'V','G','M','2'}, be32(p + 8), be32(p + 12), be32(p + 16),
          (uint64_t(be32(p + 20)) << 32) | be32(p + 24),
@@ -102,11 +107,12 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
     wireBytes = be32(p + 48);
     const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
         (version >= 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0) |
-        (version == 4 ? FLAG_HAS_UI_MASK : 0);
+        (version >= 4 ? FLAG_HAS_UI_MASK : 0) |
+        (version == 5 ? FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED | FLAG_HAS_FRAME_EXT : 0);
     if (!e.stream || !e.frame || e.previous != e.frame - 1 || !e.sourceUs ||
-        (e.flags & ~allowedFlags) ||
-        !e.gridW || e.gridW > std::min<unsigned>(e.renderW, maxGridW) ||
-        !e.gridH || e.gridH > std::min<unsigned>(e.renderH, maxGridH) ||
+        (e.flags & ~allowedFlags) || (version == 5 && !(e.flags & FLAG_SPARSE_MASK16)) ||
+        !e.gridW || e.gridW > std::min<unsigned>(e.renderW, version == 5 ? maxGridW : legacyMaxGridW) ||
+        !e.gridH || e.gridH > std::min<unsigned>(e.renderH, version == 5 ? maxGridH : legacyMaxGridH) ||
         std::max({e.renderW, e.renderH, e.displayW, e.displayH}) > 8192 ||
         e.displayW < 192 || e.displayH < 8 ||
         unsigned(e.renderW) * e.displayH != unsigned(e.renderH) * e.displayW ||
@@ -114,7 +120,8 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
     e.bytes = unsigned(e.gridW) * e.gridH * 6;
     if (version == 1) return wireBytes == e.bytes;
     if (version == 2) return wireBytes && wireBytes <= Vga2Decoder::maxPrimaryBytes(e.gridW, e.gridH);
-    const auto limit = version == 4 ? Vga2Decoder::maxVga4Bytes(e.gridW, e.gridH, e.flags) :
+    const auto limit = version == 5 ? Vga2Decoder::maxVga5Bytes(e.gridW, e.gridH, e.flags) :
+                       version == 4 ? Vga2Decoder::maxVga4Bytes(e.gridW, e.gridH, e.flags) :
                                      Vga2Decoder::maxVga3Bytes(e.gridW, e.gridH, e.flags);
     return wireBytes >= vga3HeaderBytes && wireBytes <= limit;
 }
@@ -152,6 +159,8 @@ struct RingSlot {
     std::atomic<unsigned> sparseCount{0};
     std::array<std::atomic<uint64_t>, uiRawBytes / sizeof(uint64_t)> uiMask{};
     std::atomic<bool> hasUiMask{false};
+    std::atomic<uint64_t> jitter{0}; // float bits, x low and y high
+    std::atomic<uint8_t> jitterSource{0};
     uint32_t stream = 0, frame = 0; // only the producer checks publish order
 
     bool unchanged(uint64_t before) const {
@@ -226,6 +235,8 @@ struct AuxUdpReceiver::Impl {
     uint16_t boundPort = 0;
     uint32_t peerAddress = 0;
     std::jthread worker;
+    std::atomic<uint64_t> latestPublished{0};
+    HANDLE publishEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::array<RingSlot, slots> ring;
     std::array<Assembly, 4> pending;
     std::array<Retired, 64> retired;
@@ -235,7 +246,7 @@ struct AuxUdpReceiver::Impl {
     Vga2Decoder decoder;
 
     std::atomic<uint64_t> packets{0}, completed{0}, badCrc{0}, drops{0}, filtered{0}, decodeErrors{0};
-    std::atomic<uint64_t> expired{0}, overflow{0};
+    std::atomic<uint64_t> expired{0}, overflow{0}, frameExt{0};
     std::atomic<unsigned> active{0};
 
     ~Impl() {
@@ -243,6 +254,7 @@ struct AuxUdpReceiver::Impl {
             worker.request_stop();
             worker.join();
         }
+        if (publishEvent) CloseHandle(publishEvent);
         if (socket != INVALID_SOCKET) closesocket(socket);
         if (winsock) WSACleanup();
     }
@@ -307,7 +319,7 @@ struct AuxUdpReceiver::Impl {
         if (slot.stream == entry.stream && entry.frame <= slot.frame) return;
         if ((version == 2 && !decoder.prepare(wire, entry.gridW, entry.gridH)) ||
             (version == 3 && !decoder.prepareVga3(wire, entry.gridW, entry.gridH, entry.flags)) ||
-            (version == 4 && !decoder.prepareVga4(wire, entry.gridW, entry.gridH, entry.flags, version))) {
+            (version >= 4 && !decoder.prepareVga4(wire, entry.gridW, entry.gridH, entry.flags, version))) {
             decodeErrors.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -333,6 +345,14 @@ struct AuxUdpReceiver::Impl {
             entry.reserved = decoder.uiFlags();
         }
         slot.hasUiMask.store(hasUiMask, std::memory_order_relaxed);
+        // The extension ends here. Entry keeps its pre-5.4 flag set, so the
+        // mailbox validation and layout see no new bit.
+        const TaaJitter jitter = (entry.flags & FLAG_HAS_FRAME_EXT) ? decoder.jitter() : TaaJitter{};
+        entry.flags &= ~FLAG_HAS_FRAME_EXT;
+        slot.jitter.store(uint64_t(std::bit_cast<uint32_t>(jitter.x)) |
+                          (uint64_t(std::bit_cast<uint32_t>(jitter.y)) << 32), std::memory_order_relaxed);
+        slot.jitterSource.store(jitter.source, std::memory_order_relaxed);
+        if (jitter) frameExt.fetch_add(1, std::memory_order_relaxed);
         entry.receivedUs = qpcUs();
         const auto header = std::bit_cast<EntryWords>(entry);
         for (size_t i = 0; i < header.size(); ++i)
@@ -340,6 +360,12 @@ struct AuxUdpReceiver::Impl {
         slot.stream = entry.stream;
         slot.frame = entry.frame;
         slot.sequence.store(sequence + 2, std::memory_order_release);
+        // One publisher. An older assembly can finish after a more recent
+        // frame in a different slot; never move this stream backwards.
+        const auto last = latestPublished.load(std::memory_order_relaxed);
+        if (uint32_t(last >> 32) != entry.stream || int32_t(entry.frame - uint32_t(last)) > 0)
+            latestPublished.store(frameKey(entry), std::memory_order_release);
+        if (publishEvent) SetEvent(publishEvent);
         completed.fetch_add(1, std::memory_order_release);
     }
 
@@ -347,7 +373,7 @@ struct AuxUdpReceiver::Impl {
         Entry entry{};
         unsigned version = 0, wireBytes = 0;
         const auto drop = [this] { drops.fetch_add(1, std::memory_order_relaxed); };
-        if (packet.size() <= headerBytes || packet.size() > headerBytes + chunkBytes ||
+        if (packet.size() <= headerBytes || packet.size() > headerBytes + chunkBytesV5 ||
             !parseMeta(packet.data(), entry, version, wireBytes)) {
             drop();
             return;
@@ -360,9 +386,10 @@ struct AuxUdpReceiver::Impl {
         const auto* meta = packet.data();
         const uint32_t crc = be32(meta + metaBytes);
         const unsigned index = be16(meta + metaBytes + 4), count = be16(meta + metaBytes + 6);
+        const unsigned chunkBytes = version == 5 ? chunkBytesV5 : chunkBytesLegacy;
         const unsigned offset = index * chunkBytes;
         const auto body = packet.subspan(headerBytes);
-        if (count != (wireBytes + chunkBytes - 1) / chunkBytes || index >= count ||
+        if (count > maxFragments || count != (wireBytes + chunkBytes - 1) / chunkBytes || index >= count ||
             body.size() != std::min(chunkBytes, wireBytes - offset)) {
             drop();
             return;
@@ -420,7 +447,7 @@ struct AuxUdpReceiver::Impl {
                 badCrc.load(std::memory_order_relaxed), drops.load(std::memory_order_relaxed),
                 filtered.load(std::memory_order_relaxed), decodeErrors.load(std::memory_order_relaxed),
                 expired.load(std::memory_order_relaxed), overflow.load(std::memory_order_relaxed),
-                active.load(std::memory_order_relaxed)};
+                active.load(std::memory_order_relaxed), frameExt.load(std::memory_order_relaxed)};
     }
 
     void report(uint64_t now) {
@@ -430,9 +457,9 @@ struct AuxUdpReceiver::Impl {
         reportedFirstFrame |= firstFrame;
         nextLog = now + statsUs;
         log::info("aux-udp", std::format("port={} packets={} completedFrames={} badCrc={} droppedFragments={} "
-            "peerFiltered={} decodeErrors={} activeSlots={} expired={} overflow={}", boundPort, s.packets,
+            "peerFiltered={} decodeErrors={} activeSlots={} expired={} overflow={} frameExt={}", boundPort, s.packets,
             s.completedFrames, s.badCrc, s.droppedFragments, s.peerFiltered, s.decodeErrors,
-            s.activeSlots, s.expired, s.overflow));
+            s.activeSlots, s.expired, s.overflow, s.frameExt));
     }
 
     void run(std::stop_token stop) {
@@ -522,6 +549,55 @@ std::shared_ptr<AuxUdpReceiver> AuxUdpReceiver::acquire(std::wstring_view bind, 
 uint16_t AuxUdpReceiver::port() const { return impl_->boundPort; }
 AuxUdpReceiver::Stats AuxUdpReceiver::stats() const { return impl_->stats(); }
 
+bool AuxUdpReceiver::hasReached(uint32_t stream, uint32_t frame) const {
+    const auto last = impl_->latestPublished.load(std::memory_order_acquire);
+    if (stream && uint32_t(last >> 32) == stream && int32_t(uint32_t(last) - frame) >= 0) return true;
+    const auto s = snapshot(frame % slots);
+    return s && s.entry.stream == stream && int32_t(s.entry.frame - frame) >= 0;
+}
+
+bool AuxUdpReceiver::streamChanged(uint32_t stream) const {
+    const auto current = uint32_t(impl_->latestPublished.load(std::memory_order_acquire) >> 32);
+    return current && current != stream;
+}
+
+bool AuxUdpReceiver::waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const {
+    if (hasReached(stream,frame)) return true;
+    if (!timeoutUs || !stream || streamChanged(stream)) return false;
+    const uint64_t deadline = qpcUs() + timeoutUs;
+    // A receiver can be shared during a graph swap. Each caller needs a
+    // separate timer so arming one deadline cannot cancel another waiter.
+    struct WaitTimer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        ~WaitTimer() { if (handle) CloseHandle(handle); }
+    };
+    thread_local WaitTimer timer;
+    const HANDLE handles[]{impl_->publishEvent, timer.handle};
+    bool canSleep = handles[0] && handles[1];
+    // Windows can round even high-resolution timers up by a half-ms tick.
+    // Leave 450 us of slack to avoid crossing into a second tick; like
+    // DeadlineWait, use QPC only for the remainder after the kernel wake.
+    constexpr uint64_t tailUs = 450;
+    for (;;) {
+        const auto now = qpcUs();
+        if (now >= deadline) return hasReached(stream,frame);
+        const auto remainingUs = deadline - now;
+        if (canSleep && remainingUs > tailUs) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -int64_t(remainingUs - tailUs) * 10;
+            if (!SetWaitableTimer(timer.handle,&due,0,nullptr,nullptr,FALSE) ||
+                WaitForMultipleObjects(2,handles,FALSE,INFINITE) == WAIT_FAILED)
+                canSleep = false;
+        } else {
+            // Also covers systems without a high-resolution timer. Do not
+            // introduce a coarse Win32 sleep or a global resolution change.
+            YieldProcessor();
+        }
+        if (hasReached(stream,frame)) return true;
+        if (streamChanged(stream)) return false;
+    }
+}
+
 AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
     if (index >= slots) return {};
     const auto& slot = impl_->ring[index];
@@ -535,6 +611,9 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
     if (result.entry.flags & FLAG_HAS_SPARSE_BG)
         result.sparseCount = slot.sparseCount.load(std::memory_order_relaxed);
     result.hasUiMask = slot.hasUiMask.load(std::memory_order_relaxed);
+    const auto jitter = slot.jitter.load(std::memory_order_relaxed);
+    result.jitter = {std::bit_cast<float>(uint32_t(jitter)), std::bit_cast<float>(uint32_t(jitter >> 32)),
+                     slot.jitterSource.load(std::memory_order_relaxed)};
     return slot.unchanged(sequence) ? result : Snapshot{};
 }
 

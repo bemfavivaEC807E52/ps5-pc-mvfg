@@ -4,6 +4,8 @@ namespace veyra::pipeline::aux {
 
 // Common to unpack, fuse and clean. A colourless FG call uses unpack, while
 // the NR pass normally runs fuse without an RGB pair.
+// AUX_ALIGNED selects the fuse permutation for a VGA5.4 frame. With it off,
+// every shader is the VGA5.3 source token for token.
 inline constexpr char auxShaderCommon[] = R"hlsl(
 cbuffer Params : register(b0) {
     uint workW, workH, gridW, gridH, renderW, renderH;
@@ -13,8 +15,13 @@ cbuffer Params : register(b0) {
     float4 camRow0, camRow1, camRow2;
     float2 camScale;
     uint useCamCandidate;
-    float camPad;
+    uint sparseMaskMode;
     uint uiW, uiH, uiFlags, hasUiMask;
+#if AUX_ALIGNED
+    // The centre of render texel (i, j) samples the unjittered image at
+    // (i + 0.5, j + 0.5) + jitterPx.
+    float2 jitterPx;
+#endif
 };
 ByteAddressBuffer uiMask : register(t6);
 RWTexture2D<float> hudHistory : register(u2);
@@ -108,9 +115,17 @@ float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
     return dot(abs(color - average * 0.2), rgbWeights);
 }
 
+// A working-pixel position in the source lattice, moved to where the jittered
+// texels sampled the displayed image.
+#if AUX_ALIGNED
+#define ALIGNED(position) ((position) + jitterPx * float2(workW, workH) / float2(renderW, renderH))
+#else
+#define ALIGNED(position) (position)
+#endif
+
 int2 cellCenter(int2 gridCell) {
     gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
-    return int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
+    return int2(ALIGNED((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH)));
 }
 
 float spatialColorCost(float3 color, int2 gridCell) {
@@ -143,6 +158,15 @@ float selfWarp5(int2 gridCell, float2 mv) {
     return cost;
 }
 
+// The reference cross stays inside the half-open sub-cell containing p + 0.5.
+float subcellColorCost(float3 color, int2 index, float2 size) {
+    const float2 origin = ALIGNED(index * size);
+    const int2 lastPixel = int2(workW, workH) - 1;
+    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
+    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
+    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
+}
+
 float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
     // Use the matching background quadrant as the current-frame colour reference.
     const uint background = ~mask & 15u;
@@ -152,13 +176,30 @@ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
         quadrant = background & (1u << horizontal) ? horizontal :
             (background & (1u << vertical) ? vertical : quadrant ^ 3u);
     }
-    // A pixel belongs to the half-open quadrant containing its centre (p + 0.5).
     const float2 size = float2(workW, workH) / (2.0 * float2(gridW, gridH));
-    const float2 origin = (2 * gridCell + int2(quadrant & 1u, quadrant >> 1u)) * size;
-    const int2 lastPixel = int2(workW, workH) - 1;
-    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
-    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
-    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
+    return subcellColorCost(color, 2 * gridCell + int2(quadrant & 1u, quadrant >> 1u), size);
+}
+
+// A displaced rim can mark a whole column of skin as background. Pick the
+// most distant other background bit, and the closest marked foreground bit.
+float sparseColorCost16(float3 color, int2 gridCell, uint2 sub, uint bits, bool foreground, out int distanceSq) {
+    int2 reference = int2(sub);
+    int best = foreground ? 19 : -1;
+    [loop] while (bits) {
+        const uint bit = firstbitlow(bits);
+        const int2 pos = int2(bit & 3u, bit >> 2u);
+        const int2 delta = pos - int2(sub);
+        const int dist = delta.x * delta.x + delta.y * delta.y;
+        if (foreground ? dist < best : dist > best) {
+            best = dist;
+            reference = pos;
+            if (foreground && dist == 0) break;
+        }
+        bits &= bits - 1u;
+    }
+    distanceSq = best;
+    const float2 size = float2(workW, workH) / (4.0 * float2(gridW, gridH));
+    return subcellColorCost(color, 4 * gridCell + reference, size);
 }
 
 float3 cameraMotionAt(int2 p, float reversedZ) {
@@ -176,6 +217,85 @@ float3 cameraMotionAt(int2 p, float reversedZ) {
     return valid ? float3(mv, 1.0) : float3(0.0, 0.0, 0.0);
 }
 
+)hlsl"
+R"hlsl(
+#if AUX_ALIGNED
+// The exporter reads mask sample k from depth texel floor((k + 0.5) * render /
+// (4 * grid)). At 1984 wide that skips one texel in 31, so the lattice is
+// taken from the same integers and not from the nominal quarter-cell grid.
+int2 maskTexel(int2 k) {
+    return int2((2u * uint2(k) + 1u) * uint2(renderW, renderH) / (8u * uint2(gridW, gridH)));
+}
+
+// The last mask sample whose texel index is at most m, or 0 when none is.
+int2 maskSampleAtOrBefore(int2 m) {
+    const int2 numerator = 8 * int2(gridW, gridH) * (m + 1) - int2(renderW, renderH) - 1;
+    return int2(uint2(max(numerator, 0)) / (2u * uint2(renderW, renderH)));
+}
+
+// The depth layer the hardware saw at one mask sample: a sparse cell labels
+// each of its texels, a plain cell holds one surface.
+float3 samplePair(int2 k) {
+    const int2 gridCell = k >> 2;
+    float3 pair = cell(gridCell);
+    uint slot = 0;
+    [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
+    [branch] if (slot != 0 && slot <= sparseCount) {
+        const uint2 words = sparseBg.Load2((slot - 1u) * 12u + 4u);
+        const uint bit = uint(k.y & 3) * 4u + uint(k.x & 3);
+        if (((words.y >> (16u + bit)) & 1u) == 0u) {
+            const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
+            pair = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
+                          (words.y & 65535u) / 65535.0);
+        }
+    }
+    return pair;
+}
+
+bool sameSurface(float3 a, float3 b, float tolSq) {
+    const float2 delta = a.xy - b.xy;
+    return abs(a.z - b.z) <= max(3.0 / 65535.0, 0.08 * max(a.z, b.z)) && dot(delta, delta) < tolSq;
+}
+
+// The exporter makes a cell sparse when its closest and farthest samples
+// differ by more than max(8%, 0.0005) in depth and 1.5 render pixels in
+// motion. A plain cell therefore holds no texel of a surface this far from
+// its own. The limits are 1.5x wider to cover slope and motion gradient
+// across one cell.
+bool splitByExporter(float3 a, float3 b) {
+    const float2 delta = (a.xy - b.xy) * float2(renderW, renderH) / float2(workW, workH);
+    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && dot(delta, delta) > 2.5 * 2.5;
+}
+
+// k0 and k1 are the mask samples around the pixel centre in the aligned
+// lattice. When all four carry one surface, and each neighbouring cell is
+// either that surface or split from it by the exporter, no plain cell can hide
+// a second layer and the pixel takes the hardware pair without a colour vote.
+// Sky is never split by the exporter, so a sky neighbour leaves it to the vote.
+bool certifiedLayer(int2 k0, int2 k1, float2 weight, int2 center, out float3 pair) {
+    const float3 p00 = samplePair(k0), p10 = samplePair(int2(k1.x, k0.y));
+    const float3 p01 = samplePair(int2(k0.x, k1.y)), p11 = samplePair(k1);
+    pair = lerp(lerp(p00, p10, weight.x), lerp(p01, p11, weight.x), weight.y);
+    float speedSq = 0.0;
+    bool sky = false;
+    [loop] for (int i = 0; i < 9; ++i) {
+        const float3 value = cell(center + cellOffsets[i]);
+        speedSq = max(speedSq, dot(value.xy, value.xy));
+        sky = sky || value.z <= 0.0;
+    }
+    // The interior path's allowance for a perspective ramp on one surface.
+    const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
+    const float tolSq = clamp(0.05 * 0.05 * speedSq, 0.75 * 0.75, cap * cap);
+    bool certified = !sky && sameSurface(p00, p10, tolSq) && sameSurface(p00, p01, tolSq) &&
+                     sameSurface(p00, p11, tolSq);
+    [loop] for (int n = 0; n < 9 && certified; ++n) {
+        const float3 value = cell(center + cellOffsets[n]);
+        certified = sameSurface(value, p00, tolSq) || splitByExporter(value, p00);
+    }
+    return certified;
+}
+#endif
+
 float bilateralScore(bool visible, float spatial, float temporal, float distance) {
     // A newly exposed surface can have neither a valid warp nor the nearest
     // cell. Keep distance to a weak tie-break (~one 8-bit level per step).
@@ -189,30 +309,77 @@ R"hlsl(
 void main(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= workW || thread.y >= workH) return;
     int2 p = thread.xy;
-    float2 g = (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH) - 0.5;
+    const bool mask16Mode = (sparseMaskMode & 1u) != 0u;
+    // At 4K the live grid has exactly eight pixels per cell. Form the
+    // ratio first so reciprocal rounding cannot shift an FP16 ramp by a bin.
+    precise float2 gridScale = float2(gridW, gridH) / float2(workW, workH);
+    precise float2 gridPos = mask16Mode ? (float2(p) + 0.5) * gridScale :
+        (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH);
+#if AUX_ALIGNED
+    // A VGA5.4 frame states where its texels sampled the displayed image.
+    // Place the pixel in that lattice, between the mask samples k0 and k1.
+    const float2 texelPos = (float2(p) + 0.5) * float2(renderW, renderH) / float2(workW, workH) - jitterPx;
+    const int2 lastSample = 4 * int2(gridW, gridH) - 1;
+    const int2 k0 = min(maskSampleAtOrBefore(int2(floor(texelPos - 0.5))), lastSample);
+    const int2 k1 = min(k0 + 1, lastSample);
+    const float2 firstTexel = float2(maskTexel(k0)) + 0.5;
+    const float2 bracket = saturate((texelPos - firstTexel) / max(float2(maskTexel(k1)) + 0.5 - firstTexel, 1.0));
+    const int2 nearest = int2(bracket.x < 0.5 ? k0.x : k1.x, bracket.y < 0.5 ? k0.y : k1.y);
+    gridPos -= jitterPx * float2(gridW, gridH) / float2(renderW, renderH);
+#endif
+    float2 g = gridPos - 0.5;
     int2 lo = int2(floor(g));
+#if AUX_ALIGNED
+    int2 center = nearest >> 2;
+#else
     int2 center = int2(floor(g + 0.5));
+#endif
     float2 f = frac(g);
     float3 a = cell(lo), b = cell(lo + int2(1, 0));
     float3 c = cell(lo + int2(0, 1)), d = cell(lo + 1);
     float3 low = min(min(a, b), min(c, d));
     float3 high = max(max(a, b), max(c, d));
     float3 spread = high - low;
+    const bool sparseTruncated = (sparseMaskMode & 2u) != 0u;
     bool depthInterior = spread.z <= max(3.0 / 65535.0, 0.08 * high.z);
-    bool interior = dot(spread.xy, spread.xy) < 0.75 * 0.75 && depthInterior;
+    // Perspective produces a smooth velocity ramp even on a single plane.
+    // Compare squared lengths to avoid a square root on every working pixel.
+    float motionTolSq = 0.75 * 0.75;
+    if (mask16Mode && depthInterior) {
+        const float speedSq = max(max(dot(a.xy,a.xy), dot(b.xy,b.xy)),
+                                  max(dot(c.xy,c.xy), dot(d.xy,d.xy)));
+        const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
+        motionTolSq = clamp(0.05 * 0.05 * speedSq, motionTolSq, cap * cap);
+    }
+    bool interior = dot(spread.xy, spread.xy) < motionTolSq && depthInterior;
     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
     float3 selected = geometric;
     uint sparseSlot = 0;
     [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
+    // The render mask can jitter relative to HDMI, and a sky edge may
+    // have no sparse entry. Verify both against the displayed colours.
+    const bool needsVote = !interior || haveSparse;
     bool selectedSparse = false;
-    if ((!interior || haveSparse) && hasColor != 0) {
+#if AUX_ALIGNED
+    // With a known lattice and a complete map the hardware layer is exact
+    // away from a silhouette. Only the band it cannot resolve is voted on.
+    bool certified = false;
+    [branch] if (!sparseTruncated && needsVote && hasColor != 0) {
+        float3 hardware;
+        certified = certifiedLayer(k0, k1, bracket, center, hardware);
+        if (certified) selected = hardware;
+    }
+    [branch] if (needsVote && !certified && hasColor != 0) {
+#else
+    [branch] if (needsVote && hasColor != 0) {
+#endif
         float3 colors[9];
         [unroll] for (int tap = 0; tap < 9; ++tap) {
             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
             colors[tap] = currentColor.Load(int3(q, 0)).rgb;
         }
-        const float3 localColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
+        const float3 crossColor = (colors[0] + colors[1] + colors[2] + colors[3] + colors[4]) * 0.2;
         float temporal[9];
         float3 cells9[9];
         float bestT = 1.0;
@@ -252,14 +419,27 @@ void main(uint3 thread : SV_DispatchThreadID) {
         float3 sparse = 0;
         float sparseT = 1.0;
         uint quadrant = 0, mask = 0;
+        uint2 sub = 0;
+        bool foregroundSubcell = false;
         [branch] if (haveSparse) {
             const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
             const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
             sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
-                (words.y & 65535u) / 65535.0);
-            mask = (words.y >> 16u) & 15u;
-            const bool2 bottomRight = frac(g + 0.5) >= 0.5;
-            quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
+                            (words.y & 65535u) / 65535.0);
+            mask = words.y >> 16u;
+            if (mask16Mode) {
+#if AUX_ALIGNED
+                sub = uint2(nearest & 3);
+#else
+                const float2 cellFrac = gridPos - float2(center);
+                sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
+#endif
+                foregroundSubcell = ((mask >> (sub.y * 4u + sub.x)) & 1u) != 0u;
+            } else {
+                const bool2 bottomRight = frac(g + 0.5) >= 0.5;
+                quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
+                foregroundSubcell = (mask & (1u << quadrant)) != 0u;
+            }
             sparseT = voteRgb(p, sparse.xy, colors);
             bestT = min(bestT, sparseT);
         }
@@ -268,9 +448,37 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // to keep smooth silhouettes stable. When the warp is unreliable,
         // pick the current surface with only a capped temporal contribution.
         bool visible = bestT < 0.05;
+        const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025);
+        // At an exposed rim a cross can include the moving limb. Give the
+        // centre more weight for all candidates but retain all five taps.
+        const float3 localColor = mask16Mode && haveSparse && !visible ?
+            lerp(crossColor, colors[0], 0.5) : crossColor;
+        float backgroundCost = 0.0, foregroundCost = 0.0;
+        const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0;
+        bool confirmedNear = pureGrid && !haveSparse && cells9[4].z > farDepth + depthBand;
+        [branch] if (mask16Mode && sparseEligible) {
+            // Never score the background against the pixel's own 2x2 box.
+            const uint others = ~mask & 0xffffu & ~(1u << (sub.y * 4u + sub.x));
+            const bool haveReference = others != 0u || (hasDepthJump && any(farCell != center));
+            int distanceSq;
+            [branch] if (others) backgroundCost = sparseColorCost16(localColor, center, sub, others, false, distanceSq);
+            else if (haveReference) backgroundCost = spatialColorCost(localColor, farCell);
+            [branch] if ((!visible || !haveReference) && mask != 0u) {
+                foregroundCost = sparseColorCost16(localColor, center, sub, mask, true, distanceSq);
+                // With only one background bit and no far neighbour, leave
+                // the colour vote tied instead of sampling the centre again.
+                if (!haveReference) backgroundCost = foregroundCost;
+                // Jitter can displace a moving rim by one sub-cell. A similar
+                // colour further out on a textured wall cannot extend it.
+                const float2 primary = cells9[4].xy;
+                confirmedNear = foregroundSubcell || (distanceSq <= 2 &&
+                    dot(primary,primary) > motionJumpPx * motionJumpPx && foregroundCost + 0.012 < backgroundCost);
+            }
+        }
+)hlsl"
+R"hlsl(
         float bestScore = 2.0;
         float bestTemporalScore = 2.0;
-        const bool foregroundQuadrant = haveSparse && ((mask & (1u << quadrant)) != 0u);
         int selectedIndex = 4;
         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
             float tCost = temporal[candidate];
@@ -279,18 +487,21 @@ void main(uint3 thread : SV_DispatchThreadID) {
             int2 gridCell = center + offset;
             float dist = abs(offset.x) + abs(offset.y);
             float sCost = spatialColorCost(localColor, gridCell);
+            if (candidate == 4 && !visible && haveSparse && confirmedNear) sCost = foregroundCost;
             const float3 candVal = cells9[candidate];
             const bool candNear = candVal.z > farDepth + depthBand;
             float nearPrior = 0.0;
-            [branch] if (!visible && hasDepthJump && candNear) {
+            [branch] if (!visible && hasDepthJump && candNear && !(candidate == 4 && confirmedNear)) {
                 uint slot = 0;
                 [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
                 bool contaminated = slot != 0 && slot <= sparseCount;
-                [branch] if (!contaminated) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
+                // A complete VGA5 map already distinguishes a pure surface
+                // from a dilated mixed cell. Rotation alone can fail selfWarp5.
+                [branch] if (!contaminated && !pureGrid) contaminated = selfWarp5(gridCell, candVal.xy) > 0.06;
                 // A dilated near sample can sit on background RGB. Floor that
                 // false match once, without stacking a second motion penalty.
                 if (contaminated) sCost = max(sCost, 0.12);
-                else if (highMotionJump && !foregroundQuadrant) nearPrior = 0.045;
+                else if (highMotionJump && !foregroundSubcell && !confirmedNear) nearPrior = 0.045;
             }
             float score = bilateralScore(visible, sCost, tCost, dist) + nearPrior;
             float temporalScore = tCost + 0.015 * dist;
@@ -314,12 +525,19 @@ void main(uint3 thread : SV_DispatchThreadID) {
                 selected = float3(camera.xy, farDepth);
             }
         }
-        if (haveSparse && (!visible || sparseT <= bestT + 0.025)) {
-            // The mask breaks weak ties around a rim. Colour and temporal
-            // agreement remain stronger evidence than the coarse quadrants.
-            const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
-            const float score = bilateralScore(visible, sparseColorCost(localColor, center, quadrant, mask),
-                sparseT, 0.0) + prior;
+        if (sparseEligible) {
+            // The mask breaks colour ties. A failed warp on a rotating
+            // surface makes the jittered mask less reliable, not more.
+            float sCost, prior;
+            [branch] if (mask16Mode) {
+                sCost = backgroundCost;
+                prior = visible ? (foregroundSubcell ? 0.035 : -0.020)
+                                : (foregroundSubcell ? 0.025 : -0.010);
+            } else {
+                sCost = sparseColorCost(localColor, center, quadrant, mask);
+                prior = foregroundSubcell ? 0.045 : -0.015;
+            }
+            const float score = bilateralScore(visible, sCost, sparseT, 0.0) + prior;
             selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
             if (selectedSparse) selected = sparse;
         }

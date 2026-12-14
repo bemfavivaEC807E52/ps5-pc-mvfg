@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -229,6 +230,28 @@ void testAuxSelection(gfx::D3D12DeviceContext& ctx) {
     (void)publish(aux::FLAG_MV_INVALID);
     ++stream;
     check("aux:stream change clears hold", rejected(publish()) && clean(publish()));
+
+    static_assert(aux::slotBytes == 345664 && aux::legacyMaxPayload == 345600);
+    std::memset(box.view,0,mappingBytes);
+    // All headers are internally consistent. A larger UDP-capable allocation
+    // must not allow either reader to cross a VGM2 slot boundary.
+    const auto mailbox = [&](uint16_t gw, uint16_t gh, bool accept) {
+        ++stream;
+        (void)input.select({stream,1},width,height,true,1,nullptr,false);
+        const aux::Entry e{{'V','G','M','2'},stream,2,1,50000,640,360,width,height,gw,gh,
+                           .05f,1.15f,aux::qpcUs(),0,unsigned(gw)*gh*6,0};
+        std::memcpy(box.view+2*aux::slotBytes,&e,sizeof(e));
+        const auto marker = input.select({stream,2},width,height,false,0,nullptr,false);
+        aux::LumaThumb thumb{};
+        thumb.valid = true;
+        thumb.captureUs = e.receivedUs + 25000;
+        (void)input.select({},width,height,true,1,&thumb,false);
+        return (accept ? clean(marker) : rejected(marker)) && (input.syncStats().match.stream == stream) == accept;
+    };
+    check("aux-mailbox: 345664 byte stride accepts full 320x180 on both readers",mailbox(320,180,true));
+    check("aux-mailbox: reject oversized payload before marker and sync copies",mailbox(640,360,false));
+    check("aux-mailbox: enforce each legacy dimension even below the byte cap",
+          mailbox(321,90,false) && mailbox(160,181,false));
 }
 
 namespace aux = pipeline::aux;
@@ -1151,6 +1174,7 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
 }
 
 #include "AuxSparseGpuTests.h"
+#include "AuxVga5GpuTests.h"
 
 void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
     constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
@@ -1512,11 +1536,15 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    const bool orbit = argc == 2 && std::wstring_view(argv[1]) == L"--aux-orbit";
+    const std::wstring_view option = argc == 2 ? argv[1] : L"";
+    const bool orbitAligned = option == L"--aux-orbit-vga54" || option == L"--aux-orbit-live54";
+    const bool orbitLive = option == L"--aux-orbit-live" || option == L"--aux-orbit-live54";
+    const bool orbitV5 = option == L"--aux-orbit-vga5" || orbitAligned || orbitLive;
+    const bool orbit = orbitV5 || option == L"--aux-orbit";
     if (argc != 1 && !orbit) {
         aux::SyncReplayStats replay;
         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
-            std::fputs("Expected --replay <valid paired dump> or --aux-orbit\n",stderr);
+            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54]\n",stderr);
             return 2;
         }
         const auto& s = replay.sync;
@@ -1545,7 +1573,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     if (orbit) {
-        const bool ok = benchmarkAuxOrbit(ctx);
+        const bool ok = benchmarkAuxOrbit(ctx,orbitV5,orbitLive,orbitAligned);
         ctx.shutdown();
         return ok ? 0 : 1;
     }
@@ -1627,6 +1655,7 @@ int wmain(int argc, wchar_t** argv) {
     testAuxFuseCamera(ctx);
     testAuxSparseBackground(ctx);
     testAuxDisocclusion(ctx);
+    testAuxVga5(ctx);
     testAuxUiMask(ctx);
     testAuxSilhouette(ctx);
     testAuxNrHud(ctx);

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <functional>
 #include <memory>
 
 #include "veyra/pipeline/AuxCameraMotion.h"
@@ -13,30 +14,49 @@ struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 
 namespace veyra::pipeline::aux {
-constexpr unsigned maxGridW = 320, maxGridH = 180, slots = 16;
+constexpr unsigned legacyMaxGridW = 320, legacyMaxGridH = 180;
+constexpr unsigned legacyMaxPayload = legacyMaxGridW * legacyMaxGridH * 6;
+constexpr unsigned legacyMaxSparse = 4096;
+constexpr unsigned maxGridW = 640, maxGridH = 360, slots = 16;
 constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
+constexpr unsigned maxSparse = 12288;
+constexpr unsigned waitSliceUs = 500;
 constexpr uint64_t maxAgeUs = 400'000;
 constexpr uint32_t FLAG_CUT = 0x01u;
 constexpr uint32_t FLAG_MV_INVALID = 0x02u;
 constexpr uint32_t FLAG_HAS_LUMA_FP = 0x04u;
 constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
 constexpr uint32_t FLAG_HAS_UI_MASK = 0x10u;
+constexpr uint32_t FLAG_SPARSE_MASK16 = 0x20u;
+constexpr uint32_t FLAG_SPARSE_TRUNCATED = 0x40u;
+// VGA5.4 wire flag. The receiver consumes it: an Entry never carries this bit.
+constexpr uint32_t FLAG_HAS_FRAME_EXT = 0x80u;
+constexpr unsigned frameExtBytes = 8, maxFrameExtBytes = 64;
+
+// Sub-pixel offset of the source frame's render texels: the centre of texel
+// (i, j) samples the unjittered image at (i + 0.5 + x, j + 0.5 + y), in render
+// pixels with +X right and +Y down. source is 0 when the stream carries none.
+struct TaaJitter {
+    float x = 0, y = 0;
+    uint8_t source = 0; // 1 = fallback TAAU, 2 = PSSR
+    explicit operator bool() const { return source != 0; }
+};
 constexpr unsigned uiWidth = 960, uiHeight = 540, uiBpp = 2;
 constexpr unsigned uiRawBytes = uiWidth * uiHeight * uiBpp / 8;
 constexpr unsigned uiWords = uiRawBytes / sizeof(uint32_t);
 using UiMask = std::array<uint32_t, uiWords>;
 static_assert(sizeof(UiMask) == 129600 && uiWords == 32400);
-constexpr unsigned lumaFpW = 16, lumaFpH = 9, maxSparse = 4096;
+constexpr unsigned lumaFpW = 16, lumaFpH = 9;
 using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
 
 struct SparseBgCell {
     uint32_t index;
     int16_t x, y;
     uint16_t depth;
-    uint8_t quadMask;
-    uint8_t reserved = 0;
+    uint16_t mask = 0; // VGA3/4 use the low nibble. VGA5 uses all 16 bits.
 };
-static_assert(sizeof(SparseBgCell) == 12 && offsetof(SparseBgCell, depth) == 8);
+static_assert(sizeof(SparseBgCell) == 12 && offsetof(SparseBgCell, depth) == 8 &&
+              offsetof(SparseBgCell, mask) == 10);
 
 struct Marker {
     uint32_t stream = 0, frame = 0;
@@ -70,7 +90,9 @@ struct Entry {
 #pragma pack(pop)
 static_assert(sizeof(Entry) == 64);
 static_assert(offsetof(Entry, receivedUs) == 44);
-constexpr size_t slotBytes = sizeof(Entry) + maxPayload;
+// VGM2 is the fixed-stride legacy shared mailbox. VGA5 only arrives via UDP.
+constexpr size_t slotBytes = sizeof(Entry) + legacyMaxPayload;
+static_assert(slotBytes == 345664);
 
 struct Selection {
     bool depthValid = false;
@@ -96,6 +118,7 @@ struct SyncStats {
     uint64_t checked = 0, clear = 0, own = 0;
     uint64_t minus2 = 0, minus1 = 0, plus1 = 0, plus2 = 0;
     uint64_t fpHits = 0, fpLocked = 0;
+    uint64_t waitCalls = 0, waitHits = 0;
     float fpCorrelation = -1;
 };
 
@@ -126,6 +149,8 @@ public:
     Input(const Input&) = delete;
     Input& operator=(const Input&) = delete;
     bool initialize(ID3D12Device* device, unsigned workW, unsigned workH, unsigned nrW = 0, unsigned nrH = 0);
+    // Call at a preview checkpoint only. select() never waits for a packet.
+    bool waitForExpectedFrame(unsigned parity, const std::function<void()>& checkpoint) const;
     Selection select(Marker marker, unsigned width, unsigned height, bool reset, unsigned parity,
                      const LumaThumb* thumbnail = nullptr, bool estimateFgCameraMotion = true);
     Mode mode(const FusionInputs& inputs) const;

@@ -26,7 +26,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr size_t headerSize = 60, chunkSize = 1140;
+constexpr size_t headerSize = 60, chunkSizeLegacy = 1140, chunkSizeV5 = 1400;
 constexpr uint16_t renderW = 320, renderH = 180;
 using Bytes = std::vector<uint8_t>;
 using Packets = std::vector<Bytes>;
@@ -108,28 +108,37 @@ Bytes packPrimary(const Bytes& cells, uint16_t width, uint16_t height, bool comp
     return wire;
 }
 
-Bytes makeVga3(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFingerprint* fp,
-               std::span<const aux::SparseBgCell> sparse, bool compress = true) {
+Bytes makeLayers(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFingerprint* fp,
+                 std::span<const aux::SparseBgCell> sparse, bool compress = true, unsigned version = 3) {
     const auto primary = packPrimary(cells, w, h, compress, true);
+    const bool v5 = version == 5;
     Bytes wire(8);
-    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4)));
+    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4) | (v5 ? 16 : 0)));
     putBe(wire, 2, uint16_t(sparse.size()));
     putBe(wire, 4, uint32_t(primary.size()));
     if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
     wire.insert(wire.end(), primary.begin(), primary.end());
     if (!sparse.empty()) {
         const size_t count = sparse.size();
-        Bytes planes(count * 9);
+        Bytes planes(count * (v5 ? 11 : 9));
         unsigned previous = 0;
         for (size_t i = 0; i < count; ++i) {
             const auto& cell = sparse[i];
-            const std::array<uint16_t, 4> fields{uint16_t(cell.index - previous),
-                                               uint16_t(cell.x), uint16_t(cell.y), cell.depth};
-            for (size_t f = 0; f < fields.size(); ++f) {
-                planes[2 * f * count + i] = uint8_t(fields[f]);
-                planes[(2 * f + 1) * count + i] = uint8_t(fields[f] >> 8);
+            const unsigned delta = cell.index - previous;
+            size_t cursor = i;
+            const auto put = [&](unsigned value) {
+                planes[cursor] = uint8_t(value);
+                cursor += count;
+            };
+            put(delta);
+            put(delta >> 8);
+            if (v5) put(delta >> 16);
+            for (uint16_t value : {uint16_t(cell.x), uint16_t(cell.y), cell.depth}) {
+                put(value);
+                put(value >> 8);
             }
-            planes[8 * count + i] = cell.quadMask;
+            put(cell.mask);
+            if (v5) put(cell.mask >> 8);
             previous = cell.index;
         }
         appendBlock(wire, planes, compress);
@@ -149,16 +158,20 @@ Packets makePackets(const Bytes& wire, uint32_t frame, uint16_t width, uint16_t 
     putBe(meta, 12, frame);
     putBe(meta, 16, frame - 1);
     putBe(meta, 20, 0x1234567800000000ull + frame * 25'000ull);
-    putBe(meta, 28, renderW);
-    putBe(meta, 30, renderH);
-    putBe(meta, 32, renderW);
-    putBe(meta, 34, renderH);
+    // Oversize legacy grids must fail their version limit even with a large
+    // enough render extent. Keep the original 320x180 for the old fixtures.
+    const bool large = version == 5 || width > renderW || height > renderH;
+    putBe(meta, 28, uint16_t(large ? 1984 : renderW));
+    putBe(meta, 30, uint16_t(large ? 1116 : renderH));
+    putBe(meta, 32, uint16_t(large ? 3840 : renderW));
+    putBe(meta, 34, uint16_t(large ? 2160 : renderH));
     putBe(meta, 36, width);
     putBe(meta, 38, height);
     putBe(meta, 40, std::bit_cast<uint32_t>(.05f));
     putBe(meta, 44, std::bit_cast<uint32_t>(1.15f));
     putBe(meta, 48, uint32_t(wire.size()));
     const uint32_t crc = crc32(meta, wire);
+    const size_t chunkSize = version == 5 ? chunkSizeV5 : chunkSizeLegacy;
     const auto count = uint16_t((wire.size() + chunkSize - 1) / chunkSize);
     Packets packets(count);
     for (uint16_t i = 0; i < count; ++i) {
@@ -230,6 +243,63 @@ void checkFrame(const aux::AuxUdpReceiver& receiver, const Bytes& cells, uint32_
             e.receivedUs >= sent && e.receivedUs <= aux::qpcUs(), "VGM2 metadata/QPC parity");
     Bytes copied(cells.size());
     require(receiver.copy(frame % aux::slots, s, copied) && copied == cells, "decoded cell parity");
+}
+
+void arrivalWait() {
+    std::shared_ptr<aux::AuxUdpReceiver> receiver = listen();
+    Sender sender(receiver->port());
+    const Bytes cells(8*4*6,0);
+    const auto packet = [&](uint32_t frame, uint32_t stream = 11) {
+        return makePackets(cells,frame,8,4,1,stream);
+    };
+    require(!receiver->waitForFrame(11,1,0), "empty zero-budget wait");
+    sender.send(packet(10));
+    received(*receiver,10);
+    const auto begin = aux::qpcUs();
+    const bool ready = receiver->waitForFrame(11,10,3500);
+    const auto fast = aux::qpcUs() - begin;
+    require(ready && fast < 500 && receiver->waitForFrame(11,9,0) &&
+            !receiver->waitForFrame(11,11,0), "published and zero-budget fast paths");
+
+    // A stale auto-reset event must neither satisfy the wait nor start a
+    // second timeout. Include the first thread-local timer creation here.
+    constexpr unsigned budget = 3500;
+    const auto start = aux::qpcUs();
+    const bool unexpected = receiver->waitForFrame(11,11,budget);
+    const auto elapsed = aux::qpcUs() - start;
+    std::cout << "UDP wait fastUs=" << fast << " timeoutUs=" << elapsed << " budgetUs=" << budget << '\n';
+    require(!unexpected && elapsed >= budget && elapsed <= budget+500, "high-res deadline within +500 us");
+
+    const auto delayed = [&](uint32_t requested, uint32_t published, uint32_t stream, bool expected) {
+        const auto data = packet(published,stream);
+        std::atomic<bool> armed{false};
+        std::atomic<uint64_t> at{0};
+        std::thread publish([&] {
+            armed.store(true);
+            while (!at.load()) YieldProcessor();
+            const auto due = at.load();
+            while (aux::qpcUs() < due) YieldProcessor();
+            sender.send(data);
+        });
+        while (!armed.load()) YieldProcessor();
+        const auto t = aux::qpcUs();
+        at.store(t+1500);
+        const bool result = receiver->waitForFrame(11,requested,20000);
+        const auto us = aux::qpcUs() - t;
+        publish.join();
+        std::cout << "UDP wait expected=" << requested << " published=" << stream << '/' << published
+                  << " result=" << result << " elapsedUs=" << us << '\n';
+        require(result == expected && us >= 1500 && us < 10000, "event wakes on target, newer frame or reset");
+    };
+    delayed(11,11,11,true);
+    delayed(12,14,11,true);
+    sender.send(packet(12));
+    received(*receiver,12);
+    require(receiver->hasReached(11,13), "out-of-order completion cannot regress latestPublished");
+    delayed(15,1,12,false);
+    require(receiver->hasReached(11,14) && receiver->hasReached(12,1) && !receiver->hasReached(11,15),
+            "stream switch preserves exact slot hits but not cross-stream progress");
+    std::cout << "PASS UDP event wait fast path, timeout, exact/newer publication and stream switch\n";
 }
 
 void protocol() {
@@ -314,27 +384,27 @@ void protocol() {
     std::cout << "PASS VGA1/VGA2 parity, ordering, duplication, conflict, CRC, validation and peer filter\n";
 }
 
-void verifyVga3(const aux::AuxUdpReceiver& receiver, uint32_t frame, const Bytes& expected,
+void verifyLayers(const aux::AuxUdpReceiver& receiver, uint32_t frame, const Bytes& expected,
                 const aux::LumaFingerprint* fp, std::span<const aux::SparseBgCell> sparse) {
     const auto s = received(receiver, frame);
     const auto index = frame % aux::slots;
     require(bool(s.entry.flags & aux::FLAG_HAS_LUMA_FP) == bool(fp) &&
             bool(s.entry.flags & aux::FLAG_HAS_SPARSE_BG) == !sparse.empty() &&
-            s.sparseCount == sparse.size() && (!fp || *fp == s.lumaFp), "VGA3 fingerprint and sparse metadata");
+            s.sparseCount == sparse.size() && (!fp || *fp == s.lumaFp), "fingerprint and sparse metadata");
     Bytes cells(expected.size());
-    require(receiver.copy(index, s, cells) && cells == expected, "VGA3 ZigZag grid parity");
+    require(receiver.copy(index, s, cells) && cells == expected, "ZigZag grid parity");
     if (!sparse.empty()) {
         std::vector<aux::SparseBgCell> copied(sparse.size());
         require(receiver.copySparse(index, s, copied) &&
-                !std::memcmp(copied.data(), sparse.data(), sparse.size_bytes()), "VGA3 sparse planar parity");
+                !std::memcmp(copied.data(), sparse.data(), sparse.size_bytes()), "sparse planar parity");
     }
 }
 
 void vga3Protocol() {
     auto receiver = listen();
     Sender sender(receiver->port());
-    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
-    Bytes exhaustive(aux::maxPayload);
+    constexpr uint16_t w = aux::legacyMaxGridW, h = aux::legacyMaxGridH;
+    Bytes exhaustive(aux::legacyMaxPayload);
     for (unsigned row = 0; row < h; ++row) {
         std::array<uint16_t, 3> previous{};
         for (unsigned col = 0; col < w; ++col) {
@@ -345,24 +415,24 @@ void vga3Protocol() {
             }
         }
     }
-    const auto allDeltas = makeVga3(exhaustive, w, h, nullptr, {});
+    const auto allDeltas = makeLayers(exhaustive, w, h, nullptr, {});
     sender.send(makePackets(allDeltas, 1, w, h, 3));
-    verifyVga3(*receiver, 1, exhaustive, nullptr, {});
+    verifyLayers(*receiver, 1, exhaustive, nullptr, {});
     std::cout << "PASS VGA3 ZigZag all 65536 wrapped numeric deltas\n";
 
     aux::LumaFingerprint fp;
     for (unsigned i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i * 31);
-    const Bytes primary(aux::maxPayload, 47);
-    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
+    const Bytes primary(aux::legacyMaxPayload, 47);
+    std::vector<aux::SparseBgCell> sparse(aux::legacyMaxSparse);
     for (unsigned i = 0; i < sparse.size(); ++i)
         sparse[i] = {i * 13, int16_t(i - 2048u), int16_t(8000 - int(i)), uint16_t(i * 11),
                      uint8_t(i & 15)};
     uint32_t frame = 2;
-    for (unsigned count : {0u, 1u, 512u, aux::maxSparse}) {
+    for (unsigned count : {0u, 1u, 512u, aux::legacyMaxSparse}) {
         const auto layer = std::span(sparse).first(count);
         const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | (count ? aux::FLAG_HAS_SPARSE_BG : 0));
-        sender.send(makePackets(makeVga3(primary, w, h, &fp, layer), frame, w, h, 3, 11, flags));
-        verifyVga3(*receiver, frame++, primary, &fp, layer);
+        sender.send(makePackets(makeLayers(primary, w, h, &fp, layer), frame, w, h, 3, 11, flags));
+        verifyLayers(*receiver, frame++, primary, &fp, layer);
     }
     std::cout << "PASS VGA3 fingerprint=144 bytes and sparse counts 0,1,512,4096\n";
 
@@ -377,7 +447,7 @@ void vga3Protocol() {
                 receiver->stats().completedFrames == 5, "malformed VGA3 rejected with valid outer CRC");
     };
     constexpr uint8_t extras = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG;
-    const auto valid = makeVga3(primary, w, h, &fp, std::span(sparse).first(3), false);
+    const auto valid = makeLayers(primary, w, h, &fp, std::span(sparse).first(3), false);
     const size_t sparseHeader = valid.size() - 27 - 8;
     Bytes bad = valid;
     putBe(bad, 2, uint16_t(4097));
@@ -429,32 +499,32 @@ void verifyUiMask(const aux::AuxUdpReceiver& receiver, const aux::AuxUdpReceiver
     std::vector<uint32_t> words(aux::uiWords);
     require(mask.size() == aux::uiRawBytes && s.hasUiMask && (s.entry.flags & aux::FLAG_HAS_UI_MASK) &&
             !s.entry.reserved && receiver.copyUiMask(slot, s, words) &&
-            !std::memcmp(words.data(), mask.data(), mask.size()), "VGA4 exact UI word parity");
+            !std::memcmp(words.data(), mask.data(), mask.size()), "exact UI word parity");
     require(!receiver.copyUiMask((slot + 1) % aux::slots, s, words) &&
-            !receiver.copyUiMask(slot, s, std::span(words).first(words.size() - 1)), "VGA4 slot and size checks");
+            !receiver.copyUiMask(slot, s, std::span(words).first(words.size() - 1)), "UI slot and size checks");
 }
 
 void vga4Protocol() {
     static_assert(sizeof(aux::Entry) == 64 && aux::FLAG_HAS_UI_MASK == 0x10 && aux::uiRawBytes == 129600);
     auto receiver = listen();
     Sender sender(receiver->port());
-    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
+    constexpr uint16_t w = aux::legacyMaxGridW, h = aux::legacyMaxGridH;
     constexpr uint8_t extras = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_HAS_UI_MASK;
-    Bytes primary(aux::maxPayload), mask(aux::uiRawBytes);
+    Bytes primary(aux::legacyMaxPayload), mask(aux::uiRawBytes);
     aux::LumaFingerprint fp{};
-    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
+    std::vector<aux::SparseBgCell> sparse(aux::legacyMaxSparse);
     for (size_t i = 0; i < primary.size(); ++i) primary[i] = uint8_t(i * 157 + i / 13);
     for (size_t i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i);
     for (unsigned i = 0; i < sparse.size(); ++i)
         sparse[i] = {i * 11, int16_t(i), int16_t(-int(i)), uint16_t(i * 5), uint8_t(i & 15)};
     for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(0xe4 + i * 73 + i / 11);
-    auto full = makeVga3(primary, w, h, &fp, sparse, false);
+    auto full = makeLayers(primary, w, h, &fp, sparse, false);
     appendUiMask(full, mask, false);
     auto packets = makePackets(full, 1, w, h, 4, 11, extras);
     require(full.size() == 512288 && packets.size() == 450, "VGA4 maximum raw layout");
     std::reverse(packets.begin(), packets.end());
     sender.send(packets);
-    verifyVga3(*receiver, 1, primary, &fp, sparse);
+    verifyLayers(*receiver, 1, primary, &fp, sparse);
     verifyUiMask(*receiver, received(*receiver, 1), mask);
     std::cout << "PASS VGA4 raw bytes=" << full.size() << " reverse fragments=" << packets.size()
               << " UI words=" << aux::uiWords << " Entry=" << sizeof(aux::Entry) << '\n';
@@ -463,14 +533,14 @@ void vga4Protocol() {
     // be advanced by a trailing fragment from an earlier case.
     constexpr uint16_t sw = 32, sh = 8;
     const Bytes cells(sw * sh * 6, 0x55);
-    const auto noMask = makeVga3(cells, sw, sh, nullptr, {});
+    const auto noMask = makeLayers(cells, sw, sh, nullptr, {});
     auto compressed = noMask;
     std::fill(mask.begin(), mask.end(), uint8_t{0});
     mask.front() = 0xe4; // classes 0,1,2,3, LSB first
     mask.back() = 0xc0;
     appendUiMask(compressed, mask, true);
     const size_t ui = noMask.size();
-    require(compressed.size() < chunkSize && compressed.size() > ui + 19, "VGA4 compressed UI fixture");
+    require(compressed.size() < chunkSizeLegacy && compressed.size() > ui + 19, "VGA4 compressed UI fixture");
     uint32_t frame = 1;
     const auto publish = [&](const Bytes& wire, unsigned version, uint8_t flags) {
         frame += aux::slots;
@@ -486,13 +556,17 @@ void vga4Protocol() {
         require(!replacement.hasUiMask && !replacement.entry.reserved && !replacement.entry.flags &&
                 !receiver->copyUiMask(1, replacement, words) && !receiver->copyUiMask(1, s, words),
                 "VGA4 stale mask cleared across slot wrap");
-        if (version >= 3) verifyVga3(*receiver, frame, cells, nullptr, {});
+        if (version >= 3) verifyLayers(*receiver, frame, cells, nullptr, {});
     }
     std::cout << "PASS VGA4 LZ4 UI bytes=" << compressed.size() - ui - 16
               << " mask cleared on VGA4/VGA3/VGA2/VGA1 slot reuse\n";
 
     const auto good = publish(compressed, 4, aux::FLAG_HAS_UI_MASK);
-    const auto completed = receiver->stats().completedFrames;
+    // A slot is visible before its producer finishes waking waiters and
+    // accounting for the frame. Establish the exact valid-frame count first.
+    constexpr uint64_t completed = 1 + 2 * 4 + 1;
+    require(await([&] { return receiver->stats().completedFrames == completed; }),
+            "all ten valid VGA4 compatibility frames accounted for");
     frame += aux::slots;
     auto crc = makePackets(compressed, frame, sw, sh, 4, 11, aux::FLAG_HAS_UI_MASK);
     crc.back().back() ^= 1;
@@ -538,35 +612,339 @@ void vga4Protocol() {
               << " previous slot preserved\n";
 }
 
+void vga5Protocol() {
+    static_assert(aux::legacyMaxGridW == 320 && aux::legacyMaxGridH == 180 && aux::legacyMaxSparse == 4096 &&
+                  aux::legacyMaxPayload == 345600 && aux::slotBytes == 345664);
+    static_assert(aux::maxGridW == 640 && aux::maxGridH == 360 && aux::maxSparse == 12288 &&
+                  aux::FLAG_SPARSE_MASK16 == 0x20 && aux::FLAG_SPARSE_TRUNCATED == 0x40);
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = aux::maxGridW, h = aux::maxGridH;
+    constexpr uint8_t flags = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG |
+                              aux::FLAG_HAS_UI_MASK | aux::FLAG_SPARSE_MASK16;
+    Bytes primary(aux::maxPayload), mask(aux::uiRawBytes);
+    aux::LumaFingerprint fp{};
+    std::vector<aux::SparseBgCell> sparse(aux::maxSparse);
+    for (size_t i = 0; i < primary.size(); ++i) primary[i] = uint8_t(i * 53 + i / 17);
+    for (size_t i = 0; i < fp.size(); ++i) fp[i] = uint8_t(i * 43);
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(i * 73 + 0xe4);
+    // Test a legal zero first delta, followed by a delta needing all three
+    // bytes. Every depth bit is exercised independently, including bit 15.
+    for (unsigned i = 1; i < sparse.size(); ++i)
+        sparse[i] = {199999 + i, int16_t(-int(i)), int16_t(i), uint16_t(i * 11), uint16_t(1u << (i % 16))};
+    sparse.back().index = w*h - 1;
+    sparse.back().mask = 0xa55a;
+    auto full = makeLayers(primary, w, h, &fp, sparse, false, 5);
+    appendUiMask(full, mask, false);
+    auto parts = makePackets(full, 1, w, h, 5, 11, flags);
+    require(full.size() == 1647440 && parts.size() == 1177 &&
+            parts.front().size() == headerSize + 1400 && parts.back().size() == headerSize + 1040,
+            "VGA5 maximum raw layout, 12 strips and 1400-byte chunks");
+    std::reverse(parts.begin(), parts.end());
+    sender.send(parts);
+    const auto first = received(*receiver, 1);
+    require(first.entry.flags == flags && first.entry.gridW == w && first.entry.gridH == h &&
+            first.entry.renderW == 1984 && first.entry.renderH == 1116 && first.entry.displayW == 3840 &&
+            first.entry.displayH == 2160 && first.entry.bytes == primary.size(), "VGA5 full grid metadata");
+    verifyLayers(*receiver, 1, primary, &fp, sparse);
+    verifyUiMask(*receiver, first, mask);
+    std::cout << "PASS VGA5 640x360 raw bytes=" << full.size() << " reverse fragments=" << parts.size()
+              << " chunk=1400 delta=200000 maskBits=16 sparse=" << sparse.size() << " UI words=" << aux::uiWords << '\n';
+
+    // Exercise all three compressed layer types and the truncation flag on
+    // the same slot. Neither old sparse entries nor the UI may survive reuse.
+    uint32_t frame = 1 + aux::slots;
+    std::fill(primary.begin(), primary.end(), uint8_t{0});
+    std::fill(mask.begin(), mask.end(), uint8_t{0xaa});
+    auto compressed = makeLayers(primary, w, h, &fp, sparse, true, 5);
+    compressed[1] |= 0x20;
+    appendUiMask(compressed, mask, true);
+    const auto truncated = uint8_t(flags | aux::FLAG_SPARSE_TRUNCATED);
+    sender.send(makePackets(compressed, frame, w, h, 5, 11, truncated));
+    const auto second = received(*receiver, frame);
+    require(second.entry.flags == truncated && !receiver->copySparse(1, first, sparse), "VGA5 truncation and stale slot");
+    verifyLayers(*receiver, frame, primary, &fp, sparse);
+    verifyUiMask(*receiver, second, mask);
+    for (unsigned version : {5u,4u}) {
+        constexpr uint16_t sw = 32, sh = 8;
+        const Bytes cells(sw * sh * 6, 23);
+        const auto wire = makeLayers(cells, sw, sh, nullptr, {}, true, version);
+        const auto onlyPrimary = uint8_t(version == 5 ? aux::FLAG_SPARSE_MASK16 : 0);
+        frame += aux::slots;
+        sender.send(makePackets(wire, frame, sw, sh, version, 11, onlyPrimary));
+        const auto s = received(*receiver, frame);
+        require(s.entry.flags == onlyPrimary && !s.sparseCount && !s.hasUiMask, "VGA5/VGA4 optional layers reset");
+        verifyLayers(*receiver, frame, cells, nullptr, {});
+    }
+    require(await([&] { return receiver->stats().completedFrames == 4; }),
+            "VGA5 completion counters caught up to the last published slot");
+    const auto stats = receiver->stats();
+    require(stats.completedFrames == 4 && !stats.badCrc && !stats.droppedFragments && !stats.decodeErrors &&
+            !stats.expired && !stats.overflow, "all valid VGA5 packets accepted");
+    std::cout << "PASS VGA5 compressed bytes=" << compressed.size()
+              << " truncation, layer reset and VGA4 downgrade, badCrc=0 droppedFragments=0 decodeErrors=0\n";
+}
+
+void vga5Rejections() {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = 16, h = 4;
+    constexpr uint8_t flags = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
+    const Bytes cells(w*h*6);
+    const std::array<aux::SparseBgCell,2> sparse{{{0,-7,9,1234,0x8001},{w*h-1,9,-7,4321,0x0070}}};
+    const auto good = makeLayers(cells, w, h, nullptr, sparse, false, 5);
+    uint32_t frame = 1;
+    sender.send(makePackets(good, frame, w, h, 5, 11, flags));
+    verifyLayers(*receiver, frame, cells, nullptr, sparse);
+
+    // Each single-packet replacement targets the same slot and carries a
+    // correct outer CRC. A failed decode must preserve the last valid frame.
+    const auto rejectPacket = [&](const Bytes& packet, const char* reason) {
+        const auto before = receiver->stats();
+        sender.send(packet);
+        require(await([&] {
+            const auto after = receiver->stats();
+            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
+        }) && receiver->stats().completedFrames == 1, reason);
+    };
+    const auto reject = [&](const Bytes& wire, unsigned version, uint16_t gw, uint16_t gh, uint8_t bits,
+                            const char* reason) {
+        frame += aux::slots;
+        const auto packets = makePackets(wire, frame, gw, gh, version, 11, bits);
+        require(packets.size() == 1, "single-packet rejection fixture");
+        rejectPacket(packets.front(), reason);
+    };
+    reject(good, 5, w, h, aux::FLAG_HAS_SPARSE_BG, "VGA5 missing mandatory mask flag");
+    reject(good, 5, w, h, flags | aux::FLAG_HAS_FRAME_EXT, "VGA5 frame-extension flag without a block");
+    reject(good, 5, w, h, flags | aux::FLAG_SPARSE_TRUNCATED, "VGA5 missing inner truncation flag");
+    reject(good, 4, w, h, flags, "VGA4 mask16 flag");
+    for (const unsigned mismatch : {4u,16u,32u}) {
+        auto bad = good;
+        bad[1] ^= uint8_t(mismatch);
+        reject(bad, 5, w, h, flags, "VGA5 inconsistent section flags");
+    }
+    const size_t block = good.size() - (8 + 11*sparse.size());
+    const size_t data = block + 8;
+    auto bad = good;
+    bad[data+1] = 0;
+    reject(bad, 5, w, h, flags, "VGA5 duplicate index");
+    bad = good;
+    bad[data+2*sparse.size()+1] = 1;
+    reject(bad, 5, w, h, flags, "VGA5 cumulative index out of range");
+    bad = good;
+    bad[data+9*sparse.size()] = bad[data+10*sparse.size()] = 0xff;
+    reject(bad, 5, w, h, flags, "VGA5 non-sparse sentinel in sparse section");
+    bad = good;
+    putBe(bad, block, uint32_t(9*sparse.size()));
+    reject(bad, 5, w, h, flags, "VGA5 legacy sparse byte count");
+    bad = good;
+    putBe(bad, block+4, uint32_t(3));
+    bad.resize(data);
+    bad.insert(bad.end(), {0,0,0});
+    reject(bad, 5, w, h, flags, "VGA5 invalid sparse LZ4 offset");
+    bad = good;
+    bad.pop_back();
+    reject(bad, 5, w, h, flags, "VGA5 incomplete sparse data");
+
+    // A 1216-byte payload fits one VGA5 datagram but needs two on VGA4.
+    // Frame each using the other version's chunk size, retaining a valid CRC.
+    const Bytes wideCells(40*5*6);
+    const auto single = makeLayers(wideCells, 40, 5, nullptr, {}, false, 5);
+    frame += aux::slots;
+    auto split = makePackets(single, frame, 40, 5, 5, 11, aux::FLAG_SPARSE_MASK16).front();
+    split.resize(headerSize + chunkSizeLegacy);
+    putBe(split, 58, uint16_t(2));
+    rejectPacket(split, "VGA5 legacy 1140-byte chunk");
+    const auto dual = makeLayers(wideCells, 40, 5, nullptr, {}, false);
+    frame += aux::slots;
+    auto merged = makePackets(dual, frame, 40, 5, 4).front();
+    merged.insert(merged.end(), dual.begin() + chunkSizeLegacy, dual.end());
+    putBe(merged, 58, uint16_t(1));
+    rejectPacket(merged, "VGA4 chunk exceeds 1140 bytes");
+
+    // Valid compressed payloads that exceed exactly one version-specific
+    // limit. A larger render extent keeps the render-grid check independent.
+    for (const unsigned version : {4u,5u}) {
+        const bool v5 = version == 5;
+        const auto mode = uint8_t(v5 ? aux::FLAG_SPARSE_MASK16 : 0);
+        const uint16_t wide = uint16_t(v5 ? 641 : 321), tall = uint16_t(v5 ? 361 : 181);
+        reject(makeLayers(Bytes(wide*6), wide, 1, nullptr, {}, true, version),
+               version, wide, 1, mode, "grid width limit");
+        reject(makeLayers(Bytes(tall*6), 1, tall, nullptr, {}, true, version),
+               version, 1, tall, mode, "grid height limit");
+        std::vector<aux::SparseBgCell> extra(v5 ? 12289 : 4097);
+        for (unsigned i = 0; i < extra.size(); ++i) extra[i].index = i;
+        reject(makeLayers(Bytes(128*128*6), 128, 128, nullptr, extra, true, version),
+               version, 128, 128, uint8_t(mode | aux::FLAG_HAS_SPARSE_BG), "sparse count limit");
+    }
+    verifyLayers(*receiver, 1, cells, nullptr, sparse);
+    std::cout << "PASS VGA5 malformed and VGA4/VGA5 cap rejections=" << (frame-1)/aux::slots
+              << " legacy=320x180/4096 VGA5=640x360/12288 prior slot intact\n";
+}
+
 Bytes loadFixture(const std::filesystem::path& file) {
     std::ifstream stream(file, std::ios::binary | std::ios::ate);
     const auto end = stream.tellg();
-    require(end > 0 && end < 512 * 1024, "invalid PS5 encoder fixture size");
+    require(end > 0 && end <= 1'660'000, "invalid PS5 encoder fixture size");
     Bytes data(static_cast<size_t>(end));
     stream.seekg(0);
     require(bool(stream.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))), "read PS5 encoder fixture");
     return data;
 }
 
-void ps5Fixture(const std::filesystem::path& dir, bool vga4) {
+// The VGA5.4 block closes the payload: jitter, source, reserved, then any
+// later fields, then its own length and version.
+void appendFrameExt(Bytes& wire, int16_t x, int16_t y, uint8_t source, uint8_t bytes = aux::frameExtBytes,
+                    uint8_t version = 1, uint8_t reserved = 0) {
+    wire[1] |= 0x40;
+    const size_t pos = wire.size();
+    wire.resize(pos + std::max<size_t>(bytes, 8), 0xee);
+    putBe(wire, pos, uint16_t(x));
+    putBe(wire, pos + 2, uint16_t(y));
+    wire[pos + 4] = source;
+    wire[pos + 5] = reserved;
+    wire[wire.size() - 2] = bytes;
+    wire[wire.size() - 1] = version;
+}
+
+void vga54Protocol() {
+    static_assert(aux::FLAG_HAS_FRAME_EXT == 0x80 && aux::frameExtBytes == 8 && aux::maxFrameExtBytes == 64 &&
+                  sizeof(aux::Entry) == 64 && aux::slotBytes == 345664);
     auto receiver = listen();
     Sender sender(receiver->port());
-    const auto wire = loadFixture(dir / (vga4 ? "vga4-payload.bin" : "vga3-payload.bin"));
-    const auto primary = loadFixture(dir / "vga3-primary.bin");
-    const auto fpBytes = loadFixture(dir / "vga3-fingerprint.bin");
-    const auto sparseBytes = loadFixture(dir / "vga3-sparse.bin");
+    constexpr uint16_t w = 16, h = 4;
+    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
+    constexpr uint8_t flags = base | aux::FLAG_HAS_FRAME_EXT;
+    const Bytes cells(w*h*6, 7);
+    const std::array<aux::SparseBgCell,2> sparse{{{0,-7,9,1234,0x8001},{w*h-1,9,-7,4321,0x0070}}};
+    const auto legacy = makeLayers(cells, w, h, nullptr, sparse, false, 5);
+    const auto extended = [&](int16_t x, int16_t y, uint8_t source, uint8_t bytes = aux::frameExtBytes,
+                              uint8_t version = 1, uint8_t reserved = 0) {
+        auto wire = legacy;
+        appendFrameExt(wire, x, y, source, bytes, version, reserved);
+        return wire;
+    };
+    uint32_t frame = 1;
+    uint64_t completed = 0;
+    const auto accept = [&](const Bytes& wire, uint8_t bits, uint8_t entryFlags) {
+        sender.send(makePackets(wire, frame, w, h, 5, 11, bits));
+        const auto s = received(*receiver, frame);
+        // The mailbox entry never sees the wire-only bit.
+        require(s.entry.flags == entryFlags && !(s.entry.flags & aux::FLAG_HAS_FRAME_EXT) && !s.entry.reserved,
+                "VGA5.4 entry keeps the pre-5.4 flag set");
+        ++completed;
+        return s;
+    };
+
+    // Both signs and the end of the Q14 range.
+    auto s = accept(extended(-4915, 16384, 2), flags, base);
+    require(s.jitter && s.jitter.source == 2 && s.jitter.x == -4915.f/16384.f && s.jitter.y == 1.f &&
+            receiver->stats().frameExt == 1, "VGA5.4 PSSR jitter");
+    verifyLayers(*receiver, frame, cells, nullptr, sparse);
+
+    // A frame without the block clears the reused slot.
+    frame += aux::slots;
+    s = accept(legacy, base, base);
+    require(!s.jitter && s.jitter.x == 0 && s.jitter.y == 0 && receiver->stats().frameExt == 1,
+            "VGA5.3 frame has no jitter");
+    verifyLayers(*receiver, frame, cells, nullptr, sparse);
+
+    // Behind a UI block, and on a frame with only the primary layer.
+    Bytes mask(aux::uiRawBytes);
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(i * 29 + 3);
+    auto ui = legacy;
+    appendUiMask(ui, mask, true);
+    appendFrameExt(ui, 5120, -16384, 1);
+    frame += aux::slots;
+    s = accept(ui, uint8_t(flags | aux::FLAG_HAS_UI_MASK), uint8_t(base | aux::FLAG_HAS_UI_MASK));
+    require(s.jitter.source == 1 && s.jitter.x == .3125f && s.jitter.y == -1.f && s.hasUiMask, "VGA5.4 fallback jitter after UI");
+    verifyLayers(*receiver, frame, cells, nullptr, sparse);
+    verifyUiMask(*receiver, s, mask);
+    auto primary = makeLayers(cells, w, h, nullptr, {}, true, 5);
+    appendFrameExt(primary, 0, 0, 1);
+    frame += aux::slots;
+    s = accept(primary, uint8_t(aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_FRAME_EXT), uint8_t(aux::FLAG_SPARSE_MASK16));
+    require(s.jitter && s.jitter.x == 0 && s.jitter.y == 0 && !s.sparseCount, "VGA5.4 zero jitter is still a jitter");
+
+    // A later version may add fields between the first six bytes and the trailer.
+    frame += aux::slots;
+    s = accept(extended(-1, 1, 2, 16, 2), flags, base);
+    require(s.jitter.source == 2 && s.jitter.x == -1.f/16384.f && s.jitter.y == 1.f/16384.f &&
+            receiver->stats().frameExt == 4, "VGA5.4 longer block keeps its first fields");
+    verifyLayers(*receiver, frame, cells, nullptr, sparse);
+
+    const auto reject = [&](const Bytes& wire, unsigned version, uint8_t bits, const char* reason) {
+        frame += aux::slots;
+        const auto packets = makePackets(wire, frame, w, h, version, 11, bits);
+        require(packets.size() == 1, "single-packet rejection fixture");
+        const auto before = receiver->stats();
+        sender.send(packets.front());
+        require(await([&] {
+            const auto after = receiver->stats();
+            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
+        }) && receiver->stats().completedFrames == completed, reason);
+    };
+    reject(extended(1, 1, 1, 8, 0), 5, flags, "VGA5.4 version zero");
+    reject(extended(1, 1, 1, 7), 5, flags, "VGA5.4 block shorter than its fixed fields");
+    reject(extended(1, 1, 1, 65), 5, flags, "VGA5.4 block above the size limit");
+    reject(extended(1, 1, 0), 5, flags, "VGA5.4 unknown jitter source 0");
+    reject(extended(1, 1, 3), 5, flags, "VGA5.4 unknown jitter source 3");
+    reject(extended(1, 1, 1, 8, 1, 1), 5, flags, "VGA5.4 reserved byte");
+    reject(extended(16385, 0, 1), 5, flags, "VGA5.4 jitter above one pixel");
+    reject(extended(0, -16385, 1), 5, flags, "VGA5.4 jitter below minus one pixel");
+    reject(legacy, 5, flags, "VGA5.4 flag without section bit or block");
+    auto bare = legacy;
+    bare[1] |= 0x40;
+    reject(bare, 5, flags, "VGA5.4 section bit without a block");
+    reject(extended(1, 1, 1), 5, base, "VGA5.4 block without the header flag");
+    auto silent = extended(1, 1, 1);
+    silent[1] &= uint8_t(~0x40);
+    reject(silent, 5, base, "VGA5 trailing bytes");
+    reject(silent, 5, flags, "VGA5.4 block without the section bit");
+    // The block may not swallow the layers in front of it.
+    auto tiny = makeLayers(cells, w, h, nullptr, {}, true, 5);
+    appendFrameExt(tiny, 1, 1, 1, 64);
+    tiny.resize(tiny.size() - 56);
+    tiny[tiny.size() - 2] = uint8_t(tiny.size() - 7);
+    tiny[tiny.size() - 1] = 1;
+    reject(tiny, 5, uint8_t(aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_FRAME_EXT), "VGA5.4 block overlapping the layer header");
+    for (unsigned version : {4u,3u}) {
+        auto old = makeLayers(cells, w, h, nullptr, {}, true, version);
+        appendFrameExt(old, 1, 1, 1);
+        reject(old, version, uint8_t(aux::FLAG_HAS_FRAME_EXT), "frame extension on a legacy version");
+    }
+    const auto stats = receiver->stats();
+    require(stats.completedFrames == completed && stats.frameExt == 4 && !stats.badCrc, "VGA5.4 counters");
+    std::cout << "PASS VGA5.4 frame extension accepted=" << completed << " frameExt=" << stats.frameExt
+              << " rejected=16 entryFlagsUnchanged=1\n";
+}
+
+void ps5Fixture(const std::filesystem::path& dir, unsigned version) {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    const bool v5 = version == 5;
+    const auto name = "vga" + std::to_string(version);
+    const std::string layers = v5 ? "vga5" : "vga3";
+    const auto wire = loadFixture(dir / (name + "-payload.bin"));
+    const auto primary = loadFixture(dir / (layers + "-primary.bin"));
+    const auto fpBytes = loadFixture(dir / (layers + "-fingerprint.bin"));
+    const auto sparseBytes = loadFixture(dir / (layers + "-sparse.bin"));
     aux::LumaFingerprint fp;
-    require(primary.size() == aux::maxPayload && fpBytes.size() == fp.size() &&
+    require(wire.size() >= 8 && primary.size() == (v5 ? aux::maxPayload : aux::legacyMaxPayload) &&
+            fpBytes.size() == fp.size() &&
             sparseBytes.size() % sizeof(aux::SparseBgCell) == 0, "PS5 fixture extents");
     std::copy(fpBytes.begin(), fpBytes.end(), fp.begin());
     std::vector<aux::SparseBgCell> sparse(sparseBytes.size() / sizeof(aux::SparseBgCell));
     std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
-    const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | (vga4 ? aux::FLAG_HAS_UI_MASK : 0));
-    sender.send(makePackets(wire, 1, aux::maxGridW, aux::maxGridH, vga4 ? 4 : 3, 11, flags));
-    verifyVga3(*receiver, 1, primary, &fp, sparse);
-    if (vga4) verifyUiMask(*receiver, received(*receiver, 1), loadFixture(dir / "vga4-ui.bin"));
-    std::cout << "PASS exact PS5 encoder -> loopback PC decoder bytes=" << wire.size()
-              << " sparse=" << sparse.size() << (vga4 ? " VGA4 UI verified" : "") << '\n';
+    const auto flags = uint8_t(aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG |
+        (version >= 4 ? aux::FLAG_HAS_UI_MASK : 0) | (v5 ? aux::FLAG_SPARSE_MASK16 : 0) |
+        (v5 && (wire[1] & 0x20) ? aux::FLAG_SPARSE_TRUNCATED : 0));
+    sender.send(makePackets(wire, 1, uint16_t(v5 ? aux::maxGridW : aux::legacyMaxGridW),
+                            uint16_t(v5 ? aux::maxGridH : aux::legacyMaxGridH), version, 11, flags));
+    verifyLayers(*receiver, 1, primary, &fp, sparse);
+    if (version >= 4) verifyUiMask(*receiver, received(*receiver, 1), loadFixture(dir / (name + "-ui.bin")));
+    std::cout << "PASS exact PS5 encoder -> loopback PC decoder VGA" << version << " bytes=" << wire.size()
+              << " sparse=" << sparse.size() << (version >= 4 ? " UI verified" : "") << '\n';
 }
 
 void assemblyLimits() {
@@ -691,11 +1069,11 @@ void benchmark() {
     auto receiver = listen();
     Sender sender(receiver->port());
     constexpr uint32_t count = 180;
-    const Bytes cells(aux::maxPayload, 0x13);
-    const auto wire = packPrimary(cells, aux::maxGridW, aux::maxGridH, true);
+    const Bytes cells(aux::legacyMaxPayload, 0x13);
+    const auto wire = packPrimary(cells, aux::legacyMaxGridW, aux::legacyMaxGridH, true);
     std::vector<Packets> packets;
     for (uint32_t i = 1; i <= count; ++i)
-        packets.push_back(makePackets(wire, i, aux::maxGridW, aux::maxGridH, 2));
+        packets.push_back(makePackets(wire, i, aux::legacyMaxGridW, aux::legacyMaxGridH, 2));
     std::vector<uint64_t> latency;
     latency.reserve(count);
     const auto begin = aux::qpcUs();
@@ -825,14 +1203,21 @@ void gpuIntegration() {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 3 && (std::wstring_view(argv[1]) == L"--ps5-vga3-fixture" ||
-                          std::wstring_view(argv[1]) == L"--ps5-vga4-fixture")) {
-            ps5Fixture(argv[2], std::wstring_view(argv[1]) == L"--ps5-vga4-fixture");
-            return 0;
+        if (argc == 3) {
+            for (unsigned version : {3u,4u,5u}) {
+                if (argv[1] == L"--ps5-vga" + std::to_wstring(version) + L"-fixture") {
+                    ps5Fixture(argv[2], version);
+                    return 0;
+                }
+            }
         }
         protocol();
+        arrivalWait();
         vga3Protocol();
         vga4Protocol();
+        vga5Protocol();
+        vga5Rejections();
+        vga54Protocol();
         assemblyLimits();
         seqlockStress();
         registryOverlap();

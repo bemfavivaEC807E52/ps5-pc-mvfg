@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cwchar>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -189,20 +190,28 @@ Motion loadMotion(const uint8_t* cell) {
 
 bool motionFailsSanity(const uint8_t* payload, unsigned totalCells) {
     unsigned clampCells = 0, hugeCells = 0;
+    const unsigned clampLimit = std::max(8u, (totalCells + 7199u) / 7200u);
     const unsigned hugeLimit = (totalCells + 99) / 100;
     for (unsigned i = 0; i < totalCells; ++i, payload += 6) {
         const auto mv = loadMotion(payload);
         const int x = std::abs(int(mv.x)), y = std::abs(int(mv.y));
         clampCells += x >= 32767 || y >= 32767;
         hugeCells += x > 8192 || y > 8192;
-        if (clampCells >= 8 || hugeCells >= hugeLimit) return true;
+        if (clampCells >= clampLimit || hugeCells >= hugeLimit) return true;
     }
     return false;
 }
 
+// Only VGM2 mappings have the legacy stride. Motion-only replay records and
+// UDP slots have their own larger buffers.
+bool fitsMailbox(const Entry& e) {
+    return e.bytes <= legacyMaxPayload && e.gridW <= legacyMaxGridW && e.gridH <= legacyMaxGridH;
+}
+
 bool validEntry(const Entry& e, uint64_t now, bool embedded = false) {
     const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
-        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK : 0);
+        (embedded ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK |
+                    FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED : 0);
     return std::memcmp(e.magic,"VGM2",4)==0 && e.stream && e.frame &&
         e.previous!=UINT32_MAX && e.frame==e.previous+1 && e.sourceUs!=0 &&
         !(e.flags & ~allowedFlags) && !e.reserved &&
@@ -336,7 +345,7 @@ struct CleanSync {
                 snapshot = udp->snapshot(i);
                 e = snapshot.entry;
             } else std::memcpy(&e, base, sizeof(e));
-            c.fresh = validEntry(e, now, udp != nullptr) && e.frame % slots == i;
+            c.fresh = (udp || fitsMailbox(e)) && validEntry(e, now, udp != nullptr) && e.frame % slots == i;
             if (c.fresh && !matchesCapture(e,w,h,workW,workH)) {
                 c.fresh = false;
                 if ((e.displayW != w || e.displayH != h) && (!mismatch.stream || e.receivedUs >= mismatch.receivedUs))
@@ -399,7 +408,7 @@ struct CleanSync {
                 (expected && (c.entry.frame <= stats.match.frame ||
                               std::abs(int64_t(c.entry.frame) - expected) > 2))) continue;
             const auto ms = lead(c,current);
-            if (ms < 0.0 || ms > 350.0 || !withinLead(c,current) || !eligible(c)) continue;
+            if (ms < -8.0 || ms > 350.0 || !withinLead(c,current) || !eligible(c)) continue;
             if (!captureRank.norm)
                 captureRank = rankFingerprint(boxLumaFingerprint(current));
             if (!captureRank.norm) return {};
@@ -912,8 +921,12 @@ struct alignas(16) AuxDispatchParams {
     float camRows[3][4]{};
     float camScale[2]{};
     uint32_t useCamCandidate = 0;
-    float camPad = 0;
+    uint32_t sparseMaskMode = 0;
     uint32_t uiW = 0, uiH = 0, uiFlags = 0, hasUiMask = 0;
+    // VGA5.4: render-pixel sample offset of the source texels, see TaaJitter.
+    // Only the aligned fuse permutation declares it.
+    float jitterPx[2]{};
+    uint32_t jitterPad[2]{};
 };
 static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
 static_assert(offsetof(AuxDispatchParams,uiHistory) == 44);
@@ -921,12 +934,14 @@ static_assert(offsetof(AuxDispatchParams,camRows) == 48);
 static_assert(offsetof(AuxDispatchParams,camScale) == 96);
 static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
 static_assert(offsetof(AuxDispatchParams,uiW) == 112 && offsetof(AuxDispatchParams,hasUiMask) == 124);
-static_assert(sizeof(AuxDispatchParams) == 128);
+static_assert(offsetof(AuxDispatchParams,sparseMaskMode) == 108);
+static_assert(offsetof(AuxDispatchParams,jitterPx) == 128 && sizeof(AuxDispatchParams) == 144);
 
 struct Input::Impl {
     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
     std::wstring mapName, lockName;
     std::shared_ptr<AuxUdpReceiver> udp;
+    unsigned waitUs = 3500;
     std::array<SparseBgCell, maxSparse> sparseScratch;
     bool useDefaultTransport = false;
     HANDLE mapping = nullptr, mutex = nullptr;
@@ -936,7 +951,8 @@ struct Input::Impl {
         unsigned width = 0, height = 0, descriptorBase = 0;
         unsigned masklessFrames = 0;
         bool ready = false, hudReset = true, uiHistory = false;
-        ComPtr<ID3D12PipelineState> unpack, fuse, clean;
+        // fuseAligned serves frames that carry a TAA jitter. Null when none can arrive.
+        ComPtr<ID3D12PipelineState> unpack, fuse, fuseAligned, clean;
         ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
     } fg, nr;
     // Final UAVs plus one input SRV table per parity. Only fused FG has
@@ -950,7 +966,7 @@ struct Input::Impl {
     static constexpr size_t uiOffset = (sparseUploadBytes + 15) & ~size_t{15};
     static_assert(uiOffset % 16 == 0);
     static_assert(sparseIndexOffset % 16 == 0 && sparseEntryOffset % 16 == 0);
-    static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,quadMask) == 10);
+    static_assert(offsetof(SparseBgCell,x) == 4 && offsetof(SparseBgCell,mask) == 10);
     Marker last{};
     Entry meta{};
     unsigned mvHoldPairsRemaining = 0;
@@ -979,6 +995,9 @@ struct Input::Impl {
     unsigned sparseCounts[2]{};
     bool sparseEnabled = false;
     bool uiEnabled = false, uiValid[2]{};
+    // VEYRA_AUX_JITTER: 1 uses the stream's TAA jitter, 0 ignores it, -1 negates it.
+    int jitterSign = 1;
+    TaaJitter jitter[2]{};
     // These bits belong to the next graph submission for this upload parity.
     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
     bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -1092,6 +1111,7 @@ struct Input::Impl {
         std::memcpy(mapped[parity], payload, e.bytes);
         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
         sparseCounts[0] = sparseCounts[1] = 0;
+        jitter[0] = jitter[1] = {};
         meta = e;
         return result;
     }
@@ -1118,6 +1138,14 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
             }
             p.udp = AuxUdpReceiver::acquire(bind, peer);
             if (!p.udp) return false;
+            wchar_t value[32]{};
+            const auto length = GetEnvironmentVariableW(L"VEYRA_AUX_WAIT_MS",value,DWORD(std::size(value)));
+            if (length && length < std::size(value)) {
+                wchar_t* end = nullptr;
+                const double ms = std::wcstod(value,&end);
+                if (end != value && !*end && std::isfinite(ms))
+                    p.waitUs = unsigned(std::lround(std::clamp(ms,0.0,8.0)*1000.0));
+            }
             p.sync.prepare();
         }
     }
@@ -1127,10 +1155,16 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
         (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
     wchar_t uiSetting[2]{};
     p.uiEnabled = p.udp && (GetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",uiSetting,2) != 1 || uiSetting[0] != L'0');
+    // The jitter sign comes from disassembly. 0 and -1 are the live A/B for it.
+    wchar_t jitterSetting[3]{};
+    const auto jitterLength = GetEnvironmentVariableW(L"VEYRA_AUX_JITTER",jitterSetting,3);
+    p.jitterSign = jitterLength == 1 && jitterSetting[0] == L'0' ? 0 :
+        (jitterLength == 2 && jitterSetting[0] == L'-' && jitterSetting[1] == L'1' ? -1 : 1);
+    if (p.jitterSign != 1) log::info("aux-guidance",std::format("VEYRA_AUX_JITTER sign={}",p.jitterSign));
     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
-    // 32 constants, four root SRVs and two tables = 42 DWORDs.
+    // 36 constants, four root SRVs and two tables = 46 DWORDs.
     D3D12_ROOT_PARAMETER params[7]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
@@ -1157,9 +1191,10 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
         FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root)))) return false;
     const auto compile = [&](const char* text, size_t bytes, const char* name, bool reversed,
-                             ComPtr<ID3D12PipelineState>& pso) {
+                             ComPtr<ID3D12PipelineState>& pso, bool aligned = false) {
         ComPtr<ID3DBlob> shader, errors;
-        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {nullptr,nullptr}};
+        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {"AUX_ALIGNED",aligned ? "1" : "0"},
+                                            {nullptr,nullptr}};
         std::string source(auxShaderCommon);
         source.append(text,bytes);
         if (FAILED(D3DCompile(source.data(), source.size(), name, defines, nullptr, "main", "cs_5_1",
@@ -1211,6 +1246,8 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
             return true;
         }
         if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
+            (p.udp && p.jitterSign && !compile(fuseShader,sizeof(fuseShader)-1,
+                reversed ? "AuxFuseAlignedNr" : "AuxFuseAligned",reversed,out.fuseAligned,true)) ||
             !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
         if (reversed) return true;
         handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
@@ -1234,6 +1271,29 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
             FAILED(p.upload[i]->Map(0,&noRead,reinterpret_cast<void**>(&p.mapped[i])))) return false;
     }
     return true;
+}
+
+bool Input::waitForExpectedFrame(unsigned parity, const std::function<void()>& checkpoint) const {
+    auto& p = *p_;
+    auto& sync = p.sync;
+    const auto stream = sync.stream, expected = sync.expectedFrame;
+    if (!p.udp || !p.waitUs || sync.stats.state != SyncState::Locked || !stream || !expected ||
+        sync.absentMisses || !sync.previous.valid || parity > 1 || !p.canUpload(parity) ||
+        p.udp->hasReached(stream,expected) || p.udp->streamChanged(stream)) return false;
+
+    const uint64_t deadline = qpcUs() + p.waitUs;
+    ++sync.stats.waitCalls;
+    for (;;) {
+        const auto now = qpcUs();
+        if (now >= deadline) return false;
+        const auto sliceUs = std::min(waitSliceUs, unsigned(deadline - now));
+        if (p.udp->waitForFrame(stream,expected,sliceUs)) {
+            ++sync.stats.waitHits;
+            return true;
+        }
+        if (checkpoint) checkpoint();
+        if (p.udp->streamChanged(stream)) return false;
+    }
 }
 
 Selection Input::select(Marker current, unsigned width, unsigned height, bool reset, unsigned parity,
@@ -1268,6 +1328,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
             auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
             if (p.udp->copySparse(index,snapshot,cells)) p.stageSparse(parity,cells);
         }
+        if (p.jitterSign) p.jitter[parity] = snapshot.jitter;
     };
     if (current || !thumbnail || !thumbnail->valid) {
         if (current && p.sync.previous.valid) {
@@ -1292,7 +1353,8 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
             payload = base + sizeof(e);
         }
         Selection result;
-        const bool matchingMarker = validEntry(e,now,bool(p.udp)) && e.stream == current.stream && e.frame == current.frame;
+        const bool matchingMarker = (p.udp || fitsMailbox(e)) && validEntry(e,now,bool(p.udp)) &&
+                                    e.stream == current.stream && e.frame == current.frame;
         if (matchingMarker && matchesCapture(e,width,height,p.fg.width,p.fg.height) &&
             e.previous == previous.frame &&
             (p.meta.stream != e.stream || p.meta.frame != e.previous || e.sourceUs > p.meta.sourceUs)) {
@@ -1385,7 +1447,6 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     ID3D12DescriptorHeap* heaps[] = {descriptors.Get()};
     list->SetDescriptorHeaps(1,heaps);
     list->SetComputeRootSignature(root.Get());
-    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
     // Fallback suppresses the current mask. Only invalidateOutputs resets history.
     out.uiHistory |= uiValid[parity];
     out.masklessFrames = uiValid[parity] ? 0u : std::min(out.masklessFrames + 1u, 16u);
@@ -1400,6 +1461,20 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         c.hasUiMask = 1;
     }
     if (active != Mode::Raw && hasColor) c.sparseCount = sparseCounts[parity];
+    const bool v5Mask = active != Mode::Raw && hasColor && (meta.flags & FLAG_SPARSE_MASK16) != 0;
+    // If sparse staging was skipped, an absent slot cannot certify a pure cell.
+    const bool v5Truncated = (meta.flags & FLAG_SPARSE_TRUNCATED) != 0 ||
+        ((meta.flags & FLAG_HAS_SPARSE_BG) != 0 && sparseCounts[parity] == 0);
+    c.sparseMaskMode = v5Mask ? (1u | (v5Truncated ? 2u : 0u)) : 0u;
+    // A frame with a TAA jitter runs the aligned permutation. Every other
+    // frame runs the VGA5.3 shader.
+    const bool aligned = v5Mask && jitter[parity] && out.fuseAligned;
+    if (aligned) {
+        c.jitterPx[0] = float(jitterSign) * jitter[parity].x;
+        c.jitterPx[1] = float(jitterSign) * jitter[parity].y;
+    }
+    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() :
+                           aligned ? out.fuseAligned.Get() : out.fuse.Get());
     if (active != Mode::Raw && hasColor && camera && camera->valid) {
         for (unsigned row = 0; row < 3; ++row) {
             std::copy_n(camera->rot[row],3,c.camRows[row]);

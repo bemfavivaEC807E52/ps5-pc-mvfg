@@ -15,6 +15,7 @@ public:
         uint64_t packets, completedFrames, badCrc, droppedFragments, peerFiltered, decodeErrors;
         uint64_t expired, overflow;
         unsigned activeSlots;
+        uint64_t frameExt; // published frames that carried a VGA5.4 extension
     };
 
     struct Snapshot {
@@ -23,6 +24,7 @@ public:
         LumaFingerprint lumaFp{};
         unsigned sparseCount = 0;
         bool hasUiMask = false;
+        TaaJitter jitter{};
         explicit operator bool() const { return sequence != 0; }
     };
 
@@ -32,6 +34,11 @@ public:
 
     uint16_t port() const;
     Stats stats() const;
+    bool hasReached(uint32_t stream, uint32_t frame) const;
+    bool streamChanged(uint32_t stream) const;
+    // Callers keep their shared_ptr<AuxUdpReceiver> alive throughout the wait.
+    // The receiver joins its publisher and closes the event on final release.
+    bool waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const;
     Snapshot snapshot(unsigned slot) const;
     bool copy(unsigned slot, const Snapshot& snapshot, std::span<uint8_t> cells) const;
     bool copySparse(unsigned slot, const Snapshot& snapshot, std::span<SparseBgCell> cells) const;

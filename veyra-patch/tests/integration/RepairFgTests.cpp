@@ -21,28 +21,47 @@ namespace {
 constexpr unsigned auxFallbackFrame = 5;
 
 veyra::pipeline::aux::Marker publishAuxMotion(veyra::testing::AuxMailbox* mailbox,
-                                             veyra::testing::AuxVga3Fixture* udp, unsigned frame, bool vga4) {
+                                             veyra::testing::AuxVga3Fixture* udp, unsigned frame, unsigned version) {
     using namespace veyra;
-    constexpr uint16_t width = 1920, height = 1080, gridW = 320, gridH = 180;
+    constexpr uint16_t width = 1920, height = 1080;
+    const uint16_t gridW = version == 5 ? 640 : 320, gridH = version == 5 ? 360 : 180;
     constexpr unsigned stream = 7;
     std::vector<testing::AuxCell> cells(size_t(gridW)*gridH,{0,0,1000});
+    std::vector<pipeline::aux::SparseBgCell> sparse;
+    const auto square = [frame](unsigned x, unsigned y) {
+        return x >= 240+16*frame && x < 880+16*frame && y >= 220 && y < 860;
+    };
     for (unsigned y = 0; y < gridH; ++y) {
         for (unsigned x = 0; x < gridW; ++x) {
-            const unsigned centerX = (2*x+1)*width/(2*gridW);
-            const unsigned centerY = (2*y+1)*height/(2*gridH);
-            if (centerX >= 240+16*frame && centerX < 880+16*frame && centerY >= 220 && centerY < 860)
-                cells[size_t(y)*gridW+x] = {-16*16,0,16384};
+            const unsigned index = y*gridW+x;
+            if (version != 5) {
+                if (square((2*x+1)*width/(2*gridW),(2*y+1)*height/(2*gridH)))
+                    cells[index] = {-16*16,0,16384};
+                continue;
+            }
+            // At 1920x1080 a VGA5 cell spans 3x3 source pixels.
+            uint16_t mask = 0;
+            for (unsigned bit = 0; bit < 16; ++bit) {
+                const unsigned px = ((x*4+bit%4)*2+1)*width/(8*gridW);
+                const unsigned py = ((y*4+bit/4)*2+1)*height/(8*gridH);
+                if (square(px,py)) mask |= uint16_t(1u << bit);
+            }
+            if (mask) cells[index] = {-16*16,0,16384};
+            if (mask && mask != 0xffff) sparse.push_back({index,0,0,1000,mask});
         }
     }
     const uint32_t flags = frame == auxFallbackFrame ? pipeline::aux::FLAG_MV_INVALID : 0;
-    if (vga4) {
+    if (version >= 4) {
         // Strong UI over the moving square, followed by one omitted mask.
         // The invalid-MV packet still has a mask to exercise fallback gating.
         auto ui = std::make_unique<pipeline::aux::UiMask>();
         for (unsigned y = 180; y < 196; ++y)
             (*ui)[y*60+14] = 0xffaa5500u;
-        if (!udp->publishVga4(width,height,gridW,gridH,stream,frame+1,flags,cells,nullptr,{},
-                               frame == 4 ? nullptr : ui.get())) return {};
+        const auto* mask = frame == 4 ? nullptr : ui.get();
+        if (version == 5) {
+            if (sparse.empty() || !udp->publishVga5(width,height,gridW,gridH,stream,frame+1,flags,cells,
+                                                    nullptr,sparse,mask)) return {};
+        } else if (!udp->publishVga4(width,height,gridW,gridH,stream,frame+1,flags,cells,nullptr,{},mask)) return {};
     } else if (udp) {
         if (!udp->publish(width,height,gridW,gridH,stream,frame+1,flags,cells)) return {};
     } else mailbox->publish(width,height,width,height,gridW,gridH,stream,frame+1,flags,cells);
@@ -206,8 +225,9 @@ int wmain(int argc,wchar_t** argv){
     if(mode=="flowP")gd.flowQuality=engine::FlowQuality::Performance;
     if(mode=="flowQ")gd.flowQuality=engine::FlowQuality::Quality;
     if(mode=="dis-sr"){gd.workWidth=3840;gd.workHeight=2160;gd.nrWidth=1920;gd.nrHeight=1080;gd.enableSr=true;gd.videoSrQuality=2;}
-    const bool vga4=mode=="sr3-aux-protected-vga4";
-    const bool udpAux=mode=="sr3-aux-protected-vga3"||vga4;
+    const unsigned auxVersion=mode=="sr3-aux-protected-vga5"?5u:mode=="sr3-aux-protected-vga4"?4u:
+                              mode=="sr3-aux-protected-vga3"?3u:0u;
+    const bool udpAux=auxVersion!=0;
     const bool protectedAux=mode=="sr3-aux-protected"||udpAux;
     const bool lazyAux=mode=="sr3-aux"||protectedAux;
     const bool srNr3x=mode=="sr3"||lazyAux;
@@ -222,7 +242,7 @@ int wmain(int argc,wchar_t** argv){
         if (udpAux) {
             udpFixture=std::make_unique<testing::AuxVga3Fixture>();
             ok=ok&&bool(*udpFixture);
-            if(vga4)ok=ok&&SetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",L"1");
+            if(auxVersion>=4)ok=ok&&SetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",L"1");
         } else {
             mailbox=std::make_unique<testing::AuxMailbox>(L"lazy-nvof");
             gd.auxTestMailbox=mailbox->channel;
@@ -296,7 +316,7 @@ int wmain(int argc,wchar_t** argv){
         const auto fenceBefore=lazyAux?graph.nvofNextOutValue():0;
         pipeline::EnhanceGraph::FrameOutputs out;
         if(lazyAux){
-            const auto marker=publishAuxMotion(mailbox.get(),udpFixture.get(),i,vga4);
+            const auto marker=publishAuxMotion(mailbox.get(),udpFixture.get(),i,auxVersion);
             if(!marker){ok=false;break;}
             ok=bool(marker)&&graph.process(f,i*20.0,i==0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,marker);
         }else ok=graph.process(hdrFrame?hdrFrame:f,i*20.0,i==0,out);

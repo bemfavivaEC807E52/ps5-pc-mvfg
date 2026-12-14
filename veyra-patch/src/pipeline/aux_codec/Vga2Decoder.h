@@ -10,6 +10,7 @@
 namespace veyra::pipeline::aux {
 
 constexpr unsigned vga3HeaderBytes = 8, sparseWireCellBytes = 9, uiHeaderBytes = 8;
+constexpr unsigned sparseWireCellBytesV5 = 11;
 constexpr unsigned lz4Bound(unsigned bytes) { return bytes + bytes / 255 + 16; }
 
 class Vga2Decoder {
@@ -26,12 +27,14 @@ public:
     std::span<const SparseBgCell> sparse() const { return {sparse_.data(), sparseCount_}; }
     std::span<const uint8_t> uiMask() const { return uiMask_; }
     uint16_t uiFlags() const { return uiFlags_; }
+    // Set by prepareVga4 for a frame with FLAG_HAS_FRAME_EXT, cleared otherwise.
+    const TaaJitter& jitter() const { return jitter_; }
 
     static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
         return w * h * 6 + ((h + stripRows - 1) / stripRows) * stripHeader;
     }
     static constexpr unsigned maxVga3Bytes(unsigned w, unsigned h, unsigned flags) {
-        const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytes;
+        const unsigned sparseBytes = std::min(w * h, legacyMaxSparse) * sparseWireCellBytes;
         return vga3HeaderBytes + maxPrimaryBytes(w, h) +
             ((flags & FLAG_HAS_LUMA_FP) ? unsigned(LumaFingerprint{}.size()) : 0) +
             ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0);
@@ -39,6 +42,12 @@ public:
     static constexpr unsigned maxVga4Bytes(unsigned w, unsigned h, unsigned flags) {
         return maxVga3Bytes(w, h, flags) +
             ((flags & FLAG_HAS_UI_MASK) ? uiHeaderBytes + stripHeader + uiRawBytes : 0u);
+    }
+    static constexpr unsigned maxVga5Bytes(unsigned w, unsigned h, unsigned flags) {
+        const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytesV5;
+        return maxVga4Bytes(w, h, flags & ~FLAG_HAS_SPARSE_BG) +
+            ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0u) +
+            ((flags & FLAG_HAS_FRAME_EXT) ? maxFrameExtBytes : 0u);
     }
 
     template<bool ZigZag = false, class StoreCell>
@@ -71,16 +80,20 @@ public:
     }
 
 private:
-    // Consume the common prefix, leaving only the optional VGA4 UI section.
+    bool prepareStrips(std::span<const uint8_t> wire, unsigned width, unsigned height);
+    // Consume the common prefix, leaving only the optional VGA4/VGA5 UI section.
     bool prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags);
+    // Remove the trailing VGA5.4 block from wire.
+    bool takeFrameExt(std::span<const uint8_t>& wire);
     struct Strip { const uint8_t* data; unsigned rows; };
     std::array<Strip, maxStrips> strips_;
     std::array<uint8_t, maxPayload> planes_;
     LumaFingerprint fingerprint_{};
     std::array<SparseBgCell, maxSparse> sparse_;
-    std::array<uint8_t, maxSparse * sparseWireCellBytes> sparsePlanes_;
+    std::array<uint8_t, maxSparse * sparseWireCellBytesV5> sparsePlanes_;
     std::array<uint8_t, uiRawBytes> uiMask_;
     uint16_t uiFlags_ = 0;
+    TaaJitter jitter_{};
     unsigned sparseCount_ = 0;
     unsigned count_ = 0, width_ = 0;
 };

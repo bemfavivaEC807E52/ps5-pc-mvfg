@@ -242,19 +242,36 @@ void testAuxDisocclusion(gfx::D3D12DeviceContext& ctx) {
 // slats while a textured wall moves 32 px/frame. Every leading edge exposes
 // a strip where both the static and moving warps fail. Time the GPU dispatches
 // and their barriers only, excluding UDP, CPU selection, uploads and readback.
-bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx) {
-    constexpr unsigned w = 3840, h = 2160, gw = 320, gh = 180;
+// live uses the console's own 1984x1116 render size and 480x270 grid. aligned
+// sends the same frame as VGA5.4. Its jitter is zero because the picture is
+// not jittered: the lattice arithmetic costs the same for any value, and a
+// jitter the picture does not have would add failed warps to the vote.
+bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false, bool aligned = false) {
+    constexpr unsigned w = 3840, h = 2160;
+    const uint16_t gw = live ? 480 : v5 ? 640 : 320, gh = live ? 270 : v5 ? 360 : 180;
+    const auto rw = uint16_t(live ? 1984 : w), rh = uint16_t(live ? 1116 : h);
     constexpr AuxCell slat{0,0,24576}, wall{32*16,0,8192};
     std::vector<AuxCell> cells(gw*gh,wall);
     std::vector<aux::SparseBgCell> entries;
+    // Same physical slats for both grids. At 6 px/cell the trailing edge
+    // aligns exactly. At 12 px/cell both edges have mixed quadrants.
+    const auto foreground = [](unsigned x) { return x%120 >= 21 && x%120 < 54; };
+    const unsigned step = w/gw;
+    const unsigned hits = (w/120)*gh*(v5 && !live ? 1u : 2u);
+    const unsigned limit = std::min(hits,v5 ? aux::maxSparse : aux::legacyMaxSparse);
+    unsigned accumulator = 0;
     for (unsigned i = 0; i < cells.size(); ++i) {
-        const unsigned col = i%8;
-        if (col >= 1 && col <= 4) cells[i] = slat;
-        if (col == 1 && entries.size() < 4096)
-            entries.push_back({i,wall.mx,wall.my,wall.z,10});
+        const unsigned x = (i%gw)*step;
+        const bool left = foreground(x), right = foreground(x+step-1);
+        if (left || right) cells[i] = slat;
+        if (left == right) continue;
+        accumulator += limit;
+        if (accumulator < hits) continue;
+        accumulator -= hits;
+        entries.push_back({i,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
     }
+    if (entries.size() != limit) return false;
     std::vector<uint32_t> now(w*h), previous(w*h);
-    const auto foreground = [](unsigned x) { return x%96 >= 18 && x%96 < 54; };
     const auto texture = [](unsigned x, unsigned y) {
         return 0xff000000u | (40 + ((x/32)%2)*48 + (x*7+y*13)%17)*0x010101u;
     };
@@ -274,9 +291,11 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx) {
         !input.initialize(ctx.device(),w,h)) return false;
     auto mask = std::make_unique<aux::UiMask>();
     std::fill_n(mask->begin()+60*20,60,0xaaaaaaaau);
-    (void)input.select({90,1},w,h,true,1,nullptr,false);
-    if (!wire.publishVga4(w,h,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) ||
-        !input.select({90,2},w,h,false,0,nullptr,false).mvValid) return false;
+    (void)input.select({90,1},rw,rh,true,1,nullptr,false);
+    const auto sent = aligned ? wire.publishVga54(rw,rh,gw,gh,90,2,0,cells,entries,0,0,mask.get()) :
+                      v5 ? wire.publishVga5(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) :
+                           wire.publishVga4(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get());
+    if (!sent || !input.select({90,2},rw,rh,false,0,nullptr,false).mvValid) return false;
     gfx::ComPtr<ID3D12QueryHeap> queries;
     gfx::ComPtr<ID3D12Resource> readback;
     const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
@@ -314,7 +333,9 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx) {
         ms[i] = 1000.0*double(ticks[1]-ticks[0])/double(hz);
     }
     std::sort(ms.begin(),ms.end());
-    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA4 warmup=30 n=%zu "
-                "median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),ms.size(),(ms[59]+ms[60])*0.5,ms[113]);
+    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA%s render=%ux%u grid=%ux%u "
+                "warmup=30 n=%zu median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),
+                aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),unsigned(gw),unsigned(gh),ms.size(),
+                (ms[59]+ms[60])*0.5,ms[113]);
     return true;
 }

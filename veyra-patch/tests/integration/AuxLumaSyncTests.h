@@ -72,6 +72,107 @@ struct RankRun {
     }
 };
 
+void testArrivalWait(gfx::D3D12DeviceContext& ctx, const aux::LumaThumb& thumb,
+                     const LumaFingerprint& target, const LumaFingerprint& other) {
+    static_assert(aux::waitSliceUs == 500);
+    veyra::testing::AuxFixtureEnv waitSetting(L"VEYRA_AUX_WAIT_MS");
+    check("aux-wait: use default budget",waitSetting.set(nullptr));
+    RankRun run(ctx);
+    const auto neighbor = run.ready ? run.publish(79,other) : 0;
+    const auto first = neighbor ? run.publish(80,target) : 0;
+    // Keep a real submitted depth available, so an erroneous fallback would
+    // increment depthHoldCount. Static luma and 4 px MV force a fingerprint vote.
+    const bool locked = first && run.select(thumb,first,true).depthValid &&
+        run.input.syncStats().state == SyncState::Locked && run.input.syncStats().match.frame == 80 &&
+        submitAuxDepth(ctx,run.input,0) && run.input.fgDepthReady();
+    check("aux-wait: acquire a visual lock with holdable depth",locked);
+    if (!locked) return;
+
+    gfx::ComPtr<ID3D12Fence> gate;
+    if (FAILED(ctx.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)))) {
+        check("aux-wait: create upload fence",false);
+        return;
+    }
+    run.input.submitted(0,gate.Get(),1);
+    unsigned busySlices = 0;
+    const bool busy = run.input.waitForExpectedFrame(0,[&] { ++busySlices; });
+    check("aux-wait: pending parity skips all waits and checkpoints",
+          !busy && busySlices == 0 && run.input.syncStats().waitCalls == 0);
+    if (FAILED(gate->Signal(1))) { check("aux-wait: retire upload fence",false); return; }
+
+    // Start the worker before taking the capture timestamp. Normal Windows
+    // sleep granularity is much coarser than the 1.5 ms delay under test.
+    std::atomic<bool> armed{false};
+    std::atomic<uint64_t> sendAt{0};
+    uint64_t received = 0;
+    std::thread sender([&] {
+        armed.store(true);
+        while (!sendAt.load()) YieldProcessor();
+        const auto due = sendAt.load();
+        while (aux::qpcUs() < due) YieldProcessor();
+        received = run.publish(81,target);
+    });
+    while (!armed.load()) YieldProcessor();
+    unsigned hitSlices = 0;
+    const auto capture = aux::qpcUs();
+    sendAt.store(capture + 1500);
+    const bool hit = run.input.waitForExpectedFrame(0,[&] { ++hitSlices; });
+    const auto selected = run.select(thumb,capture);
+    sender.join();
+    const auto matched = run.input.syncStats();
+    std::printf("aux-wait: delayed frame=%u leadMs=%.3f callbacks=%u waitCalls=%llu waitHits=%llu depthHoldCount=%llu\n",
+                matched.match.frame,matched.leadMs,hitSlices,static_cast<unsigned long long>(matched.waitCalls),
+                static_cast<unsigned long long>(matched.waitHits),static_cast<unsigned long long>(matched.depthHoldCount));
+    check("aux-wait: late expected fingerprint arrives during sliced wait without a depth hold",
+          hit && hitSlices > 0 && received >= capture + 1500 && received <= capture + 3500 &&
+          selected.mvValid && !selected.reusePreviousDepth && matched.state == SyncState::Locked &&
+          matched.match.frame == 81 && matched.fpHits == 2 && matched.fpCorrelation >= .98f &&
+          std::abs(matched.leadMs + double(received-capture)/1000.0) < .001 &&
+          matched.waitCalls == 1 && matched.waitHits == 1 && matched.depthHoldCount == 0);
+
+    // A packet already published must bypass the wait without counting a hit.
+    const auto next = run.publish(82,target);
+    check("aux-wait: already published frame bypasses wait",
+          next && !run.input.waitForExpectedFrame(0,[&] { ++busySlices; }) && busySlices == 0 &&
+          run.input.syncStats().waitCalls == 1 && run.select(thumb,next).mvValid);
+
+    unsigned slices = 0;
+    std::array<uint64_t,16> intervals{};
+    uint64_t last = 0, longest = 0;
+    const std::function<void()> checkpoint = [&] {
+        const auto now = aux::qpcUs();
+        if (slices < intervals.size()) intervals[slices] = now-last;
+        longest = std::max(longest,now-last);
+        last = now;
+        ++slices;
+    };
+    constexpr uint64_t budgetUs = 3500, jitterUs = 500;
+    const auto begin = aux::qpcUs();
+    last = begin;
+    const bool timedOut = !run.input.waitForExpectedFrame(0,checkpoint);
+    const auto elapsed = aux::qpcUs()-begin;
+    const auto firstMissing = run.select(thumb,begin);
+    const auto afterTimeout = run.input.syncStats();
+    const auto beforeRepeat = slices;
+    std::printf("aux-wait: checkpoint intervals (us)");
+    for (unsigned j = 0; j < beforeRepeat && j < intervals.size(); ++j)
+        std::printf(" %llu",static_cast<unsigned long long>(intervals[j]));
+    std::puts("");
+    const bool skipped = !run.input.waitForExpectedFrame(0,checkpoint);
+    const auto repeated = run.select(thumb,aux::qpcUs());
+    const auto afterRepeat = run.input.syncStats();
+    std::printf("aux-wait: timeoutUs=%llu slices=%u longestUs=%llu waitCalls=%llu waitHits=%llu\n",
+                static_cast<unsigned long long>(elapsed),beforeRepeat,static_cast<unsigned long long>(longest),
+                static_cast<unsigned long long>(afterRepeat.waitCalls),static_cast<unsigned long long>(afterRepeat.waitHits));
+    check("aux-wait: default 3500us deadline returns to preview at each 500us slice",
+          timedOut && beforeRepeat >= 4 && longest <= aux::waitSliceUs + jitterUs &&
+          elapsed >= budgetUs && elapsed <= budgetUs + jitterUs && afterTimeout.waitCalls == 2);
+    check("aux-wait: consecutive misses in LOCKED spend only one wait budget",
+          firstMissing.reusePreviousDepth && afterTimeout.state == SyncState::Locked &&
+          skipped && repeated.reusePreviousDepth && slices == beforeRepeat &&
+          afterRepeat.waitCalls == 2 && afterRepeat.waitHits == 1 && afterRepeat.depthHoldCount == 2);
+}
+
 } // namespace luma_sync_test
 
 void testLumaFingerprintSync(gfx::D3D12DeviceContext& ctx) {
@@ -82,6 +183,7 @@ void testLumaFingerprintSync(gfx::D3D12DeviceContext& ctx) {
     const auto filmic = captureThumb(1,Curve::Filmic,true);
     veyra::testing::AuxFixtureEnv toggle(L"VEYRA_AUX_LUMA_SYNC");
     check("luma-sync: default fingerprint mode environment",toggle.set(nullptr));
+    testArrivalWait(ctx,pq,scene0,scene1);
     {
         RankRun run(ctx);
         check("luma-sync: VGA3 fixture initializes",run.ready);
@@ -265,9 +367,14 @@ void testLumaFingerprintSync(gfx::D3D12DeviceContext& ctx) {
             (void)run.select(pq,aux::qpcUs(),true);
             const auto prior = run.publish(39,scene1);
             const auto future = run.publish(40,scene0);
-            const auto result = run.select(pq,future > 0 ? future - 1 : 0);
-            check("luma-sync: cold match requires a nonnegative lead",prior && future > prior + 1 && !result.depthValid &&
+            // Anchor both sides of the cutoff to the receiver's own timestamp.
+            const auto rejected = run.select(pq,future - 8001);
+            check("luma-sync: reject a cold fingerprint 8.001 ms after capture",prior && future && !rejected.depthValid &&
                 run.input.syncStats().state == SyncState::Search && run.input.syncStats().fpLocked == 0);
+            const auto accepted = run.select(pq,future - 8000);
+            const auto& stats = run.input.syncStats();
+            check("luma-sync: accept a cold fingerprint exactly 8 ms after capture",prior && future && accepted.mvValid &&
+                stats.state == SyncState::Locked && stats.match.frame == 40 && stats.leadMs == -8.0 && stats.fpLocked == 1);
         } else check("luma-sync: timing fixture initializes",false);
     }
     for (const int offset : {-2,-1,1,2}) {

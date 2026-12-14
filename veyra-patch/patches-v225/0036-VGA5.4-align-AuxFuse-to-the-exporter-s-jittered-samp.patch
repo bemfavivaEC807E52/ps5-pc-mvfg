@@ -1,0 +1,1158 @@
+From f08f55757fe0f40e67193e5be52c6125ae7e8f26 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 04:26:57 +0800
+Subject: [PATCH 36/36] VGA5.4: align AuxFuse to the exporter's jittered sample
+ lattice
+
+A VGA5 frame may now end with a frame extension (flag 0x80) that carries
+the TAA jitter of its render texels. The decoder validates and strips it,
+the receiver returns it in the snapshot, and Entry never sees the new bit.
+
+Frames with a jitter run a second fuse permutation (AUX_ALIGNED). It maps
+each pixel onto the exporter's own mask samples, including the texel that
+a 1984-wide render skips every 31, and takes the hardware layer without a
+colour vote where all four bracketing samples agree and every neighbouring
+cell is either that surface or split from it by the exporter. This keeps a
+limb whose colour is within the vote threshold of the ground behind it.
+Truncated maps, sky neighbourhoods and contact regions still use the vote.
+
+Every other frame runs the unchanged shader: with AUX_ALIGNED off, unpack,
+fuse and clean compile to the same bytecode as before. A single shader with
+a runtime branch cost legacy streams 20-33% GPU time on this driver.
+
+VEYRA_AUX_JITTER=0 ignores the jitter, -1 negates it. The aux-udp log line
+gains frameExt=. The orbit benchmark gains live-grid and VGA5.4 modes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ include/veyra/pipeline/AuxGuidance.h        |  12 ++
+ include/veyra/pipeline/AuxUdpReceiver.h     |   2 +
+ src/pipeline/AuxFuse.h                      | 132 ++++++++++++-
+ src/pipeline/AuxGuidance.cpp                |  40 +++-
+ src/pipeline/AuxUdpReceiver.cpp             |  26 ++-
+ src/pipeline/aux_codec/Vga2Decoder.cpp      |  24 ++-
+ src/pipeline/aux_codec/Vga2Decoder.h        |   8 +-
+ tests/integration/AuxSparseGpuTests.h       |  28 ++-
+ tests/integration/AuxUdpTests.cpp           | 130 ++++++++++++-
+ tests/integration/AuxVga3Fixture.h          |  34 +++-
+ tests/integration/AuxVga5GpuTests.h         | 203 +++++++++++++++++++-
+ tests/integration/GuidanceProviderTests.cpp |  11 +-
+ 12 files changed, 614 insertions(+), 36 deletions(-)
+
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index e4ab401..ba05cfd 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -29,6 +29,18 @@ constexpr uint32_t FLAG_HAS_SPARSE_BG = 0x08u;
+ constexpr uint32_t FLAG_HAS_UI_MASK = 0x10u;
+ constexpr uint32_t FLAG_SPARSE_MASK16 = 0x20u;
+ constexpr uint32_t FLAG_SPARSE_TRUNCATED = 0x40u;
++// VGA5.4 wire flag. The receiver consumes it: an Entry never carries this bit.
++constexpr uint32_t FLAG_HAS_FRAME_EXT = 0x80u;
++constexpr unsigned frameExtBytes = 8, maxFrameExtBytes = 64;
++
++// Sub-pixel offset of the source frame's render texels: the centre of texel
++// (i, j) samples the unjittered image at (i + 0.5 + x, j + 0.5 + y), in render
++// pixels with +X right and +Y down. source is 0 when the stream carries none.
++struct TaaJitter {
++    float x = 0, y = 0;
++    uint8_t source = 0; // 1 = fallback TAAU, 2 = PSSR
++    explicit operator bool() const { return source != 0; }
++};
+ constexpr unsigned uiWidth = 960, uiHeight = 540, uiBpp = 2;
+ constexpr unsigned uiRawBytes = uiWidth * uiHeight * uiBpp / 8;
+ constexpr unsigned uiWords = uiRawBytes / sizeof(uint32_t);
+diff --git a/include/veyra/pipeline/AuxUdpReceiver.h b/include/veyra/pipeline/AuxUdpReceiver.h
+index 72ffaf1..e4eadb5 100644
+--- a/include/veyra/pipeline/AuxUdpReceiver.h
++++ b/include/veyra/pipeline/AuxUdpReceiver.h
+@@ -15,6 +15,7 @@ public:
+         uint64_t packets, completedFrames, badCrc, droppedFragments, peerFiltered, decodeErrors;
+         uint64_t expired, overflow;
+         unsigned activeSlots;
++        uint64_t frameExt; // published frames that carried a VGA5.4 extension
+     };
+ 
+     struct Snapshot {
+@@ -23,6 +24,7 @@ public:
+         LumaFingerprint lumaFp{};
+         unsigned sparseCount = 0;
+         bool hasUiMask = false;
++        TaaJitter jitter{};
+         explicit operator bool() const { return sequence != 0; }
+     };
+ 
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 060ed41..d22ae4f 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -4,6 +4,8 @@ namespace veyra::pipeline::aux {
+ 
+ // Common to unpack, fuse and clean. A colourless FG call uses unpack, while
+ // the NR pass normally runs fuse without an RGB pair.
++// AUX_ALIGNED selects the fuse permutation for a VGA5.4 frame. With it off,
++// every shader is the VGA5.3 source token for token.
+ inline constexpr char auxShaderCommon[] = R"hlsl(
+ cbuffer Params : register(b0) {
+     uint workW, workH, gridW, gridH, renderW, renderH;
+@@ -15,6 +17,11 @@ cbuffer Params : register(b0) {
+     uint useCamCandidate;
+     uint sparseMaskMode;
+     uint uiW, uiH, uiFlags, hasUiMask;
++#if AUX_ALIGNED
++    // The centre of render texel (i, j) samples the unjittered image at
++    // (i + 0.5, j + 0.5) + jitterPx.
++    float2 jitterPx;
++#endif
+ };
+ ByteAddressBuffer uiMask : register(t6);
+ RWTexture2D<float> hudHistory : register(u2);
+@@ -108,9 +115,17 @@ float crossColorCost(float3 color, int2 center, int2 first, int2 last) {
+     return dot(abs(color - average * 0.2), rgbWeights);
+ }
+ 
++// A working-pixel position in the source lattice, moved to where the jittered
++// texels sampled the displayed image.
++#if AUX_ALIGNED
++#define ALIGNED(position) ((position) + jitterPx * float2(workW, workH) / float2(renderW, renderH))
++#else
++#define ALIGNED(position) (position)
++#endif
++
+ int2 cellCenter(int2 gridCell) {
+     gridCell = clamp(gridCell, int2(0, 0), int2(gridW, gridH) - 1);
+-    return int2((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH));
++    return int2(ALIGNED((float2(gridCell) + 0.5) * float2(workW, workH) / float2(gridW, gridH)));
+ }
+ 
+ float spatialColorCost(float3 color, int2 gridCell) {
+@@ -145,7 +160,7 @@ float selfWarp5(int2 gridCell, float2 mv) {
+ 
+ // The reference cross stays inside the half-open sub-cell containing p + 0.5.
+ float subcellColorCost(float3 color, int2 index, float2 size) {
+-    const float2 origin = index * size;
++    const float2 origin = ALIGNED(index * size);
+     const int2 lastPixel = int2(workW, workH) - 1;
+     const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
+     const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
+@@ -202,6 +217,85 @@ float3 cameraMotionAt(int2 p, float reversedZ) {
+     return valid ? float3(mv, 1.0) : float3(0.0, 0.0, 0.0);
+ }
+ 
++)hlsl"
++R"hlsl(
++#if AUX_ALIGNED
++// The exporter reads mask sample k from depth texel floor((k + 0.5) * render /
++// (4 * grid)). At 1984 wide that skips one texel in 31, so the lattice is
++// taken from the same integers and not from the nominal quarter-cell grid.
++int2 maskTexel(int2 k) {
++    return int2((2u * uint2(k) + 1u) * uint2(renderW, renderH) / (8u * uint2(gridW, gridH)));
++}
++
++// The last mask sample whose texel index is at most m, or 0 when none is.
++int2 maskSampleAtOrBefore(int2 m) {
++    const int2 numerator = 8 * int2(gridW, gridH) * (m + 1) - int2(renderW, renderH) - 1;
++    return int2(uint2(max(numerator, 0)) / (2u * uint2(renderW, renderH)));
++}
++
++// The depth layer the hardware saw at one mask sample: a sparse cell labels
++// each of its texels, a plain cell holds one surface.
++float3 samplePair(int2 k) {
++    const int2 gridCell = k >> 2;
++    float3 pair = cell(gridCell);
++    uint slot = 0;
++    [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
++    [branch] if (slot != 0 && slot <= sparseCount) {
++        const uint2 words = sparseBg.Load2((slot - 1u) * 12u + 4u);
++        const uint bit = uint(k.y & 3) * 4u + uint(k.x & 3);
++        if (((words.y >> (16u + bit)) & 1u) == 0u) {
++            const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
++            pair = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
++                          (words.y & 65535u) / 65535.0);
++        }
++    }
++    return pair;
++}
++
++bool sameSurface(float3 a, float3 b, float tolSq) {
++    const float2 delta = a.xy - b.xy;
++    return abs(a.z - b.z) <= max(3.0 / 65535.0, 0.08 * max(a.z, b.z)) && dot(delta, delta) < tolSq;
++}
++
++// The exporter makes a cell sparse when its closest and farthest samples
++// differ by more than max(8%, 0.0005) in depth and 1.5 render pixels in
++// motion. A plain cell therefore holds no texel of a surface this far from
++// its own. The limits are 1.5x wider to cover slope and motion gradient
++// across one cell.
++bool splitByExporter(float3 a, float3 b) {
++    const float2 delta = (a.xy - b.xy) * float2(renderW, renderH) / float2(workW, workH);
++    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && dot(delta, delta) > 2.5 * 2.5;
++}
++
++// k0 and k1 are the mask samples around the pixel centre in the aligned
++// lattice. When all four carry one surface, and each neighbouring cell is
++// either that surface or split from it by the exporter, no plain cell can hide
++// a second layer and the pixel takes the hardware pair without a colour vote.
++// Sky is never split by the exporter, so a sky neighbour leaves it to the vote.
++bool certifiedLayer(int2 k0, int2 k1, float2 weight, int2 center, out float3 pair) {
++    const float3 p00 = samplePair(k0), p10 = samplePair(int2(k1.x, k0.y));
++    const float3 p01 = samplePair(int2(k0.x, k1.y)), p11 = samplePair(k1);
++    pair = lerp(lerp(p00, p10, weight.x), lerp(p01, p11, weight.x), weight.y);
++    float speedSq = 0.0;
++    bool sky = false;
++    [loop] for (int i = 0; i < 9; ++i) {
++        const float3 value = cell(center + cellOffsets[i]);
++        speedSq = max(speedSq, dot(value.xy, value.xy));
++        sky = sky || value.z <= 0.0;
++    }
++    // The interior path's allowance for a perspective ramp on one surface.
++    const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
++    const float tolSq = clamp(0.05 * 0.05 * speedSq, 0.75 * 0.75, cap * cap);
++    bool certified = !sky && sameSurface(p00, p10, tolSq) && sameSurface(p00, p01, tolSq) &&
++                     sameSurface(p00, p11, tolSq);
++    [loop] for (int n = 0; n < 9 && certified; ++n) {
++        const float3 value = cell(center + cellOffsets[n]);
++        certified = sameSurface(value, p00, tolSq) || splitByExporter(value, p00);
++    }
++    return certified;
++}
++#endif
++
+ float bilateralScore(bool visible, float spatial, float temporal, float distance) {
+     // A newly exposed surface can have neither a valid warp nor the nearest
+     // cell. Keep distance to a weak tie-break (~one 8-bit level per step).
+@@ -221,9 +315,25 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     precise float2 gridScale = float2(gridW, gridH) / float2(workW, workH);
+     precise float2 gridPos = mask16Mode ? (float2(p) + 0.5) * gridScale :
+         (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH);
++#if AUX_ALIGNED
++    // A VGA5.4 frame states where its texels sampled the displayed image.
++    // Place the pixel in that lattice, between the mask samples k0 and k1.
++    const float2 texelPos = (float2(p) + 0.5) * float2(renderW, renderH) / float2(workW, workH) - jitterPx;
++    const int2 lastSample = 4 * int2(gridW, gridH) - 1;
++    const int2 k0 = min(maskSampleAtOrBefore(int2(floor(texelPos - 0.5))), lastSample);
++    const int2 k1 = min(k0 + 1, lastSample);
++    const float2 firstTexel = float2(maskTexel(k0)) + 0.5;
++    const float2 bracket = saturate((texelPos - firstTexel) / max(float2(maskTexel(k1)) + 0.5 - firstTexel, 1.0));
++    const int2 nearest = int2(bracket.x < 0.5 ? k0.x : k1.x, bracket.y < 0.5 ? k0.y : k1.y);
++    gridPos -= jitterPx * float2(gridW, gridH) / float2(renderW, renderH);
++#endif
+     float2 g = gridPos - 0.5;
+     int2 lo = int2(floor(g));
++#if AUX_ALIGNED
++    int2 center = nearest >> 2;
++#else
+     int2 center = int2(floor(g + 0.5));
++#endif
+     float2 f = frac(g);
+     float3 a = cell(lo), b = cell(lo + int2(1, 0));
+     float3 c = cell(lo + int2(0, 1)), d = cell(lo + 1);
+@@ -251,7 +361,19 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     // have no sparse entry. Verify both against the displayed colours.
+     const bool needsVote = !interior || haveSparse;
+     bool selectedSparse = false;
++#if AUX_ALIGNED
++    // With a known lattice and a complete map the hardware layer is exact
++    // away from a silhouette. Only the band it cannot resolve is voted on.
++    bool certified = false;
++    [branch] if (!sparseTruncated && needsVote && hasColor != 0) {
++        float3 hardware;
++        certified = certifiedLayer(k0, k1, bracket, center, hardware);
++        if (certified) selected = hardware;
++    }
++    [branch] if (needsVote && !certified && hasColor != 0) {
++#else
+     [branch] if (needsVote && hasColor != 0) {
++#endif
+         float3 colors[9];
+         [unroll] for (int tap = 0; tap < 9; ++tap) {
+             int2 q = clamp(p + taps[tap], int2(0, 0), int2(workW, workH) - 1);
+@@ -306,8 +428,12 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                             (words.y & 65535u) / 65535.0);
+             mask = words.y >> 16u;
+             if (mask16Mode) {
++#if AUX_ALIGNED
++                sub = uint2(nearest & 3);
++#else
+                 const float2 cellFrac = gridPos - float2(center);
+                 sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
++#endif
+                 foregroundSubcell = ((mask >> (sub.y * 4u + sub.x)) & 1u) != 0u;
+             } else {
+                 const bool2 bottomRight = frac(g + 0.5) >= 0.5;
+@@ -349,6 +475,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                     dot(primary,primary) > motionJumpPx * motionJumpPx && foregroundCost + 0.012 < backgroundCost);
+             }
+         }
++)hlsl"
++R"hlsl(
+         float bestScore = 2.0;
+         float bestTemporalScore = 2.0;
+         int selectedIndex = 4;
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index bacd737..051bc95 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -923,6 +923,10 @@ struct alignas(16) AuxDispatchParams {
+     uint32_t useCamCandidate = 0;
+     uint32_t sparseMaskMode = 0;
+     uint32_t uiW = 0, uiH = 0, uiFlags = 0, hasUiMask = 0;
++    // VGA5.4: render-pixel sample offset of the source texels, see TaaJitter.
++    // Only the aligned fuse permutation declares it.
++    float jitterPx[2]{};
++    uint32_t jitterPad[2]{};
+ };
+ static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
+ static_assert(offsetof(AuxDispatchParams,uiHistory) == 44);
+@@ -930,7 +934,8 @@ static_assert(offsetof(AuxDispatchParams,camRows) == 48);
+ static_assert(offsetof(AuxDispatchParams,camScale) == 96);
+ static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
+ static_assert(offsetof(AuxDispatchParams,uiW) == 112 && offsetof(AuxDispatchParams,hasUiMask) == 124);
+-static_assert(offsetof(AuxDispatchParams,sparseMaskMode) == 108 && sizeof(AuxDispatchParams) == 128);
++static_assert(offsetof(AuxDispatchParams,sparseMaskMode) == 108);
++static_assert(offsetof(AuxDispatchParams,jitterPx) == 128 && sizeof(AuxDispatchParams) == 144);
+ 
+ struct Input::Impl {
+     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
+@@ -946,7 +951,8 @@ struct Input::Impl {
+         unsigned width = 0, height = 0, descriptorBase = 0;
+         unsigned masklessFrames = 0;
+         bool ready = false, hudReset = true, uiHistory = false;
+-        ComPtr<ID3D12PipelineState> unpack, fuse, clean;
++        // fuseAligned serves frames that carry a TAA jitter. Null when none can arrive.
++        ComPtr<ID3D12PipelineState> unpack, fuse, fuseAligned, clean;
+         ComPtr<ID3D12Resource> motion, depth, hud, rawMotion, rawDepth;
+     } fg, nr;
+     // Final UAVs plus one input SRV table per parity. Only fused FG has
+@@ -989,6 +995,9 @@ struct Input::Impl {
+     unsigned sparseCounts[2]{};
+     bool sparseEnabled = false;
+     bool uiEnabled = false, uiValid[2]{};
++    // VEYRA_AUX_JITTER: 1 uses the stream's TAA jitter, 0 ignores it, -1 negates it.
++    int jitterSign = 1;
++    TaaJitter jitter[2]{};
+     // These bits belong to the next graph submission for this upload parity.
+     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
+     bool fgRecorded[2]{}, nrRecorded[2]{};
+@@ -1102,6 +1111,7 @@ struct Input::Impl {
+         std::memcpy(mapped[parity], payload, e.bytes);
+         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
+         sparseCounts[0] = sparseCounts[1] = 0;
++        jitter[0] = jitter[1] = {};
+         meta = e;
+         return result;
+     }
+@@ -1145,10 +1155,16 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+         (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
+     wchar_t uiSetting[2]{};
+     p.uiEnabled = p.udp && (GetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",uiSetting,2) != 1 || uiSetting[0] != L'0');
++    // The jitter sign comes from disassembly. 0 and -1 are the live A/B for it.
++    wchar_t jitterSetting[3]{};
++    const auto jitterLength = GetEnvironmentVariableW(L"VEYRA_AUX_JITTER",jitterSetting,3);
++    p.jitterSign = jitterLength == 1 && jitterSetting[0] == L'0' ? 0 :
++        (jitterLength == 2 && jitterSetting[0] == L'-' && jitterSetting[1] == L'1' ? -1 : 1);
++    if (p.jitterSign != 1) log::info("aux-guidance",std::format("VEYRA_AUX_JITTER sign={}",p.jitterSign));
+     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
+     D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
+-    // 32 constants, four root SRVs and two tables = 42 DWORDs.
++    // 36 constants, four root SRVs and two tables = 46 DWORDs.
+     D3D12_ROOT_PARAMETER params[7]{};
+     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+     params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
+@@ -1175,9 +1191,10 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+     if (FAILED(D3D12SerializeRootSignature(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+         FAILED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&p.root)))) return false;
+     const auto compile = [&](const char* text, size_t bytes, const char* name, bool reversed,
+-                             ComPtr<ID3D12PipelineState>& pso) {
++                             ComPtr<ID3D12PipelineState>& pso, bool aligned = false) {
+         ComPtr<ID3DBlob> shader, errors;
+-        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {nullptr,nullptr}};
++        const D3D_SHADER_MACRO defines[] = {{"AUX_NR",reversed ? "1" : "0"}, {"AUX_ALIGNED",aligned ? "1" : "0"},
++                                            {nullptr,nullptr}};
+         std::string source(auxShaderCommon);
+         source.append(text,bytes);
+         if (FAILED(D3DCompile(source.data(), source.size(), name, defines, nullptr, "main", "cs_5_1",
+@@ -1229,6 +1246,8 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
+             return true;
+         }
+         if (!compile(fuseShader,sizeof(fuseShader)-1,reversed ? "AuxFuseNr" : "AuxFuse",reversed,out.fuse) ||
++            (p.udp && p.jitterSign && !compile(fuseShader,sizeof(fuseShader)-1,
++                reversed ? "AuxFuseAlignedNr" : "AuxFuseAligned",reversed,out.fuseAligned,true)) ||
+             !texture(DXGI_FORMAT_R32_FLOAT,out.hud,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
+         if (reversed) return true;
+         handle = p.descriptors->GetCPUDescriptorHandleForHeapStart();
+@@ -1309,6 +1328,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
+             auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
+             if (p.udp->copySparse(index,snapshot,cells)) p.stageSparse(parity,cells);
+         }
++        if (p.jitterSign) p.jitter[parity] = snapshot.jitter;
+     };
+     if (current || !thumbnail || !thumbnail->valid) {
+         if (current && p.sync.previous.valid) {
+@@ -1427,7 +1447,6 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+     ID3D12DescriptorHeap* heaps[] = {descriptors.Get()};
+     list->SetDescriptorHeaps(1,heaps);
+     list->SetComputeRootSignature(root.Get());
+-    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() : out.fuse.Get());
+     // Fallback suppresses the current mask. Only invalidateOutputs resets history.
+     out.uiHistory |= uiValid[parity];
+     out.masklessFrames = uiValid[parity] ? 0u : std::min(out.masklessFrames + 1u, 16u);
+@@ -1447,6 +1466,15 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
+     const bool v5Truncated = (meta.flags & FLAG_SPARSE_TRUNCATED) != 0 ||
+         ((meta.flags & FLAG_HAS_SPARSE_BG) != 0 && sparseCounts[parity] == 0);
+     c.sparseMaskMode = v5Mask ? (1u | (v5Truncated ? 2u : 0u)) : 0u;
++    // A frame with a TAA jitter runs the aligned permutation. Every other
++    // frame runs the VGA5.3 shader.
++    const bool aligned = v5Mask && jitter[parity] && out.fuseAligned;
++    if (aligned) {
++        c.jitterPx[0] = float(jitterSign) * jitter[parity].x;
++        c.jitterPx[1] = float(jitterSign) * jitter[parity].y;
++    }
++    list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() :
++                           aligned ? out.fuseAligned.Get() : out.fuse.Get());
+     if (active != Mode::Raw && hasColor && camera && camera->valid) {
+         for (unsigned row = 0; row < 3; ++row) {
+             std::copy_n(camera->rot[row],3,c.camRows[row]);
+diff --git a/src/pipeline/AuxUdpReceiver.cpp b/src/pipeline/AuxUdpReceiver.cpp
+index 52d6f0a..d248359 100644
+--- a/src/pipeline/AuxUdpReceiver.cpp
++++ b/src/pipeline/AuxUdpReceiver.cpp
+@@ -27,7 +27,8 @@ constexpr unsigned metaBytes = 52, headerBytes = 60;
+ constexpr unsigned chunkBytesLegacy = 1140, chunkBytesV5 = 1400;
+ constexpr unsigned maxWireBytes = 1660000, maxFragments = 1200;
+ constexpr unsigned allLayers = FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK;
+-static_assert(Vga2Decoder::maxVga5Bytes(maxGridW, maxGridH, allLayers | FLAG_SPARSE_MASK16) <= maxWireBytes);
++static_assert(Vga2Decoder::maxVga5Bytes(maxGridW, maxGridH, allLayers | FLAG_SPARSE_MASK16 | FLAG_HAS_FRAME_EXT) <=
++              maxWireBytes);
+ static_assert(maxFragments * chunkBytesV5 >= maxWireBytes);
+ static_assert(maxFragments * chunkBytesLegacy >=
+               Vga2Decoder::maxVga4Bytes(legacyMaxGridW, legacyMaxGridH, allLayers));
+@@ -107,7 +108,7 @@ bool parseMeta(const uint8_t* p, Entry& e, unsigned& version, unsigned& wireByte
+     const unsigned allowedFlags = FLAG_CUT | FLAG_MV_INVALID |
+         (version >= 3 ? FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG : 0) |
+         (version >= 4 ? FLAG_HAS_UI_MASK : 0) |
+-        (version == 5 ? FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED : 0);
++        (version == 5 ? FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED | FLAG_HAS_FRAME_EXT : 0);
+     if (!e.stream || !e.frame || e.previous != e.frame - 1 || !e.sourceUs ||
+         (e.flags & ~allowedFlags) || (version == 5 && !(e.flags & FLAG_SPARSE_MASK16)) ||
+         !e.gridW || e.gridW > std::min<unsigned>(e.renderW, version == 5 ? maxGridW : legacyMaxGridW) ||
+@@ -158,6 +159,8 @@ struct RingSlot {
+     std::atomic<unsigned> sparseCount{0};
+     std::array<std::atomic<uint64_t>, uiRawBytes / sizeof(uint64_t)> uiMask{};
+     std::atomic<bool> hasUiMask{false};
++    std::atomic<uint64_t> jitter{0}; // float bits, x low and y high
++    std::atomic<uint8_t> jitterSource{0};
+     uint32_t stream = 0, frame = 0; // only the producer checks publish order
+ 
+     bool unchanged(uint64_t before) const {
+@@ -243,7 +246,7 @@ struct AuxUdpReceiver::Impl {
+     Vga2Decoder decoder;
+ 
+     std::atomic<uint64_t> packets{0}, completed{0}, badCrc{0}, drops{0}, filtered{0}, decodeErrors{0};
+-    std::atomic<uint64_t> expired{0}, overflow{0};
++    std::atomic<uint64_t> expired{0}, overflow{0}, frameExt{0};
+     std::atomic<unsigned> active{0};
+ 
+     ~Impl() {
+@@ -342,6 +345,14 @@ struct AuxUdpReceiver::Impl {
+             entry.reserved = decoder.uiFlags();
+         }
+         slot.hasUiMask.store(hasUiMask, std::memory_order_relaxed);
++        // The extension ends here. Entry keeps its pre-5.4 flag set, so the
++        // mailbox validation and layout see no new bit.
++        const TaaJitter jitter = (entry.flags & FLAG_HAS_FRAME_EXT) ? decoder.jitter() : TaaJitter{};
++        entry.flags &= ~FLAG_HAS_FRAME_EXT;
++        slot.jitter.store(uint64_t(std::bit_cast<uint32_t>(jitter.x)) |
++                          (uint64_t(std::bit_cast<uint32_t>(jitter.y)) << 32), std::memory_order_relaxed);
++        slot.jitterSource.store(jitter.source, std::memory_order_relaxed);
++        if (jitter) frameExt.fetch_add(1, std::memory_order_relaxed);
+         entry.receivedUs = qpcUs();
+         const auto header = std::bit_cast<EntryWords>(entry);
+         for (size_t i = 0; i < header.size(); ++i)
+@@ -436,7 +447,7 @@ struct AuxUdpReceiver::Impl {
+                 badCrc.load(std::memory_order_relaxed), drops.load(std::memory_order_relaxed),
+                 filtered.load(std::memory_order_relaxed), decodeErrors.load(std::memory_order_relaxed),
+                 expired.load(std::memory_order_relaxed), overflow.load(std::memory_order_relaxed),
+-                active.load(std::memory_order_relaxed)};
++                active.load(std::memory_order_relaxed), frameExt.load(std::memory_order_relaxed)};
+     }
+ 
+     void report(uint64_t now) {
+@@ -446,9 +457,9 @@ struct AuxUdpReceiver::Impl {
+         reportedFirstFrame |= firstFrame;
+         nextLog = now + statsUs;
+         log::info("aux-udp", std::format("port={} packets={} completedFrames={} badCrc={} droppedFragments={} "
+-            "peerFiltered={} decodeErrors={} activeSlots={} expired={} overflow={}", boundPort, s.packets,
++            "peerFiltered={} decodeErrors={} activeSlots={} expired={} overflow={} frameExt={}", boundPort, s.packets,
+             s.completedFrames, s.badCrc, s.droppedFragments, s.peerFiltered, s.decodeErrors,
+-            s.activeSlots, s.expired, s.overflow));
++            s.activeSlots, s.expired, s.overflow, s.frameExt));
+     }
+ 
+     void run(std::stop_token stop) {
+@@ -600,6 +611,9 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
+     if (result.entry.flags & FLAG_HAS_SPARSE_BG)
+         result.sparseCount = slot.sparseCount.load(std::memory_order_relaxed);
+     result.hasUiMask = slot.hasUiMask.load(std::memory_order_relaxed);
++    const auto jitter = slot.jitter.load(std::memory_order_relaxed);
++    result.jitter = {std::bit_cast<float>(uint32_t(jitter)), std::bit_cast<float>(uint32_t(jitter >> 32)),
++                     slot.jitterSource.load(std::memory_order_relaxed)};
+     return slot.unchanged(sequence) ? result : Snapshot{};
+ }
+ 
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.cpp b/src/pipeline/aux_codec/Vga2Decoder.cpp
+index af530cb..b7a9205 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.cpp
++++ b/src/pipeline/aux_codec/Vga2Decoder.cpp
+@@ -90,14 +90,33 @@ bool Vga2Decoder::prepareStrips(std::span<const uint8_t> wire, unsigned width, u
+ }
+ 
+ bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
+-    return !(flags & (FLAG_HAS_UI_MASK | FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED)) &&
++    return !(flags & (FLAG_HAS_UI_MASK | FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED | FLAG_HAS_FRAME_EXT)) &&
+            prepareLayers(wire, width, height, flags) && wire.empty();
+ }
+ 
++bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
++    if (wire.size() < vga3HeaderBytes + frameExtBytes) return false;
++    // The block ends with its own length and version. A later version may
++    // append fields between the first six bytes and that trailer.
++    const unsigned bytes = wire[wire.size() - 2], version = wire[wire.size() - 1];
++    if (!version || bytes < frameExtBytes || bytes > maxFrameExtBytes ||
++        bytes > wire.size() - vga3HeaderBytes) return false;
++    const auto* block = wire.data() + wire.size() - bytes;
++    const int x = std::bit_cast<int16_t>(readBe16(block)), y = std::bit_cast<int16_t>(readBe16(block + 2));
++    const unsigned source = block[4];
++    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) || block[5])
++        return false;
++    jitter_ = {float(x) / 16384.0f, float(y) / 16384.0f, uint8_t(source)};
++    wire = wire.first(wire.size() - bytes);
++    return true;
++}
++
+ bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
+                              unsigned version) {
++    jitter_ = {};
+     if ((version != 4 && version != 5) ||
+         ((flags & FLAG_SPARSE_MASK16) != 0) != (version == 5) ||
++        ((flags & FLAG_HAS_FRAME_EXT) != 0 && (version != 5 || !takeFrameExt(wire))) ||
+         !prepareLayers(wire, width, height, flags)) return false;
+     if (!(flags & FLAG_HAS_UI_MASK)) return wire.empty();
+     if (wire.size() < uiHeaderBytes + stripHeader) return false;
+@@ -131,7 +150,8 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width,
+     const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
+     const bool hasUi = (flags & FLAG_HAS_UI_MASK) != 0;
+     const unsigned expected = 1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u) |
+-                              (mask16 ? 16u : 0u) | (truncated ? 32u : 0u);
++                              (mask16 ? 16u : 0u) | (truncated ? 32u : 0u) |
++                              ((flags & FLAG_HAS_FRAME_EXT) ? 64u : 0u);
+     if (subFlags != expected || count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
+         hasSparse != (count != 0)) return false;
+ 
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.h b/src/pipeline/aux_codec/Vga2Decoder.h
+index 4b71952..1a4066f 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.h
++++ b/src/pipeline/aux_codec/Vga2Decoder.h
+@@ -27,6 +27,8 @@ public:
+     std::span<const SparseBgCell> sparse() const { return {sparse_.data(), sparseCount_}; }
+     std::span<const uint8_t> uiMask() const { return uiMask_; }
+     uint16_t uiFlags() const { return uiFlags_; }
++    // Set by prepareVga4 for a frame with FLAG_HAS_FRAME_EXT, cleared otherwise.
++    const TaaJitter& jitter() const { return jitter_; }
+ 
+     static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
+         return w * h * 6 + ((h + stripRows - 1) / stripRows) * stripHeader;
+@@ -44,7 +46,8 @@ public:
+     static constexpr unsigned maxVga5Bytes(unsigned w, unsigned h, unsigned flags) {
+         const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytesV5;
+         return maxVga4Bytes(w, h, flags & ~FLAG_HAS_SPARSE_BG) +
+-            ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0u);
++            ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0u) +
++            ((flags & FLAG_HAS_FRAME_EXT) ? maxFrameExtBytes : 0u);
+     }
+ 
+     template<bool ZigZag = false, class StoreCell>
+@@ -80,6 +83,8 @@ private:
+     bool prepareStrips(std::span<const uint8_t> wire, unsigned width, unsigned height);
+     // Consume the common prefix, leaving only the optional VGA4/VGA5 UI section.
+     bool prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags);
++    // Remove the trailing VGA5.4 block from wire.
++    bool takeFrameExt(std::span<const uint8_t>& wire);
+     struct Strip { const uint8_t* data; unsigned rows; };
+     std::array<Strip, maxStrips> strips_;
+     std::array<uint8_t, maxPayload> planes_;
+@@ -88,6 +93,7 @@ private:
+     std::array<uint8_t, maxSparse * sparseWireCellBytesV5> sparsePlanes_;
+     std::array<uint8_t, uiRawBytes> uiMask_;
+     uint16_t uiFlags_ = 0;
++    TaaJitter jitter_{};
+     unsigned sparseCount_ = 0;
+     unsigned count_ = 0, width_ = 0;
+ };
+diff --git a/tests/integration/AuxSparseGpuTests.h b/tests/integration/AuxSparseGpuTests.h
+index 8087d87..4936595 100644
+--- a/tests/integration/AuxSparseGpuTests.h
++++ b/tests/integration/AuxSparseGpuTests.h
+@@ -242,9 +242,14 @@ void testAuxDisocclusion(gfx::D3D12DeviceContext& ctx) {
+ // slats while a textured wall moves 32 px/frame. Every leading edge exposes
+ // a strip where both the static and moving warps fail. Time the GPU dispatches
+ // and their barriers only, excluding UDP, CPU selection, uploads and readback.
+-bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5) {
++// live uses the console's own 1984x1116 render size and 480x270 grid. aligned
++// sends the same frame as VGA5.4. Its jitter is zero because the picture is
++// not jittered: the lattice arithmetic costs the same for any value, and a
++// jitter the picture does not have would add failed warps to the vote.
++bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false, bool aligned = false) {
+     constexpr unsigned w = 3840, h = 2160;
+-    const uint16_t gw = v5 ? 640 : 320, gh = v5 ? 360 : 180;
++    const uint16_t gw = live ? 480 : v5 ? 640 : 320, gh = live ? 270 : v5 ? 360 : 180;
++    const auto rw = uint16_t(live ? 1984 : w), rh = uint16_t(live ? 1116 : h);
+     constexpr AuxCell slat{0,0,24576}, wall{32*16,0,8192};
+     std::vector<AuxCell> cells(gw*gh,wall);
+     std::vector<aux::SparseBgCell> entries;
+@@ -252,7 +257,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5) {
+     // aligns exactly. At 12 px/cell both edges have mixed quadrants.
+     const auto foreground = [](unsigned x) { return x%120 >= 21 && x%120 < 54; };
+     const unsigned step = w/gw;
+-    const unsigned hits = (w/120)*gh*(v5 ? 1u : 2u);
++    const unsigned hits = (w/120)*gh*(v5 && !live ? 1u : 2u);
+     const unsigned limit = std::min(hits,v5 ? aux::maxSparse : aux::legacyMaxSparse);
+     unsigned accumulator = 0;
+     for (unsigned i = 0; i < cells.size(); ++i) {
+@@ -263,7 +268,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5) {
+         accumulator += limit;
+         if (accumulator < hits) continue;
+         accumulator -= hits;
+-        entries.push_back({i,wall.mx,wall.my,wall.z,uint16_t(v5 ? 0xcccc : left ? 5 : 10)});
++        entries.push_back({i,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
+     }
+     if (entries.size() != limit) return false;
+     std::vector<uint32_t> now(w*h), previous(w*h);
+@@ -286,10 +291,11 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5) {
+         !input.initialize(ctx.device(),w,h)) return false;
+     auto mask = std::make_unique<aux::UiMask>();
+     std::fill_n(mask->begin()+60*20,60,0xaaaaaaaau);
+-    (void)input.select({90,1},w,h,true,1,nullptr,false);
+-    const auto sent = v5 ? wire.publishVga5(w,h,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) :
+-                           wire.publishVga4(w,h,gw,gh,90,2,0,cells,nullptr,entries,mask.get());
+-    if (!sent || !input.select({90,2},w,h,false,0,nullptr,false).mvValid) return false;
++    (void)input.select({90,1},rw,rh,true,1,nullptr,false);
++    const auto sent = aligned ? wire.publishVga54(rw,rh,gw,gh,90,2,0,cells,entries,0,0,mask.get()) :
++                      v5 ? wire.publishVga5(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) :
++                           wire.publishVga4(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get());
++    if (!sent || !input.select({90,2},rw,rh,false,0,nullptr,false).mvValid) return false;
+     gfx::ComPtr<ID3D12QueryHeap> queries;
+     gfx::ComPtr<ID3D12Resource> readback;
+     const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+@@ -327,7 +333,9 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5) {
+         ms[i] = 1000.0*double(ticks[1]-ticks[0])/double(hz);
+     }
+     std::sort(ms.begin(),ms.end());
+-    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA%u warmup=30 n=%zu "
+-                "median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),v5 ? 5u : 4u,ms.size(),(ms[59]+ms[60])*0.5,ms[113]);
++    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA%s render=%ux%u grid=%ux%u "
++                "warmup=30 n=%zu median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),
++                aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),unsigned(gw),unsigned(gh),ms.size(),
++                (ms[59]+ms[60])*0.5,ms[113]);
+     return true;
+ }
+diff --git a/tests/integration/AuxUdpTests.cpp b/tests/integration/AuxUdpTests.cpp
+index af07040..9bc2fb6 100644
+--- a/tests/integration/AuxUdpTests.cpp
++++ b/tests/integration/AuxUdpTests.cpp
+@@ -715,7 +715,7 @@ void vga5Rejections() {
+         rejectPacket(packets.front(), reason);
+     };
+     reject(good, 5, w, h, aux::FLAG_HAS_SPARSE_BG, "VGA5 missing mandatory mask flag");
+-    reject(good, 5, w, h, flags | 0x80, "VGA5 unknown flags");
++    reject(good, 5, w, h, flags | aux::FLAG_HAS_FRAME_EXT, "VGA5 frame-extension flag without a block");
+     reject(good, 5, w, h, flags | aux::FLAG_SPARSE_TRUNCATED, "VGA5 missing inner truncation flag");
+     reject(good, 4, w, h, flags, "VGA4 mask16 flag");
+     for (const unsigned mismatch : {4u,16u,32u}) {
+@@ -792,6 +792,133 @@ Bytes loadFixture(const std::filesystem::path& file) {
+     return data;
+ }
+ 
++// The VGA5.4 block closes the payload: jitter, source, reserved, then any
++// later fields, then its own length and version.
++void appendFrameExt(Bytes& wire, int16_t x, int16_t y, uint8_t source, uint8_t bytes = aux::frameExtBytes,
++                    uint8_t version = 1, uint8_t reserved = 0) {
++    wire[1] |= 0x40;
++    const size_t pos = wire.size();
++    wire.resize(pos + std::max<size_t>(bytes, 8), 0xee);
++    putBe(wire, pos, uint16_t(x));
++    putBe(wire, pos + 2, uint16_t(y));
++    wire[pos + 4] = source;
++    wire[pos + 5] = reserved;
++    wire[wire.size() - 2] = bytes;
++    wire[wire.size() - 1] = version;
++}
++
++void vga54Protocol() {
++    static_assert(aux::FLAG_HAS_FRAME_EXT == 0x80 && aux::frameExtBytes == 8 && aux::maxFrameExtBytes == 64 &&
++                  sizeof(aux::Entry) == 64 && aux::slotBytes == 345664);
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    constexpr uint16_t w = 16, h = 4;
++    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
++    constexpr uint8_t flags = base | aux::FLAG_HAS_FRAME_EXT;
++    const Bytes cells(w*h*6, 7);
++    const std::array<aux::SparseBgCell,2> sparse{{{0,-7,9,1234,0x8001},{w*h-1,9,-7,4321,0x0070}}};
++    const auto legacy = makeLayers(cells, w, h, nullptr, sparse, false, 5);
++    const auto extended = [&](int16_t x, int16_t y, uint8_t source, uint8_t bytes = aux::frameExtBytes,
++                              uint8_t version = 1, uint8_t reserved = 0) {
++        auto wire = legacy;
++        appendFrameExt(wire, x, y, source, bytes, version, reserved);
++        return wire;
++    };
++    uint32_t frame = 1;
++    uint64_t completed = 0;
++    const auto accept = [&](const Bytes& wire, uint8_t bits, uint8_t entryFlags) {
++        sender.send(makePackets(wire, frame, w, h, 5, 11, bits));
++        const auto s = received(*receiver, frame);
++        // The mailbox entry never sees the wire-only bit.
++        require(s.entry.flags == entryFlags && !(s.entry.flags & aux::FLAG_HAS_FRAME_EXT) && !s.entry.reserved,
++                "VGA5.4 entry keeps the pre-5.4 flag set");
++        ++completed;
++        return s;
++    };
++
++    // Both signs and the end of the Q14 range.
++    auto s = accept(extended(-4915, 16384, 2), flags, base);
++    require(s.jitter && s.jitter.source == 2 && s.jitter.x == -4915.f/16384.f && s.jitter.y == 1.f &&
++            receiver->stats().frameExt == 1, "VGA5.4 PSSR jitter");
++    verifyLayers(*receiver, frame, cells, nullptr, sparse);
++
++    // A frame without the block clears the reused slot.
++    frame += aux::slots;
++    s = accept(legacy, base, base);
++    require(!s.jitter && s.jitter.x == 0 && s.jitter.y == 0 && receiver->stats().frameExt == 1,
++            "VGA5.3 frame has no jitter");
++    verifyLayers(*receiver, frame, cells, nullptr, sparse);
++
++    // Behind a UI block, and on a frame with only the primary layer.
++    Bytes mask(aux::uiRawBytes);
++    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(i * 29 + 3);
++    auto ui = legacy;
++    appendUiMask(ui, mask, true);
++    appendFrameExt(ui, 5120, -16384, 1);
++    frame += aux::slots;
++    s = accept(ui, uint8_t(flags | aux::FLAG_HAS_UI_MASK), uint8_t(base | aux::FLAG_HAS_UI_MASK));
++    require(s.jitter.source == 1 && s.jitter.x == .3125f && s.jitter.y == -1.f && s.hasUiMask, "VGA5.4 fallback jitter after UI");
++    verifyLayers(*receiver, frame, cells, nullptr, sparse);
++    verifyUiMask(*receiver, s, mask);
++    auto primary = makeLayers(cells, w, h, nullptr, {}, true, 5);
++    appendFrameExt(primary, 0, 0, 1);
++    frame += aux::slots;
++    s = accept(primary, uint8_t(aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_FRAME_EXT), uint8_t(aux::FLAG_SPARSE_MASK16));
++    require(s.jitter && s.jitter.x == 0 && s.jitter.y == 0 && !s.sparseCount, "VGA5.4 zero jitter is still a jitter");
++
++    // A later version may add fields between the first six bytes and the trailer.
++    frame += aux::slots;
++    s = accept(extended(-1, 1, 2, 16, 2), flags, base);
++    require(s.jitter.source == 2 && s.jitter.x == -1.f/16384.f && s.jitter.y == 1.f/16384.f &&
++            receiver->stats().frameExt == 4, "VGA5.4 longer block keeps its first fields");
++    verifyLayers(*receiver, frame, cells, nullptr, sparse);
++
++    const auto reject = [&](const Bytes& wire, unsigned version, uint8_t bits, const char* reason) {
++        frame += aux::slots;
++        const auto packets = makePackets(wire, frame, w, h, version, 11, bits);
++        require(packets.size() == 1, "single-packet rejection fixture");
++        const auto before = receiver->stats();
++        sender.send(packets.front());
++        require(await([&] {
++            const auto after = receiver->stats();
++            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
++        }) && receiver->stats().completedFrames == completed, reason);
++    };
++    reject(extended(1, 1, 1, 8, 0), 5, flags, "VGA5.4 version zero");
++    reject(extended(1, 1, 1, 7), 5, flags, "VGA5.4 block shorter than its fixed fields");
++    reject(extended(1, 1, 1, 65), 5, flags, "VGA5.4 block above the size limit");
++    reject(extended(1, 1, 0), 5, flags, "VGA5.4 unknown jitter source 0");
++    reject(extended(1, 1, 3), 5, flags, "VGA5.4 unknown jitter source 3");
++    reject(extended(1, 1, 1, 8, 1, 1), 5, flags, "VGA5.4 reserved byte");
++    reject(extended(16385, 0, 1), 5, flags, "VGA5.4 jitter above one pixel");
++    reject(extended(0, -16385, 1), 5, flags, "VGA5.4 jitter below minus one pixel");
++    reject(legacy, 5, flags, "VGA5.4 flag without section bit or block");
++    auto bare = legacy;
++    bare[1] |= 0x40;
++    reject(bare, 5, flags, "VGA5.4 section bit without a block");
++    reject(extended(1, 1, 1), 5, base, "VGA5.4 block without the header flag");
++    auto silent = extended(1, 1, 1);
++    silent[1] &= uint8_t(~0x40);
++    reject(silent, 5, base, "VGA5 trailing bytes");
++    reject(silent, 5, flags, "VGA5.4 block without the section bit");
++    // The block may not swallow the layers in front of it.
++    auto tiny = makeLayers(cells, w, h, nullptr, {}, true, 5);
++    appendFrameExt(tiny, 1, 1, 1, 64);
++    tiny.resize(tiny.size() - 56);
++    tiny[tiny.size() - 2] = uint8_t(tiny.size() - 7);
++    tiny[tiny.size() - 1] = 1;
++    reject(tiny, 5, uint8_t(aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_FRAME_EXT), "VGA5.4 block overlapping the layer header");
++    for (unsigned version : {4u,3u}) {
++        auto old = makeLayers(cells, w, h, nullptr, {}, true, version);
++        appendFrameExt(old, 1, 1, 1);
++        reject(old, version, uint8_t(aux::FLAG_HAS_FRAME_EXT), "frame extension on a legacy version");
++    }
++    const auto stats = receiver->stats();
++    require(stats.completedFrames == completed && stats.frameExt == 4 && !stats.badCrc, "VGA5.4 counters");
++    std::cout << "PASS VGA5.4 frame extension accepted=" << completed << " frameExt=" << stats.frameExt
++              << " rejected=16 entryFlagsUnchanged=1\n";
++}
++
+ void ps5Fixture(const std::filesystem::path& dir, unsigned version) {
+     auto receiver = listen();
+     Sender sender(receiver->port());
+@@ -1090,6 +1217,7 @@ int wmain(int argc, wchar_t** argv) {
+         vga4Protocol();
+         vga5Protocol();
+         vga5Rejections();
++        vga54Protocol();
+         assemblyLimits();
+         seqlockStress();
+         registryOverlap();
+diff --git a/tests/integration/AuxVga3Fixture.h b/tests/integration/AuxVga3Fixture.h
+index 2aa952b..7867417 100644
+--- a/tests/integration/AuxVga3Fixture.h
++++ b/tests/integration/AuxVga3Fixture.h
+@@ -85,16 +85,34 @@ public:
+                             flags | pipeline::aux::FLAG_SPARSE_MASK16,cells,fp,sparse,ui,5);
+     }
+ 
++    // VGA5.4: the same frame with the per-frame extension. The jitter is the
++    // render-pixel sample offset in Q14, as the exporter sends it.
++    uint64_t publishVga54(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
++                          std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
++                          const UiMask* ui = nullptr) {
++        const FrameExt ext{jitterX,jitterY,1};
++        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
++                            flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
++                            cells,nullptr,sparse,ui,5,&ext);
++    }
++
++    struct FrameExt {
++        int16_t jitterX, jitterY;
++        uint8_t source;
++    };
++
+ private:
+     uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                           uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                           const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
+-                          unsigned version) {
++                          unsigned version, const FrameExt* ext = nullptr) {
+         if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
+         if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
+         if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
+         if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
+-        const auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags);
++        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags);
++        if (ext) appendFrameExt(wire, *ext);
+         const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
+         for (const auto& packet : packets) {
+             const int sent = sendto(socket_, reinterpret_cast<const char*>(packet.data()), int(packet.size()),
+@@ -179,6 +197,18 @@ public:
+         return wire;
+     }
+ 
++    // The eight-byte VGA5.4 block closes the payload and sets section bit 0x40.
++    static void appendFrameExt(Bytes& wire, const FrameExt& ext) {
++        wire[1] |= 0x40u;
++        const auto pos = wire.size();
++        wire.resize(pos + pipeline::aux::frameExtBytes);
++        putBe(wire, pos, uint16_t(ext.jitterX));
++        putBe(wire, pos + 2, uint16_t(ext.jitterY));
++        wire[pos + 4] = ext.source;
++        wire[pos + 6] = uint8_t(pipeline::aux::frameExtBytes);
++        wire[pos + 7] = 1;
++    }
++
+     static std::vector<Bytes> makePackets(std::span<const uint8_t> wire, uint16_t renderW,
+                                           uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                                           uint32_t stream, uint32_t frame, uint8_t flags,
+diff --git a/tests/integration/AuxVga5GpuTests.h b/tests/integration/AuxVga5GpuTests.h
+index 8f6833e..c86b257 100644
+--- a/tests/integration/AuxVga5GpuTests.h
++++ b/tests/integration/AuxVga5GpuTests.h
+@@ -31,12 +31,16 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+     std::vector<aux::SparseBgCell> sparse;
+     std::vector<uint8_t> mv, z;
+     unsigned stream = 200;
++    // VGA5.4 sends the same cells with a zero jitter. The scenes it reruns
++    // below state what the aligned shader does with them.
++    bool aligned = false;
+     const auto render = [&](unsigned width, unsigned height) {
+         ++stream;
+         (void)input.select({stream,1},w/2,h/2,true,1,nullptr,false);
+         TestCommands commands;
+         if (!current || !previous ||
+-            !wire.publishVga5(w/2,h/2,gw,gh,stream,2,0,cells,nullptr,sparse,nullptr) ||
++            !(aligned ? wire.publishVga54(w/2,h/2,gw,gh,stream,2,0,cells,sparse,0,0)
++                      : wire.publishVga5(w/2,h/2,gw,gh,stream,2,0,cells,nullptr,sparse,nullptr)) ||
+             !input.select({stream,2},w/2,h/2,false,0,nullptr,false).mvValid || !commands.begin(ctx) ||
+             input.record(commands.list.Get(),0,{current.Get(),previous.Get(),nullptr}) != aux::Mode::Hybrid ||
+             !commands.submit(ctx)) return false;
+@@ -74,6 +78,10 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+     check("aux-vga5: -2 px mask jitter cannot assign moving background to visible skin",verify(-2,wall,true));
+     check("aux-vga5: +2 px mask jitter cannot assign stationary skin to visible wall",verify(2,wall,true));
+     check("aux-vga5: sky without a sparse entry refines the dilated 8px silhouette",verify(0,sky,false));
++    // The exporter never splits a sky cell, so a known lattice certifies nothing here.
++    aligned = true;
++    check("aux-vga54: sky silhouette is still refined by colour on an aligned stream",verify(0,sky,false));
++    aligned = false;
+ 
+     // The previous appearance differs by >0.06 on both layers. A tan
+     // rotating heel and the ground differ by only 14/255 in weighted RGB.
+@@ -112,7 +120,7 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+     current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+     std::fill(pixels.begin(),pixels.end(),0xff626262u);
+     previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+-    const bool ran = render(runStride,lastY);
++    bool ran = render(runStride,lastY);
+     const auto band = [&](unsigned x0, unsigned width, AuxCell layer) {
+         if (!ran) return false;
+         unsigned wrong = 0;
+@@ -130,6 +138,20 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+           band(162,6,ground) && band(228,4,ground) && band(291,5,ground));
+     check("aux-run: fast-orbit disocclusion restores the exact sparse-only wall pair",band(354,6,orbit));
+     check("aux-run: repeating wall texture cannot extend a stationary pole",band(418,6,orbit));
++    // The same frame as VGA5.4 with zero jitter. A mask half a texel short of
++    // the colour edge is inside the band a known lattice still votes on. A
++    // mask a full texel short contradicts the stated lattice: the half texel
++    // next to the edge is voted, the certified half follows the hardware.
++    aligned = true;
++    ran = render(runStride,lastY);
++    check("aux-vga54: aligned stream keeps the foot, the heel and a mask half a texel short",
++          band(96,8,foot) && band(160,2,foot) && band(288,3,foot) && band(224,3,foot));
++    check("aux-vga54: a mask one texel short is trusted only in its certified half texel",band(227,1,ground));
++    check("aux-vga54: aligned stream leaves exposed pavement on the ground",
++          band(162,6,ground) && band(228,4,ground) && band(291,5,ground));
++    check("aux-vga54: aligned stream restores the disoccluded wall and stops at the pole",
++          band(354,6,orbit) && band(418,6,orbit));
++    aligned = false;
+ 
+     // A moving diagonal shadow crosses a perspective ramp. At the bottom,
+     // the vertical warp reaches row 2084 and the horizontal ramp continues.
+@@ -184,8 +206,185 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
+     check("aux-run: fast 1.5px step never blends across depth",discrete(148));
+ }
+ 
++// VGA5.4: the stream states the sub-pixel offset of its render texels. The
++// cells below are what the exporter sends for a known silhouette and jitter.
++void testAuxVga54At4K(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned w = 3840, h = 2160, gw = 480, gh = 270, stride = 256, rows = 160;
++    constexpr AuxCell nearLayer{0,0,24576}, farLayer{16*16,0,8192};
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
++    testing::AuxVga3Fixture wire;
++    aux::Input input;
++    const bool ready = wire && mode.set(L"hybrid") && sparseSetting.set(nullptr) &&
++                       input.initialize(ctx.device(),w,h);
++    check("aux-vga54: 4K alignment fixture initialized",ready);
++    if (!ready) return;
++
++    std::vector<uint32_t> pixels(w*h,v5Concrete);
++    auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    auto previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    std::vector<AuxCell> cells(gw*gh);
++    std::vector<aux::SparseBgCell> sparse;
++    std::vector<uint8_t> mv, z;
++    unsigned stream = 400;
++    // jitter is the Q14 pair of a VGA5.4 frame, or null for a VGA5.3 frame.
++    const auto render = [&](unsigned renderW, unsigned renderH, const int16_t* jitter, uint32_t flags = 0) {
++        ++stream;
++        (void)input.select({stream,1},renderW,renderH,true,1,nullptr,false);
++        TestCommands commands;
++        const auto rw = uint16_t(renderW), rh = uint16_t(renderH);
++        if (!current || !previous ||
++            !(jitter ? wire.publishVga54(rw,rh,gw,gh,stream,2,flags,cells,sparse,jitter[0],jitter[1])
++                     : wire.publishVga5(rw,rh,gw,gh,stream,2,flags,cells,nullptr,sparse,nullptr)) ||
++            !input.select({stream,2},renderW,renderH,false,0,nullptr,false).mvValid || !commands.begin(ctx) ||
++            input.record(commands.list.Get(),0,{current.Get(),previous.Get(),nullptr}) != aux::Mode::Hybrid ||
++            !commands.submit(ctx)) return false;
++        input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++        constexpr auto state = D3D12_RESOURCE_STATE_COMMON;
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,stride,rows,mv,state) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,stride,rows,z,state);
++    };
++    const auto depthFor = [](float raw) { return std::min(1.f,(1000.f/999.9f)*(1.f-2.f*raw/65535.f)); };
++    const auto paired = [&](unsigned i, AuxCell layer, unsigned renderW) {
++        const float scale = float(w)/(16.f*float(renderW));
++        return std::abs(halfMotion(mv,i)-layer.mx*scale) < .02f && std::abs(halfMotion(mv,i,1)-layer.my*scale) < .02f &&
++               std::abs(depthPixel(z,i)-depthFor(layer.z)) < 1e-6f;
++    };
++
++    // The exporter's cells for a vertical silhouette at render coordinate
++    // edge: the near layer lies left of it and texel t samples t + 0.5 + shift.
++    const auto silhouette = [&](unsigned renderW, float edge, float shift) {
++        const auto isNear = [&](unsigned texel) { return float(texel)+.5f+shift < edge; };
++        std::vector<uint16_t> bits(gw);
++        std::vector<uint8_t> layers(gw);
++        for (unsigned gx = 0; gx < gw; ++gx) {
++            const unsigned x0 = gx*renderW/gw, x1 = std::max(x0+1,(gx+1)*renderW/gw);
++            for (unsigned texel = x0; texel < x1; ++texel) layers[gx] |= isNear(texel) ? 1u : 2u;
++            // Mask sample k reads texel floor((k + 0.5) * render / (4 * grid)).
++            for (unsigned bx = 0; bx < 4; ++bx)
++                if (isNear((2*(4*gx+bx)+1)*renderW/(8*gw))) bits[gx] |= uint16_t(0x1111u << bx);
++        }
++        sparse.clear();
++        for (unsigned gy = 0; gy < gh; ++gy) {
++            for (unsigned gx = 0; gx < gw; ++gx) {
++                cells[gy*gw+gx] = (layers[gx] & 1u) ? nearLayer : farLayer;
++                if (layers[gx] == 3u) sparse.push_back({gy*gw+gx,farLayer.mx,farLayer.my,farLayer.z,bits[gx]});
++            }
++        }
++    };
++    // Count the pixels of x0..x1 whose pair is not the layer their centre lies on.
++    const auto wrongPixels = [&](unsigned renderW, float edge, unsigned x0, unsigned x1, unsigned* column = nullptr) {
++        unsigned wrong = 0;
++        for (unsigned y = 0; y < rows; ++y) {
++            for (unsigned x = x0; x < x1; ++x) {
++                const bool nearPixel = (float(x)+.5f)*float(renderW)/float(w) < edge;
++                if (!paired(y*stride+x,nearPixel ? nearLayer : farLayer,renderW)) {
++                    ++wrong;
++                    if (column) *column = x;
++                }
++            }
++        }
++        return wrong;
++    };
++
++    // Uniform colour leaves the decision to the hardware layers alone. The
++    // silhouette sits at texel centre 82.5, working x = 165.
++    bool alignedExact = true, legacyOff = true, signMatters = true;
++    unsigned legacyColumn[2]{};
++    for (unsigned pass = 0; pass < 2; ++pass) {
++        const int16_t jitter[2] = {int16_t(pass ? -4915 : 4915), int16_t(pass ? 3277 : -3277)};
++        const int16_t negated[2] = {int16_t(-jitter[0]), int16_t(-jitter[1])};
++        silhouette(w/2,82.5f,float(jitter[0])/16384.f);
++        const bool ranAligned = render(w/2,h/2,jitter);
++        const unsigned alignedWrong = ranAligned ? wrongPixels(w/2,82.5f,128,200) : ~0u;
++        const bool ranLegacy = render(w/2,h/2,nullptr);
++        const unsigned legacyWrong = ranLegacy ? wrongPixels(w/2,82.5f,128,200,&legacyColumn[pass]) : ~0u;
++        const bool ranNegated = render(w/2,h/2,negated);
++        const unsigned negatedWrong = ranNegated ? wrongPixels(w/2,82.5f,128,200) : 0u;
++        std::printf("aux-vga54: jitterX=%+.4f mask=%04x alignedWrong=%u legacyWrong=%u legacyColumn=%u negatedWrong=%u\n",
++                    jitter[0]/16384.,sparse.empty() ? 0 : sparse.front().mask,alignedWrong,legacyWrong,
++                    legacyColumn[pass],negatedWrong);
++        alignedExact = alignedExact && alignedWrong == 0;
++        legacyOff = legacyOff && legacyWrong == rows;
++        signMatters = signMatters && negatedWrong >= rows;
++    }
++    check("aux-vga54: matching jitter places every pixel on its hardware layer",alignedExact);
++    check("aux-vga54: without the jitter one column is wrong and it moves with the jitter sign",
++          legacyOff && legacyColumn[0] == 164 && legacyColumn[1] == 165);
++    check("aux-vga54: a negated jitter is worse than none",signMatters);
++
++    // At 1984 wide the exporter's mask samples skip one texel in 31. The
++    // silhouette at 76.0 lies between samples 75.5 and 76.5, working x = 147.1.
++    constexpr int16_t still[2] = {0,0};
++    silhouette(1984,76.f,0.f);
++    const bool lattice = render(1984,1116,still) && wrongPixels(1984,76.f,112,184) == 0;
++    unsigned nominalColumn = 0;
++    const bool nominal = render(1984,1116,nullptr) && wrongPixels(1984,76.f,112,184,&nominalColumn) == rows;
++    std::printf("aux-vga54: 1984 lattice aligned=%d nominalColumn=%u\n",lattice,nominalColumn);
++    check("aux-vga54: 1984x1116 uses the exporter's own sample lattice",lattice);
++    check("aux-vga54: the nominal quarter-cell grid is one column off at 1984x1116",nominal && nominalColumn == 147);
++
++    // A truncated map can hide a mixed cell: nothing is certified and a zero
++    // jitter leaves every pixel as VGA5.3 computes it.
++    silhouette(w/2,82.5f,0.f);
++    std::vector<uint8_t> mvLegacy, zLegacy;
++    bool truncatedSame = render(w/2,h/2,nullptr,aux::FLAG_SPARSE_TRUNCATED);
++    mvLegacy = mv;
++    zLegacy = z;
++    truncatedSame = truncatedSame && render(w/2,h/2,still,aux::FLAG_SPARSE_TRUNCATED) && mv == mvLegacy && z == zLegacy;
++    check("aux-vga54: truncated map with zero jitter equals VGA5.3 bit for bit",truncatedSame);
++
++    // A limb over ground of almost the same colour. Its own +70 px warp lands
++    // on a dark band; the ground's -75 px warp lands on ground and passes the
++    // visibility test, which removed the limb from the vote in VGA5.3.
++    constexpr AuxCell limb{0,70*8,24576}, ground{0,-75*8,8192}, contact{0,-75*8,24576};
++    // Rows where both the +70 px and the -75 px warp stay inside the frame.
++    constexpr unsigned firstY = 96, lastY = 160;
++    const auto limbScene = [&](uint32_t limbColor, AuxCell floor) {
++        constexpr uint32_t pavement = 0xff8f8f91u;
++        sparse.clear();
++        std::fill(cells.begin(),cells.end(),floor);
++        for (unsigned gy = 0; gy < gh; ++gy) cells[gy*gw+12] = limb;
++        std::fill(pixels.begin(),pixels.end(),pavement);
++        for (unsigned y = 0; y < h; ++y) std::fill_n(pixels.begin()+y*w+96,8,limbColor);
++        current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++        std::fill(pixels.begin(),pixels.end(),pavement);
++        for (unsigned y = firstY+60; y < lastY+80; ++y) std::fill_n(pixels.begin()+y*w,w,v5Shadow);
++        previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    };
++    const auto limbPixels = [&](unsigned x0, unsigned x1) {
++        unsigned kept = 0;
++        for (unsigned y = firstY; y < lastY; ++y)
++            for (unsigned x = x0; x < x1; ++x) kept += paired(y*stride+x,limb,w/2);
++        return kept;
++    };
++    constexpr unsigned interior = 6*(lastY-firstY);
++    bool certifiedLimb = true, legacyLost = true;
++    // 9 and 12 of 255 on every channel: weighted RGB distance 0.035 and 0.047.
++    for (const uint32_t limbColor : {0xff98989au,0xff9b9b9du}) {
++        limbScene(limbColor,ground);
++        const unsigned alignedKept = render(w/2,h/2,still) ? limbPixels(97,103) : 0u;
++        const unsigned legacyKept = render(w/2,h/2,nullptr) ? limbPixels(97,103) : interior;
++        std::printf("aux-vga54: limb colour=%06x alignedKept=%u/%u legacyKept=%u/%u\n",
++                    limbColor & 0xffffffu,alignedKept,interior,legacyKept,interior);
++        certifiedLimb = certifiedLimb && alignedKept == interior;
++        legacyLost = legacyLost && legacyKept == 0;
++    }
++    check("aux-vga54: limb interior keeps its hardware vector at 0.035 and 0.047 from the ground",certifiedLimb);
++    check("aux-vga54: the same frames without jitter give the limb interior to the ground",legacyLost);
++
++    // Ground at the limb's own depth: the exporter cannot split such a cell,
++    // so a plain cell may be mixed and the decision stays with the vote.
++    limbScene(0xff98989au,contact);
++    bool contactSame = render(w/2,h/2,nullptr);
++    mvLegacy = mv;
++    zLegacy = z;
++    contactSame = contactSame && render(w/2,h/2,still) && mv == mvLegacy && z == zLegacy;
++    check("aux-vga54: a contact neighbourhood is not certified and equals VGA5.3 bit for bit",contactSame);
++}
++
+ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     testAuxVga5At4K(ctx);
++    testAuxVga54At4K(ctx);
+     // At this work extent each 640x360 mask bit covers one pixel. The
+     // 480x270 grid also exercises fractional sub-cell coordinates.
+     // Multiples of 31 in render Q4 give exactly representable half motion.
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 1d5c132..9bd5c48 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1536,12 +1536,15 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
+ } // namespace
+ 
+ int wmain(int argc, wchar_t** argv) {
+-    const bool orbitV5 = argc == 2 && std::wstring_view(argv[1]) == L"--aux-orbit-vga5";
+-    const bool orbit = orbitV5 || (argc == 2 && std::wstring_view(argv[1]) == L"--aux-orbit");
++    const std::wstring_view option = argc == 2 ? argv[1] : L"";
++    const bool orbitAligned = option == L"--aux-orbit-vga54" || option == L"--aux-orbit-live54";
++    const bool orbitLive = option == L"--aux-orbit-live" || option == L"--aux-orbit-live54";
++    const bool orbitV5 = option == L"--aux-orbit-vga5" || orbitAligned || orbitLive;
++    const bool orbit = orbitV5 || option == L"--aux-orbit";
+     if (argc != 1 && !orbit) {
+         aux::SyncReplayStats replay;
+         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
+-            std::fputs("Expected --replay <valid paired dump>, --aux-orbit or --aux-orbit-vga5\n",stderr);
++            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54]\n",stderr);
+             return 2;
+         }
+         const auto& s = replay.sync;
+@@ -1570,7 +1573,7 @@ int wmain(int argc, wchar_t** argv) {
+     }
+ 
+     if (orbit) {
+-        const bool ok = benchmarkAuxOrbit(ctx,orbitV5);
++        const bool ok = benchmarkAuxOrbit(ctx,orbitV5,orbitLive,orbitAligned);
+         ctx.shutdown();
+         return ok ? 0 : 1;
+     }
+-- 
+2.55.0.windows.5
+

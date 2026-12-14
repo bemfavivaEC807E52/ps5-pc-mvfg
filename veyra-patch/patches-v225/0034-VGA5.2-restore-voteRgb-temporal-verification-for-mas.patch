@@ -1,0 +1,416 @@
+From e604ceead75f45c72d65abca25f84d0a4372921a Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:13:26 +0800
+Subject: [PATCH 34/36] VGA5.2: restore voteRgb temporal verification for
+ mask16 and re-enable AuxClean cleanRing
+
+---
+ src/pipeline/AuxFuse.h              | 113 ++++++++++++++---------
+ tests/integration/AuxVga5GpuTests.h | 138 ++++++++++++++++++++++++----
+ 2 files changed, 191 insertions(+), 60 deletions(-)
+
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index b960f94..4682f02 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -143,6 +143,15 @@ float selfWarp5(int2 gridCell, float2 mv) {
+     return cost;
+ }
+ 
++// The reference cross stays inside the half-open sub-cell containing p + 0.5.
++float subcellColorCost(float3 color, int2 index, float2 size) {
++    const float2 origin = index * size;
++    const int2 lastPixel = int2(workW, workH) - 1;
++    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
++    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
++    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
++}
++
+ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+     // Use the matching background quadrant as the current-frame colour reference.
+     const uint background = ~mask & 15u;
+@@ -152,13 +161,32 @@ float sparseColorCost(float3 color, int2 gridCell, uint quadrant, uint mask) {
+         quadrant = background & (1u << horizontal) ? horizontal :
+             (background & (1u << vertical) ? vertical : quadrant ^ 3u);
+     }
+-    // A pixel belongs to the half-open quadrant containing its centre (p + 0.5).
+     const float2 size = float2(workW, workH) / (2.0 * float2(gridW, gridH));
+-    const float2 origin = (2 * gridCell + int2(quadrant & 1u, quadrant >> 1u)) * size;
+-    const int2 lastPixel = int2(workW, workH) - 1;
+-    const int2 first = clamp(int2(ceil(origin - 0.5)), int2(0, 0), lastPixel);
+-    const int2 last = clamp(int2(ceil(origin + size - 0.5)) - 1, first, lastPixel);
+-    return crossColorCost(color, int2(origin + 0.5 * size), first, last);
++    return subcellColorCost(color, 2 * gridCell + int2(quadrant & 1u, quadrant >> 1u), size);
++}
++
++float sparseColorCost16(float3 color, int2 gridCell, uint2 sub, uint mask) {
++    uint background = ~mask & 0xffffu;
++    int2 reference = int2(sub);
++    // A jittered foreground bit can still pass the background warp. Find
++    // its closest background reference in this cell before sampling RGB.
++    [branch] if (mask & (1u << (sub.y * 4u + sub.x))) {
++        int best = 19; // maximum squared distance on a 4x4 grid is 18
++        [loop] while (background) {
++            const uint bit = firstbitlow(background);
++            const int2 pos = int2(bit & 3u, bit >> 2u);
++            const int2 delta = pos - int2(sub);
++            const int dist = delta.x * delta.x + delta.y * delta.y;
++            if (dist < best) {
++                best = dist;
++                reference = pos;
++                if (dist == 1) break;
++            }
++            background &= background - 1u;
++        }
++    }
++    const float2 size = float2(workW, workH) / (4.0 * float2(gridW, gridH));
++    return subcellColorCost(color, 4 * gridCell + reference, size);
+ }
+ 
+ float3 cameraMotionAt(int2 p, float reversedZ) {
+@@ -206,31 +234,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
+     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
+     const bool mask16Mode = (sparseMaskMode & 1u) != 0u;
+-    const bool sparseTruncated = (sparseMaskMode & 2u) != 0u;
+-    float3 sparse = 0;
+-    uint mask = 0;
+-    [branch] if (haveSparse) {
+-        const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
+-        const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
+-        sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
+-                        (words.y & 65535u) / 65535.0);
+-        mask = words.y >> 16u;
+-    }
+-    // VGA5 supplies the actual foreground bit even when both layers have
+-    // identical RGB. A pure depth edge already uses cell(center) in geometric.
+-    [branch] if (mask16Mode && haveSparse) {
+-        const float2 cellFrac = (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH) - float2(center);
+-        const uint2 sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
+-        const bool isFg = ((mask >> (sub.y * 4u + sub.x)) & 1u) != 0u;
+-        selected = isFg ? cell(center) : sparse;
+-    }
+-    // Missing entries only imply a pure depth edge within the exporter's
+-    // sparse thresholds. Its motion threshold is in render pixels.
+-    const float2 spreadRender = spread.xy * (float2(renderW, renderH) / float2(workW, workH));
+-    const bool v5SparseCovered = spread.z > max(0.0005, 0.08 * high.z) &&
+-                                 dot(spreadRender, spreadRender) > 2.25;
+-    const bool needsVote = mask16Mode ? !haveSparse && !interior && (!v5SparseCovered || sparseTruncated)
+-                                     : !interior || haveSparse;
++    // The render mask can jitter relative to HDMI, and a sky edge may
++    // have no sparse entry. Verify both against the displayed colours.
++    const bool needsVote = !interior || haveSparse;
+     bool selectedSparse = false;
+     [branch] if (needsVote && hasColor != 0) {
+         float3 colors[9];
+@@ -275,11 +281,26 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         float cameraT = haveCamera ? voteRgb(p, camera.xy, colors) : 1.0;
+         bestT = min(bestT, cameraT);
+ 
++        float3 sparse = 0;
+         float sparseT = 1.0;
+-        uint quadrant = 0;
++        uint quadrant = 0, mask = 0;
++        uint2 sub = 0;
++        bool foregroundSubcell = false;
+         [branch] if (haveSparse) {
+-            const bool2 bottomRight = frac(g + 0.5) >= 0.5;
+-            quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
++            const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
++            const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
++            sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
++                            (words.y & 65535u) / 65535.0);
++            mask = words.y >> 16u;
++            if (mask16Mode) {
++                const float2 cellFrac = (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH) - float2(center);
++                sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
++                foregroundSubcell = ((mask >> (sub.y * 4u + sub.x)) & 1u) != 0u;
++            } else {
++                const bool2 bottomRight = frac(g + 0.5) >= 0.5;
++                quadrant = uint(bottomRight.x) | (uint(bottomRight.y) << 1u);
++                foregroundSubcell = (mask & (1u << quadrant)) != 0u;
++            }
+             sparseT = voteRgb(p, sparse.xy, colors);
+             bestT = min(bestT, sparseT);
+         }
+@@ -290,7 +311,6 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         bool visible = bestT < 0.05;
+         float bestScore = 2.0;
+         float bestTemporalScore = 2.0;
+-        const bool foregroundQuadrant = haveSparse && ((mask & (1u << quadrant)) != 0u);
+         int selectedIndex = 4;
+         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
+             float tCost = temporal[candidate];
+@@ -310,7 +330,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+                 // A dilated near sample can sit on background RGB. Floor that
+                 // false match once, without stacking a second motion penalty.
+                 if (contaminated) sCost = max(sCost, 0.12);
+-                else if (highMotionJump && !foregroundQuadrant) nearPrior = 0.045;
++                else if (highMotionJump && !foregroundSubcell) nearPrior = 0.045;
+             }
+             float score = bilateralScore(visible, sCost, tCost, dist) + nearPrior;
+             float temporalScore = tCost + 0.015 * dist;
+@@ -335,11 +355,19 @@ void main(uint3 thread : SV_DispatchThreadID) {
+             }
+         }
+         if (haveSparse && (!visible || sparseT <= bestT + 0.025)) {
+-            // The mask breaks weak ties around a rim. Colour and temporal
+-            // agreement remain stronger evidence than the coarse quadrants.
+-            const float prior = mask & (1u << quadrant) ? 0.045 : -0.015;
+-            const float score = bilateralScore(visible, sparseColorCost(localColor, center, quadrant, mask),
+-                sparseT, 0.0) + prior;
++            // Break visible ties only inside the temporal band. Trust the
++            // depth mask more when neither layer has a reliable warp.
++            float sCost, prior;
++            [branch] if (mask16Mode) {
++                [branch] if (mask == 0xffffu) sCost = spatialColorCost(localColor, farCell);
++                else sCost = sparseColorCost16(localColor, center, sub, mask);
++                prior = visible ? (foregroundSubcell ? 0.045 : -0.025)
++                                : (foregroundSubcell ? 0.060 : -0.045);
++            } else {
++                sCost = sparseColorCost(localColor, center, quadrant, mask);
++                prior = foregroundSubcell ? 0.045 : -0.015;
++            }
++            const float score = bilateralScore(visible, sCost, sparseT, 0.0) + prior;
+             selectedSparse = score < bestScore || (score == bestScore && sparseT < bestTemporalScore);
+             if (selectedSparse) selected = sparse;
+         }
+@@ -521,8 +549,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
+     [branch] if (!locked) {
+         bool checkRing;
+         cleanPair(thread.xy, result, checkRing);
+-        [branch] if ((sparseMaskMode & 1u) == 0u && checkRing && !all(result == 0.0))
+-            cleanRing(thread.xy, result);
++        [branch] if (checkRing && !all(result == 0.0)) cleanRing(thread.xy, result);
+     }
+     motion[thread.xy] = result.xy;
+     depth[thread.xy] = result.z;
+diff --git a/tests/integration/AuxVga5GpuTests.h b/tests/integration/AuxVga5GpuTests.h
+index e2037ef..5d3b36b 100644
+--- a/tests/integration/AuxVga5GpuTests.h
++++ b/tests/integration/AuxVga5GpuTests.h
+@@ -1,13 +1,85 @@
+ #pragma once
+ 
++constexpr uint32_t v5Skin = 0xff486accu, v5Concrete = 0xffabababu, v5Shadow = 0xff151515u;
++
++void testAuxVga5Jitter(gfx::D3D12DeviceContext& ctx) {
++    // A stationary foreground ends at x=164, halfway through cell 20.
++    // Each mask column covers two HDMI pixels. The wall moves +32 px.
++    constexpr unsigned w = 3840, h = 2160, gw = 480, gh = 270;
++    constexpr unsigned edge = 164, stride = 176, rows = 128;
++    constexpr AuxCell nearCell{0,0,24576}, wall{16*16,0,8192}, sky{16*16,0,0};
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
++    testing::AuxVga3Fixture wire;
++    aux::Input input;
++    const bool ready = wire && mode.set(L"hybrid") && sparseSetting.set(nullptr) &&
++                       input.initialize(ctx.device(),w,h);
++    check("aux-vga5: 4K jitter fixture initialized",ready);
++    if (!ready) return;
++
++    std::vector<uint32_t> pixels(w*h,v5Concrete);
++    for (unsigned y = 0; y < h; ++y) std::fill_n(pixels.begin()+y*w,edge,v5Skin);
++    auto current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    // The previous wall contains a dark stripe and a skin-coloured lip.
++    // At the rim the correct 9-tap warp matches exactly on each side.
++    // The wrong warp always hits the stripe, even at x=163 and x=164.
++    for (unsigned y = 0; y < h; ++y) {
++        std::fill_n(pixels.begin()+y*w+edge+2,28,v5Shadow);
++        std::fill_n(pixels.begin()+y*w+edge+30,2,v5Skin);
++    }
++    auto previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    std::vector<AuxCell> cells(gw*gh);
++    std::vector<aux::SparseBgCell> sparse;
++    std::vector<uint8_t> mv, z;
++    unsigned stream = 200;
++    const auto verify = [&](int shift, AuxCell farCell, bool mixed) {
++        ++stream;
++        sparse.clear();
++        const auto mask = uint16_t(0x1111u * ((1u << (2+shift/2))-1u));
++        for (unsigned y = 0; y < gh; ++y) {
++            std::fill_n(cells.begin()+y*gw,21,nearCell);
++            std::fill_n(cells.begin()+y*gw+21,gw-21,farCell);
++            if (mixed) sparse.push_back({y*gw+20,farCell.mx,farCell.my,farCell.z,mask});
++        }
++        (void)input.select({stream,1},w/2,h/2,true,1,nullptr,false);
++        TestCommands commands;
++        if (!current || !previous ||
++            !wire.publishVga5(w/2,h/2,gw,gh,stream,2,0,cells,nullptr,sparse,nullptr) ||
++            !input.select({stream,2},w/2,h/2,false,0,nullptr,false).mvValid || !commands.begin(ctx) ||
++            input.record(commands.list.Get(),0,{current.Get(),previous.Get(),nullptr}) != aux::Mode::Hybrid ||
++            !commands.submit(ctx)) return false;
++        input.submitted(0,ctx.fence(),ctx.fenceCompletedValue());
++        constexpr auto state = D3D12_RESOURCE_STATE_COMMON;
++        if (!readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,stride,rows,mv,state) ||
++            !readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,stride,rows,z,state)) return false;
++        unsigned wrongFg = 0, wrongBg = 0;
++        for (unsigned y = 0; y < rows; ++y) {
++            for (unsigned x = edge-8; x < edge+8; ++x) {
++                const unsigned i = y*stride+x;
++                const auto layer = x < edge ? nearCell : farCell;
++                const float expectedZ = std::min(1.f,(1000.f/999.9f)*(1.f-2.f*layer.z/65535.f));
++                if (halfMotion(mv,i) != layer.mx/8.f || halfMotion(mv,i,1) != 0.f ||
++                    !(std::abs(depthPixel(z,i)-expectedZ) < 1e-6f)) ++(x < edge ? wrongFg : wrongBg);
++            }
++        }
++        std::printf("aux-vga5: 4K %s shift=%+d px mask=%04x wrongFg=%u wrongBg=%u total=%u\n",
++                    mixed ? "jitter" : "sky",shift,mixed ? mask : 0,wrongFg,wrongBg,16*rows);
++        return !wrongFg && !wrongBg;
++    };
++    check("aux-vga5: -2 px mask jitter cannot assign moving background to visible skin",verify(-2,wall,true));
++    check("aux-vga5: +2 px mask jitter cannot assign stationary skin to visible wall",verify(2,wall,true));
++    check("aux-vga5: sky without a sparse entry refines the dilated 8px silhouette",verify(0,sky,false));
++}
++
+ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
++    testAuxVga5Jitter(ctx);
+     // At this work extent each 640x360 mask bit covers one pixel. The
+     // 480x270 grid also exercises fractional sub-cell coordinates.
+     // Multiples of 31 in render Q4 give exactly representable half motion.
+     constexpr uint16_t rw = 1984, rh = 1116, gw = 640, gh = 360, w = 2560, h = 1440;
+     constexpr uint16_t liveW = 480, liveH = 270;
+     constexpr unsigned stride = 352, rows = 128;
+-    constexpr AuxCell person{0,0,24576}, wall{124,-62,8192}, car{-62,31,16384}, road{0,0,4096};
++    // Positive Y keeps both warps in view along the top of the readback.
++    constexpr AuxCell person{0,0,24576}, wall{124,62,8192}, car{-62,31,16384}, road{0,0,4096};
+     testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG"),
+                            uiSetting(L"VEYRA_AUX_UI_MASK");
+     testing::AuxVga3Fixture wire;
+@@ -67,7 +139,13 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     for (unsigned gy = 0; gy < gh; ++gy) {
+         const unsigned row = gy*gw;
+         std::fill_n(cells.begin()+row+40,11,person);
+-        for (unsigned gx : {40u,50u}) {
++        for (unsigned gx : {40u,45u,50u}) {
++            if (gx == 45) {
++                // A narrow gap surrounded by near cells. Only the sparse
++                // layer can supply the wall vector and depth in this column.
++                sparse.push_back({row+gx,wall.mx,wall.my,wall.z,0x3333});
++                continue;
++            }
+             unsigned mask = 0;
+             for (unsigned bit = 0; bit < 16; ++bit)
+                 if (onPerson(4*gx+bit%4,4*gy+bit/4)) mask |= 1u << bit;
+@@ -81,6 +159,8 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+         cells[row+64] = person;
+         cells[row+65] = car;
+         cells[row+66] = road;
++        cells[row+68] = person;
++        sparse.push_back({row+68,wall.mx,wall.my,wall.z,0x2222}); // continuous 1px line
+         cells[row+74] = road;
+         cells[row+75] = {5,0,road.z};
+     }
+@@ -91,9 +171,16 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+                 for (unsigned x = x0; x < x0+4; ++x) correct += paired(x,y,onPerson(x,y) ? person : wall);
+         return correct;
+     };
++    const auto sparseGap = [&] {
++        for (unsigned y = 0; y < rows; ++y)
++            for (unsigned x = 180; x < 184; ++x)
++                if (!paired(x,y,x < 182 ? person : wall)) return false;
++        return true;
++    };
+     const bool first = render(input,gw,0,true);
+     const unsigned sameColor = first ? silhouette() : 0;
+     check("aux-vga5: identical RGB preserves both 4x4 hardware silhouettes",sameColor == 8*rows);
++    check("aux-vga5: visible same-colour tie selects the sparse-only gap",first && sparseGap());
+     constexpr unsigned fgUi = 24*stride+185, nrUi = 12*(stride/2)+92;
+     check("aux-vga5: native UI locks foreground and reversed-depth NR",
+           first && depthPixel(z,fgUi) == 0.f && depthPixel(nrZ,nrUi) == 1.f && paired(188,24,person));
+@@ -110,10 +197,25 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     bool clean = first;
+     for (unsigned y = 0; y < 4 && clean; ++y)
+         for (unsigned x = 0; x < 4; ++x)
+-            clean &= paired(240+x,64+y,(x == 1 || x == 2) && (y == 1 || y == 2) ? person : wall) &&
+-                     paired(248+x,64+y,wall);
+-    check("aux-vga5: 3x3 removes a dot and leaves a 2x2 depth patch intact",clean);
++            clean &= paired(240+x,64+y,wall) && paired(248+x,64+y,wall);
++    check("aux-vga5: cleanRing erases the complete 2x2 speck and cleanPair erases the dot",clean);
++    bool line = first;
++    for (unsigned y = 0; y < rows && line; ++y)
++        line &= paired(272,y,wall) && paired(273,y,person) && paired(274,y,wall);
++    check("aux-vga5: cleanup preserves the 1px line and native HUD",line && depthPixel(z,fgUi) == 0.f &&
++          halfMotion(mv,fgUi) == 0.f && halfMotion(mv,fgUi,1) == 0.f);
+ 
++    // All temporal warps fail. Give the revealed layers distinct current
++    // colours so the spatial vote sees the actual rim and the car's extent.
++    const auto sameRgb = current;
++    std::fill(pixels.begin(),pixels.end(),v5Concrete);
++    for (unsigned y = 0; y < h; ++y) {
++        for (unsigned x = 160; x < 204; ++x)
++            if (onPerson(x,y)) pixels[y*w+x] = v5Skin;
++        std::fill_n(pixels.begin()+y*w+256,4,v5Skin);
++        std::fill_n(pixels.begin()+y*w+260,4,v5Shadow);
++    }
++    current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+     std::fill(pixels.begin(),pixels.end(),0xff000000u);
+     previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+     const bool reveal = render(input,gw,0);
+@@ -126,7 +228,9 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     std::printf("aux-vga5: same RGB=%u/%u disoccluded=%u/%u three layers=%u/%u\n",
+                 sameColor,8*rows,disoccluded,8*rows,layers,12*rows);
+     check("aux-vga5: both warps fail but zero bits retain the exact far pair",disoccluded == 8*rows);
++    check("aux-vga5: disoccluded sparse-only gap selects the wall on zero bits",reveal && sparseGap());
+     check("aux-vga5: adjacent character, moving car and static road remain discrete",layers == 12*rows);
++    current = previous = sameRgb;
+ 
+     sparse.clear();
+     const auto clampBoundary = [&](uint16_t columns, unsigned limit) {
+@@ -142,11 +246,11 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     check("aux-vga5: 640x360 accepts 31 clamped cells and rejects 32",clampBoundary(gw,32));
+     check("aux-vga5: 480x270 accepts 17 clamped cells and rejects 18",clampBoundary(liveW,18));
+ 
+-    // A checkerboard of 2x2 sub-cell blocks survives 3x3 cleanup. Derive
+-    // the expected layer directly on the 1920x1080 mask lattice using integers.
++    // Continue the checkerboard past the readback edges so the radius-2
++    // cleanup sees its diagonal support even at the outermost test pixels.
+     cells.assign(liveW*liveH,wall);
+-    for (unsigned y = 0; y < 24; ++y) {
+-        for (unsigned x = 24; x < 39; ++x) {
++    for (unsigned y = 0; y < 25; ++y) {
++        for (unsigned x = 23; x < 40; ++x) {
+             const unsigned i = y*liveW+x;
+             cells[i] = person;
+             sparse.push_back({i,wall.mx,wall.my,wall.z,0xcc33});
+@@ -172,8 +276,8 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     current = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+     previous = current;
+     sparse.clear();
+-    // Both vertical warps match exactly. The colour edge at 319 must win
+-    // outside PS5 sparse coverage, otherwise the scanned edge at 320 wins.
++    // Both vertical warps match exactly. Missing sparse data must not
++    // suppress refinement on either side of the old export thresholds.
+     const auto liveEdge = [&](uint16_t nearZ, uint16_t farZ, int16_t q4, unsigned boundary) {
+         const AuxCell left{0,0,nearZ}, right{0,q4,farZ};
+         cells.assign(liveW*liveH,right);
+@@ -184,12 +288,12 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+                 if (!paired(x,y,x < boundary ? left : right,.001f)) return false;
+         return true;
+     };
+-    check("aux-vga5: 32/65535 depth jump uses colour, 33/65535 uses geometry",
+-          liveEdge(40,8,124,319) && liveEdge(41,8,124,320));
++    check("aux-vga5: 32/65535 and 33/65535 depth jumps both use colour",
++          liveEdge(40,8,124,319) && liveEdge(41,8,124,319));
+     // 23/16 render px already exceeds 1.5 working px after scaling.
+-    check("aux-vga5: low motion through 1.5 render px refines the edge, 25/16 uses geometry",
++    check("aux-vga5: motion below, at and above 1.5 render px refines the edge",
+           liveEdge(person.z,wall.z,23,319) && liveEdge(person.z,wall.z,24,319) &&
+-          liveEdge(person.z,wall.z,25,320));
++          liveEdge(person.z,wall.z,25,319));
+ 
+     for (unsigned y = 0; y < h; ++y) std::fill_n(pixels.begin()+y*w+324,5,red);
+     previous = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
+@@ -210,8 +314,8 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
+     check("aux-vga5: same-depth moving edge matches VGA4 pixel refinement",
+           render(input,gw,0) && matches(319,flat) && v4);
+     edge(1,person);
+-    check("aux-vga5: fully scanned pure depth cells ignore misleading colour",
+-          render(input,gw,0) && matches(320,person));
++    check("aux-vga5: depth edges without sparse entries use colour refinement",
++          render(input,gw,0) && matches(319,person));
+ 
+     // Keep one actual entry in the readback window. The remaining 12,287
+     // mixed cells are outside it. A truncated map must still honor its hits.
+-- 
+2.55.0.windows.5
+

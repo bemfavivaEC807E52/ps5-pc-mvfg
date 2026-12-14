@@ -58,6 +58,10 @@ bool validLz4Block(const uint8_t* src, uint32_t comp, uint32_t raw) {
 } // namespace
 
 bool Vga2Decoder::prepare(std::span<const uint8_t> wire, unsigned width, unsigned height) {
+    return width <= legacyMaxGridW && height <= legacyMaxGridH && prepareStrips(wire, width, height);
+}
+
+bool Vga2Decoder::prepareStrips(std::span<const uint8_t> wire, unsigned width, unsigned height) {
     if (!width || width > maxGridW || !height || height > maxGridH) return false;
     count_ = 0;
     width_ = width;
@@ -86,12 +90,34 @@ bool Vga2Decoder::prepare(std::span<const uint8_t> wire, unsigned width, unsigne
 }
 
 bool Vga2Decoder::prepareVga3(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags) {
-    return !(flags & FLAG_HAS_UI_MASK) && prepareLayers(wire, width, height, flags) && wire.empty();
+    return !(flags & (FLAG_HAS_UI_MASK | FLAG_SPARSE_MASK16 | FLAG_SPARSE_TRUNCATED | FLAG_HAS_FRAME_EXT)) &&
+           prepareLayers(wire, width, height, flags) && wire.empty();
+}
+
+bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
+    if (wire.size() < vga3HeaderBytes + frameExtBytes) return false;
+    // The block ends with its own length and version. A later version may
+    // append fields between the first six bytes and that trailer.
+    const unsigned bytes = wire[wire.size() - 2], version = wire[wire.size() - 1];
+    if (!version || bytes < frameExtBytes || bytes > maxFrameExtBytes ||
+        bytes > wire.size() - vga3HeaderBytes) return false;
+    const auto* block = wire.data() + wire.size() - bytes;
+    const int x = std::bit_cast<int16_t>(readBe16(block)), y = std::bit_cast<int16_t>(readBe16(block + 2));
+    const unsigned source = block[4];
+    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) || block[5])
+        return false;
+    jitter_ = {float(x) / 16384.0f, float(y) / 16384.0f, uint8_t(source)};
+    wire = wire.first(wire.size() - bytes);
+    return true;
 }
 
 bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
                              unsigned version) {
-    if (version != 4 || !prepareLayers(wire, width, height, flags)) return false;
+    jitter_ = {};
+    if ((version != 4 && version != 5) ||
+        ((flags & FLAG_SPARSE_MASK16) != 0) != (version == 5) ||
+        ((flags & FLAG_HAS_FRAME_EXT) != 0 && (version != 5 || !takeFrameExt(wire))) ||
+        !prepareLayers(wire, width, height, flags)) return false;
     if (!(flags & FLAG_HAS_UI_MASK)) return wire.empty();
     if (wire.size() < uiHeaderBytes + stripHeader) return false;
     uiFlags_ = readBe16(wire.data() + 6);
@@ -112,15 +138,22 @@ bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, uns
 }
 
 bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, unsigned height, unsigned flags) {
-    if (wire.size() < vga3HeaderBytes) return false;
+    const bool mask16 = (flags & FLAG_SPARSE_MASK16) != 0;
+    const bool truncated = (flags & FLAG_SPARSE_TRUNCATED) != 0;
+    if (wire.size() < vga3HeaderBytes || (truncated && !mask16) ||
+        !width || width > (mask16 ? maxGridW : legacyMaxGridW) ||
+        !height || height > (mask16 ? maxGridH : legacyMaxGridH)) return false;
     const unsigned subFlags = readBe16(wire.data());
     const unsigned count = readBe16(wire.data() + 2);
     const unsigned primaryBytes = readBe32(wire.data() + 4);
     const bool hasLuma = (flags & FLAG_HAS_LUMA_FP) != 0;
     const bool hasSparse = (flags & FLAG_HAS_SPARSE_BG) != 0;
     const bool hasUi = (flags & FLAG_HAS_UI_MASK) != 0;
-    if (subFlags != (1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u)) ||
-        count > std::min(maxSparse, width * height) || hasSparse != (count != 0)) return false;
+    const unsigned expected = 1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u) |
+                              (mask16 ? 16u : 0u) | (truncated ? 32u : 0u) |
+                              ((flags & FLAG_HAS_FRAME_EXT) ? 64u : 0u);
+    if (subFlags != expected || count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
+        hasSparse != (count != 0)) return false;
 
     wire = wire.subspan(vga3HeaderBytes);
     const unsigned lumaBytes = hasLuma ? unsigned(fingerprint_.size()) : 0u;
@@ -128,7 +161,7 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
         primaryBytes > maxPrimaryBytes(width, height)) return false;
     if (hasLuma) std::copy_n(wire.data(), lumaBytes, fingerprint_.data());
     wire = wire.subspan(lumaBytes);
-    if (!prepare(wire.first(primaryBytes), width, height)) return false;
+    if (!prepareStrips(wire.first(primaryBytes), width, height)) return false;
     wire = wire.subspan(primaryBytes);
     sparseCount_ = 0;
     if (!hasSparse) return true;
@@ -137,7 +170,8 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
     const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
     wire = wire.subspan(stripHeader);
     const unsigned stored = comp ? comp : raw;
-    if (raw != count * sparseWireCellBytes || comp > lz4Bound(raw) || stored > wire.size()) return false;
+    if (raw != count * (mask16 ? sparseWireCellBytesV5 : sparseWireCellBytes) ||
+        comp > lz4Bound(raw) || stored > wire.size()) return false;
     const auto* planes = wire.data();
     wire = wire.subspan(stored);
     if (comp) {
@@ -153,11 +187,13 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
             return uint16_t(unsigned(planes[plane * count + i]) |
                             (unsigned(planes[(plane + 1) * count + i]) << 8));
         };
-        const unsigned delta = field(0);
-        const uint8_t mask = planes[8 * count + i];
+        const unsigned delta = field(0) | (mask16 ? unsigned(planes[2 * count + i]) << 16 : 0u);
+        const unsigned mv = mask16 ? 3u : 2u;
+        const uint16_t mask = mask16 ? field(9) : uint16_t(planes[8 * count + i]);
         index += delta;
-        if ((i && !delta) || index >= width * height || (mask & 0xf0)) return false;
-        sparse_[i] = {index, std::bit_cast<int16_t>(field(2)), std::bit_cast<int16_t>(field(4)), field(6), mask};
+        if ((i && !delta) || index >= width * height || (mask16 ? mask == 0xffffu : mask > 15u)) return false;
+        sparse_[i] = {index, std::bit_cast<int16_t>(field(mv)), std::bit_cast<int16_t>(field(mv+2)),
+                      field(mv+4), mask};
     }
     sparseCount_ = count;
     return true;

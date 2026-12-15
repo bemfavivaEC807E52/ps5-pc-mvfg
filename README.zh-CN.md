@@ -39,7 +39,7 @@
 | 原生 MV 与深度定位、Hook 点位、Payload 工具链 | `ps5-mvfg`（Swordpdf 及贡献者） | 改造为**纯导出模块** `ps5-mvexport/`，剥离主机端插帧 |
 | PS5 Vulkan 驱动（`ps5vk`） | `ps5-mvfg` `driver/`（Mihawk-99） | 原样链接，零改动 |
 | 帧生成执行端 | `ps5-mvfg`（截至 v0.9）在 **PS5 自身 GPU 上**完成帧生成 | 将帧生成与神经渲染全部卸载至 **PC 独立显卡**，PS5 仅负责导出引导数据 |
-| 跨设备实时传输 | 无 | `VGA3`（默认推荐）/ `VGA2`：基于有线 UDP 的 ZigZag 差分 + LZ4 条带、`16×9` 视觉亮度指纹与稀疏背景层传输；**Veyra v2.2.5 内嵌无锁 C++ UDP 接收与解码器**（保留独立 `pc-bridge/` 供旧版与调试使用） |
+| 跨设备实时传输 | 无 | `VGA5`（`vga56` **v2.0.0 默认推荐**）/ `VGA4` / `VGA3` / `VGA2`：`480 × 270` 主网格 + 每混合格 `4 × 4` 硬件深度掩码（`mask16`）、逐帧 TAA 抖动对齐、`960 × 540` 原生精确 UI 掩膜、`16 × 9` 亮度指纹、800 Mbps 节流有线 UDP；**Veyra v2.2.5 内嵌无锁 C++ UDP 接收与解码器**（`0001–0040` 共 40 个补丁） |
 | 采集、超分、光流、DLSS-FG、DLSSNR | `Veyra-NRVideo`（Likely7） | 补丁系列（主推 v2.2.5，保留 v2.2.4 / v2.2.3）：新增内嵌 UDP 接收、Rank-ZNCC 视觉指纹与干净 HDMI 时序同步、懒执行 NVOF、稀疏背景与解析式相机运动融合及 FG/NR 双路分发 |
 
 上游 `ps5-mvfg` 在 PS5 自身 GPU 上执行帧生成；**`ps5-pc-mvfg` 不在主机端做任何帧生成。** PS5 仅通过有线网口以 `VGA3` 协议（向下兼容 `VGA2`）实时发送原生运动矢量、反向深度、`16 × 9` 亮度指纹及稀疏背景边缘层，同时通过独立的**干净 HDMI** 信号输出原始游戏画面（不在画面里叠加任何光学条形码或水印标记）。Veyra v2.2.5 直接在进程内用 C++ 接收并解码 UDP、自动对齐两路信号、在原生引导新鲜完整时按需跳过光流（**Lazy NVOF**），并将同一份原生几何与运动引导**同时送入 DLSS 帧生成（FG）与 DLSSNR 神经渲染（NR）**。
@@ -311,8 +311,8 @@ New-NetFirewallRule -DisplayName 'ps5-pc-mvfg VGA2' -Direction Inbound -Protocol
 在 PS5 创建 `/data/ps5-mv-udp.txt` 指定 PC 目标地址。该文件每秒热重载一次，修改立即生效，删除即停止发送：
 
 ```text
-# /data/ps5-mv-udp.txt  ——  <PC_IPv4> <端口> [vga3|vga2|vga1|raw320|raw160] [display_w display_h]
-192.168.137.1 45941 vga3
+# /data/ps5-mv-udp.txt  ——  <PC_IPv4> <端口> [vga56|vga5|vga4|vga3|vga2|vga1|raw160] [display_w display_h]
+192.168.137.1 45941 vga56
 ```
 
 `display_w display_h` 默认为 `2560 1440`，**必须与 Veyra 实际看到的采集卡分辨率一致**；否则 Veyra 会记录 `mailbox capture extent mismatch` 并忽略外部引导。
@@ -419,7 +419,7 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 
 | 控制文件（PS5 `/data/`） | 作用 |
 |---|---|
-| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式（`vga4` / `vga3` / `vga2` / `vga1` / `raw160`），每秒自动重读 |
+| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式（`vga56` **v2.0.0 推荐** / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`），每秒自动重读 |
 | `/data/ps5-mv-antilag` | **v1.1.0（默认关闭）：** 创建/写入 `1` 开启 PS5 端解析式输入节拍器（`Anti-Lag v3`，改编自上游 `Swordpdf/ps5-mvfg@13e23e11`）；写入 `0`/`off` 或删除即可热关闭，无需重启游戏 |
 | `/data/ps5-mv-uidesc.txt` | **v1.1.0（可选）：** 手动指定 GTA VI `3840 × 2160 RGBA8` UI 图层的 8 词十六进制 `T#` 描述符（默认按直接内存 `13,056 MiB` 分界与渲染高度自动匹配标准版 PS5 `1116p`/`1440p` 或 PS5 Pro，并带 `>50%` 非零持续 `>2 s` 自动熔断保护） |
 | `/data/ps5-mv-capture` | 触发保存 5 帧诊断 `MVEX` 快照（`/data/ps5-mvexport-NN-<seq>.bin`） |
@@ -449,7 +449,7 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 | 变量名 | 可选值 | 作用 |
 |---|---|---|
 | `VEYRA_AUX_GUIDANCE` | `1` | 外部原生引导总开关；不设置时，打完补丁的 Veyra 行为与上游完全一致 |
-| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<IP>:<端口>` / `<PS5_IP>` | **v2.2.5 内嵌 C++ UDP 接收器**：设置后（如 `0.0.0.0:45941` 与 `192.168.137.220`），Veyra 在进程内直接接收并解码 `VGA4`/`VGA3`/`VGA2`/`VGA1`，无需启动外部 Python 桥接器 |
+| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<IP>:<端口>` / `<PS5_IP>` | **v2.2.5 内嵌 C++ UDP 接收器**：设置后（如 `0.0.0.0:45941` 与 `192.168.137.220`），Veyra 在进程内直接接收并解码 `VGA5`/`VGA4`/`VGA3`/`VGA2`/`VGA1`，无需启动外部 Python 桥接器 |
 | `VEYRA_AUX_UI_MASK` | `1`（默认）/ `0` | **v1.1.0**：启用 `VGA4` 携带的 PS5 原生 `960 × 540 @ 2 bpp` 精确 UI 掩膜（对强/不透明 UI `class >= 2` 首帧即锁定零运动并写入 `hudHistory = 0.625` 桥接掉帧，其余区域完整保留 v1.0.0 启发式保护；设为 `0` 强制旁路供 A/B 对比） |
 | `VEYRA_AUX_MODE` | **`hybrid`**（默认）、`native`、`raw` | `hybrid`：边缘在原生 MV、NVOF 与静止候选间融合；`native`：仅在原生 MV 与静止间选择；`raw`：纯最近网格展开，不做融合。其他未识别值默认按 `hybrid` 处理 |
 | `VEYRA_AUX_NR` | `1`（默认）/ `0` | 是否同步向 DLSSNR 注入原生引导；设为 `0`（或加 `-DisableNrGuidance`）仅用于 FG |
@@ -468,11 +468,14 @@ PS5 端日志统一输出至 `/data/ps5-framegen-logs/`（`ps5-mvexport.txt`、`
 
 ```json
 {
-  "edgeAegis": true,
-  "fgBorderGuard": true,
+  "edgeAegis": false,
+  "fgBorderGuard": false,
   "presentation": { "vrr": true }
 }
 ```
+
+> [!TIP]
+> **v2.0.0（`VGA5`）边缘神盾与画面边缘修补建议：** 接入 PS5 原生 MV 与 4×4 硬件深度掩码后，建议关闭**人物边缘防重影（`edgeAegis`）**——可省下约 `165 MiB` 显存并将偶发回退帧 `gpuFlowP95Ms` 从 ~`1.14 ms` 降至 ~`0.03 ms`（整帧 `gpuReadyP95Ms` 降低约 `1.3 ms`），且画面轮廓观感无损。日常游玩同样推荐关闭**画面边缘修补（`fgBorderGuard`）**；仅在经常高速甩视角（>200 px/帧）且在意屏幕左右边缘入画撕裂时按需开启（v2.0.0 已将高速边缘修补覆盖扩至横向 **384 px** / 纵向 **240 px**）。
 
 进入画面后按 **`F`** 切换全屏（详见 [显示端扫描延迟](#显示端扫描延迟全屏-vs-窗口模式)）。
 

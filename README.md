@@ -39,7 +39,7 @@ This project is a small layer on top of other people's work. Credit comes first.
 | Finding MVs and depth, hook sites, payload tooling | ps5-mvfg (Swordpdf and contributors) | Adapts the hooks into an **export-only** module, `ps5-mvexport/` |
 | PS5 Vulkan driver (`ps5vk`) | ps5-mvfg `driver/` (Mihawk-99) | Linked as-is. No driver changes |
 | Frame generation | ps5-mvfg (through v0.9) generates frames **on the PS5 GPU** | Generation moves to a **PC GPU**. The PS5 only exports guidance data |
-| Transport | none | `VGA3` (default) / `VGA2`: ZigZag-delta + LZ4 strips, `16×9` visual luma fingerprint & sparse background edges over wired UDP; **embedded C++ UDP receiver** inside Veyra v2.2.5 (optional standalone `pc-bridge/` Python bridge for legacy/debugging) |
+| Transport | none | `VGA5` (`vga56` **v2.0.0 default**) / `VGA4` / `VGA3` / `VGA2`: `480 × 270` primary grid + `4 × 4` hardware depth masks (`mask16`), per-frame TAA jitter, `960 × 540` exact UI masks, `16 × 9` luma FP, ZigZag-delta + LZ4 strips & 800 Mbps paced UDP; **embedded C++ UDP receiver** inside Veyra v2.2.5 (`40`-patch series `0001–0040`) |
 | Capture, SR, optical flow, DLSS-FG, DLSSNR | Veyra-NRVideo (Likely7) | Patch series (v2.2.5 primary, v2.2.4 / v2.2.3 retained) adding embedded UDP ingestion, Rank-ZNCC visual + clean-HDMI temporal sync, lazy NVOF, sparse-background & analytic camera-motion fusion, and routing to both consumers |
 
 Upstream `ps5-mvfg` runs frame generation on the PS5's own GPU. **`ps5-pc-mvfg` does no frame generation on the console.** The PS5 streams its native motion vectors, reversed-Z depth, `16 × 9` luma fingerprint and sparse background-edge layer over wired Ethernet (`VGA3`, backward-compatible with `VGA2`). The PC receives a separate **clean HDMI** video feed, with no optical barcode or marker drawn into the picture. Veyra v2.2.5 ingests UDP directly in C++, aligns the two streams in time, skips redundant optical flow whenever fresh native guidance covers the frame (**Lazy NVOF**), and feeds the same native guidance to **DLSS Frame Generation and DLSSNR Neural Rendering at the same time**.
@@ -311,8 +311,8 @@ New-NetFirewallRule -DisplayName 'ps5-pc-mvfg VGA2' -Direction Inbound -Protocol
 Point the exporter at the PC. The file is read again every second, so changes apply live, and deleting the file stops the stream:
 
 ```text
-# /data/ps5-mv-udp.txt  —  <pc-ipv4> <port> [vga3|vga2|vga1|raw320|raw160] [display_w display_h]
-192.168.137.1 45941 vga3
+# /data/ps5-mv-udp.txt  —  <pc-ipv4> <port> [vga56|vga5|vga4|vga3|vga2|vga1|raw160] [display_w display_h]
+192.168.137.1 45941 vga56
 ```
 
 `display_w display_h` defaults to `2560 1440`. It **must equal the capture resolution Veyra sees**. If it does not, Veyra logs `mailbox capture extent mismatch` and ignores the guidance.
@@ -418,7 +418,7 @@ Always play in fullscreen. Composition by the desktop window manager (DWM) adds 
 
 | Control file | Effect |
 |---|---|
-| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode (`vga4` / `vga3` / `vga2` / `vga1` / `raw160`). Re-read every second |
+| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode (`vga56` **recommended in v2.0.0** / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`). Re-read every second |
 | `/data/ps5-mv-antilag` | **v1.1.0 (default off):** creates/writes `1` to enable PS5 analytical pre-input pacer (`Anti-Lag v3`, adapted from upstream `Swordpdf/ps5-mvfg@13e23e11`); write `0`/`off` or remove to disable live without restarting the game |
 | `/data/ps5-mv-uidesc.txt` | **v1.1.0 (optional):** manual 8-word hex `T#` override for GTA VI's `3840 × 2160 RGBA8` UI layer (automatic built-in profile selects Base PS5 1116p / 1440p or PS5 Pro by direct memory size `13,056 MiB` threshold + render height, with `>50%` non-zero / `>2 s` auto-disarm guard) |
 | `/data/ps5-mv-capture` | Saves 5 diagnostic `MVEX` snapshots (`/data/ps5-mvexport-NN-<seq>.bin`) |
@@ -447,7 +447,7 @@ Logs are written to `/data/ps5-framegen-logs/`: `ps5-mvexport.txt`, `ps5-mvexpor
 | Variable | Values | Effect |
 |---|---|---|
 | `VEYRA_AUX_GUIDANCE` | `1` | Master switch. Without it, the patched Veyra behaves exactly like upstream |
-| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<ip>:<port>` / `<ps5-ip>` | **v2.2.5 embedded C++ UDP receiver.** When set (e.g. `0.0.0.0:45941` and `192.168.137.220`), Veyra receives and decodes `VGA4`/`VGA3`/`VGA2`/`VGA1` directly in-process with no Python bridge |
+| `VEYRA_AUX_UDP_BIND` / `VEYRA_AUX_UDP_PEER` | `<ip>:<port>` / `<ps5-ip>` | **v2.2.5 embedded C++ UDP receiver.** When set (e.g. `0.0.0.0:45941` and `192.168.137.220`), Veyra receives and decodes `VGA5`/`VGA4`/`VGA3`/`VGA2`/`VGA1` directly in-process with no Python bridge |
 | `VEYRA_AUX_UI_MASK` | `1` (default) / `0` | **v1.1.0:** enables native PS5 `960 × 540 @ 2 bpp` exact UI masks carried in `VGA4` frames (locks strong/opaque UI `class >= 2` on frame 1 with `hudHistory = 0.625` bridge while preserving v1.0.0 heuristic fallback on scene/translucent/system overlays; `0` forces bypass for A/B comparison) |
 | `VEYRA_AUX_MODE` | **`hybrid`** (default), `native`, `raw` | `hybrid`: native, NVOF and static candidates at edges. `native`: native and static candidates only. `raw`: nearest-cell unpack, no fusion. Any unrecognized value defaults to `hybrid` |
 | `VEYRA_AUX_NR` | `1` (default) / `0` | Routes guidance to DLSSNR. `0` keeps it for FG only (`-DisableNrGuidance`) |
@@ -466,11 +466,14 @@ Logs are written to `/data/ps5-framegen-logs/`: `ps5-mvexport.txt`, `ps5-mvexpor
 
 ```json
 {
-  "edgeAegis": true,
-  "fgBorderGuard": true,
+  "edgeAegis": false,
+  "fgBorderGuard": false,
   "presentation": { "vrr": true }
 }
 ```
+
+> [!TIP]
+> **v2.0.0 (`VGA5`) Edge Aegis & BorderGuard tuning:** With native PS5 motion vectors + 4×4 hardware depth masks locked, turning **`edgeAegis` off** saves ~165 MiB VRAM and cuts fallback `gpuFlowP95Ms` from ~1.14 ms to ~0.03 ms (`gpuReadyP95Ms` drops ~1.3 ms) with no visible silhouette loss. Keep `fgBorderGuard` off for the cleanest normal play, or turn it on if you frequently do extreme >200 px/frame whip-pans (v2.0.0 extends `BorderGuard` fast-pan reach to **384 px** horizontally / **240 px** vertically).
 
 Then press **`F`** for fullscreen (see [scanout latency](#display-scanout-fullscreen-vs-windowed)).
 

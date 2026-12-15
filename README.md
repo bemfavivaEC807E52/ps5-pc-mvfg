@@ -180,13 +180,13 @@ A low ρ means the candidate's own motion vectors explain how the capture change
 
 | Mechanism | Behaviour (from source) |
 |---|---|
-| **SEARCH → LOCKED** | Needs 3 consecutive matched pairs from a cold start, or 2 when a lead has already been learned. Threshold is `ρ ≤ 0.75` with a 0.08 margin over the runner-up. A warm re-lock uses `ρ ≤ 0.80` with a 0.05 margin |
+| **SEARCH → LOCKED** | Needs 3 consecutive matched pairs from a cold start, or 2 when a lead has already been learned. Threshold is `ρ ≤ 0.75` with a 0.08 margin over the runner-up. A warm re-lock uses `ρ ≤ 0.80` with a 0.05 margin, plus a `±12 ms` tight-prior tie-breaker around `learnedLeadMs` when steady motion scores multiple adjacent frames identically (`VGA5.7.2`) |
 | **Learned lead (QPC µs)** | Both the bridge and Veyra stamp frames with `QueryPerformanceCounter` microseconds (`captureUs`, `receivedUs` in `VGM2`), avoiding 15.6 ms OS timer quantization. Per-stream `learnedLeadMs` EMA (α = 0.10, clamped to 0–350 ms) settles at about **30–35 ms** on the reference rig |
 | **Warm ±65 ms re-lock** | Once a lead is learned, re-acquisition only considers candidates within ±65 ms of `learnedLeadMs` |
 | **Static & post-cut lead-prior** | When `learnedLeadMs` is known and the screen is still (`R0 < 0.004`) or right after a cut, Veyra anchors to the closest-lead valid candidate within the window without updating `learnedLeadMs` — rejecting the candidate if the capture is still while the candidate's median MV magnitude is ≥ 2.0 render px |
 | **LOCKED tracking & `lag` hysteresis** | Follows the expected next frame within the lead window. Shifting phase by ±1/±2 frames requires **3 consecutive clear wins** (margin ≥ 0.15, same direction, active motion `R0 ≥ 0.015`). When motion has high residual without a clear better offset, Veyra refreshes depth from the closest-lead candidate with MV fallback instead of freezing stale depth |
 | **COAST & low-motion hold** | Holds cleanly when still (`R0 < 0.004`) or during low-motion noise (`R0 < 0.015`) unless another candidate clearly contradicts it |
-| **Absent-frame tolerance** | Separate **8-frame `absentMisses`** budget when the stream pauses or drops packets, holding previous depth (`depthHoldCount`, `seed=0`) before returning to `SEARCH` |
+| **Absent-frame tolerance & UDP arrival wait** | Separate **8-frame `absentMisses`** budget when the stream pauses or drops packets, holding previous depth (`depthHoldCount`, `seed=0`) before returning to `SEARCH`. While UDP is live (`≤ 80 ms` idle) in `LOCKED` or `COAST`, Veyra waits briefly for the expected frame (`3.5 ms` default, auto-extended to `7.5 ms` when current or learned `leadMs < 12 ms`, overridable via `VEYRA_AUX_WAIT_MS`) and allows bounded retries only when UDP actually advances (`VGA5.7.1`/`VGA5.7.2`) |
 | **Scene cuts** | `FLAG_CUT` resets FG history (`seed=1`) on the cut frame itself, then re-acquires via lead-prior within 1–2 frames |
 
 Once per second, Veyra logs an `aux-sync` line with sub-millisecond `leadMs`, `learnedLeadMs`, active-motion `leadJitterMs`, `R0`, `rhoE`, `rhoBest`, `slips`, `matched`, `mvFallback`, `depthHoldCount`, `mode`, and `lag`-verification counters (`checked`, `clear`, `own`, `minus1`, `minus2`, `plus1`, `plus2`).
@@ -523,7 +523,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.5 primary + v2.2.4 / v2.2.3) ──
 │   ├── veyra-v2.2.5-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.5 (4be50a1)
-│   ├── patches-v225/0001…0031-*.patch    the v2.2.5 change as a `git am` series (recommended)
+│   ├── patches-v225/0001…0042-*.patch    the v2.2.5 change as a 42-commit `git am` series (recommended)
 │   ├── veyra-v2.2.4-aux-guidance.patch   previous combined diff against v2.2.4 (d4f731f)
 │   ├── patches-v224/0001…0015-*.patch    previous v2.2.4 `git am` series
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)
@@ -668,7 +668,7 @@ By default on **v2.2.5**, the launcher stops any stale `bridge.py receive` proce
 
 | Suite | Scope | Result |
 |---|---|---|
-| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (row-order SIMD fast and generic paths, NV12/P010, flipped strides), `VGM2` QPC timing & `VGM1` rejection, sync state machine (Rank-ZNCC visual fingerprint sync + competing-score / still-scene guards, lock, coast, static/post-cut lead-prior, 3-win `lag` hysteresis, learned lead, absent-frame tolerance), paired dump + `--replay`, raw/native/hybrid/sparse-BG/analytic-camera fusion, 5-tap quadrant colour matching, `AuxClean` 3×3 discrete-pair despeckle & intermittent rim HUD non-latch regressions, camera-fit lifecycle, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **193 / 193** on RTX 4090 (v2.2.5) |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | Marker decoding, luma thumbnail (row-order SIMD fast and generic paths, NV12/P010, flipped strides), `VGM2` QPC timing & `VGM1` rejection, sync state machine (Rank-ZNCC visual fingerprint sync + competing-score / still-scene guards, lock, coast, static/post-cut lead-prior, `±12 ms` warm-`SEARCH` tie-break, tight-phase 7.5 ms UDP arrival wait, 3-win `lag` hysteresis, learned lead, absent-frame tolerance), paired dump + `--replay`, raw/native/hybrid/sparse-BG/analytic-camera fusion, `VGA4` UI mask, `VGA5` 4×4 depth mask + `VGA5.4` TAA jitter alignment + `VGA5.5–5.7` sparse colour-hint & fast-pan regressions, `AuxClean` 3×3 discrete-pair despeckle, camera-fit lifecycle, NR reversed-Z vs FG normal-Z, HUD latch, MV-burst depth preservation | **340 / 340** on RTX 4090 (v2.2.5 / VGA5.7.2) |
 | `AuxUdpTests` (`veyra_aux_udp_tests`) | Embedded C++ UDP receiver (`AuxUdpReceiver`) and `Vga2Decoder` (`VGA3`/`VGA2`/`VGA1` strip decoding, ZigZag/XOR deltas, `16×9` luma fingerprint, sparse background unpacking, peer filtering, CRC/fragment corruption, reorder, lock-free ring handoff) | **8 / 8 PASS** on RTX 4090 (v2.2.5) |
 | `RepairFgTests` (`sr3-aux-protected-vga3`) | Simultaneous SR (`1080p→4K`) + DLSSNR + DLSS-G 3× end-to-end RTX 4090 live-GPU readback with VGA3 auxiliary guidance and frame-pool lease protection | **PASS** (`sr=12 nr=12 generated=20/20`) |
 | `test_vga3_codec.cpp` | Host unit tests for PS5 `VGA3` ZigZag-delta encoding, `16×9` luma fingerprint quantization, sparse background selection & capacity bounds | **PASS** |

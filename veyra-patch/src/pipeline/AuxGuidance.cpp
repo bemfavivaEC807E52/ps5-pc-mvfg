@@ -658,8 +658,11 @@ struct CleanSync {
             return eligible(c) && withinLead(c,current);
         });
         Candidate* best = nullptr;
+        Candidate* tightPrior = nullptr;
+        double tightPriorErr = 12.0;
         float bestScore = INFINITY;
         float runnerUpScore = INFINITY;
+        float tightPriorScore = INFINITY;
         for (auto& c : candidates) {
             if (!eligible(c) || (gateLead && !withinLead(c,current))) continue;
             const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
@@ -668,10 +671,29 @@ struct CleanSync {
                 bestScore = score;
                 best = &c;
             } else runnerUpScore = std::min(runnerUpScore,score);
+            if (warm && score <= warmSearchThreshold) {
+                const double err = std::abs(lead(c, current) - stats.learnedLeadMs);
+                if (err <= tightPriorErr &&
+                    (!tightPrior || err < tightPriorErr || c.entry.frame > tightPrior->entry.frame)) {
+                    tightPriorErr = err;
+                    tightPrior = &c;
+                    tightPriorScore = score;
+                }
+            }
         }
         stats.rhoBest = best ? bestScore : -1;
-        if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) ||
-            runnerUpScore - bestScore < (warm ? warmSearchMargin : searchMargin)) {
+        const bool marginOk = best && runnerUpScore - bestScore >= (warm ? warmSearchMargin : searchMargin);
+        if (best && bestScore <= (warm ? warmSearchThreshold : searchThreshold) && !marginOk && tightPrior) {
+            // Steady-speed walking or panning ties adjacent frames' warps; break
+            // the tie using the candidate sitting tightly (< half a 40 FPS period)
+            // on the learned lead while still requiring streak >= 2 below.
+            best = tightPrior;
+            bestScore = tightPriorScore;
+            stats.rhoBest = tightPriorScore;
+        } else if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) || !marginOk) {
+            best = nullptr;
+        }
+        if (!best) {
             streak = searchFrame = 0;
             return nullptr;
         }
@@ -945,6 +967,9 @@ struct Input::Impl {
     std::wstring mapName, lockName;
     std::shared_ptr<AuxUdpReceiver> udp;
     unsigned waitUs = 3500;
+    bool waitUsExplicit = false;
+    mutable uint32_t lastWaitTimeoutStream = 0;
+    mutable uint32_t lastWaitTimeoutLatest = 0;
     std::array<SparseBgCell, maxSparse> sparseScratch;
     bool useDefaultTransport = false;
     HANDLE mapping = nullptr, mutex = nullptr;
@@ -1149,8 +1174,10 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
             if (length && length < std::size(value)) {
                 wchar_t* end = nullptr;
                 const double ms = std::wcstod(value,&end);
-                if (end != value && !*end && std::isfinite(ms))
+                if (end != value && !*end && std::isfinite(ms)) {
                     p.waitUs = unsigned(std::lround(std::clamp(ms,0.0,8.0)*1000.0));
+                    p.waitUsExplicit = true;
+                }
             }
             p.sync.prepare();
         }
@@ -1283,17 +1310,44 @@ bool Input::waitForExpectedFrame(unsigned parity, const std::function<void()>& c
     auto& p = *p_;
     auto& sync = p.sync;
     const auto stream = sync.stream, expected = sync.expectedFrame;
-    if (!p.udp || !p.waitUs || sync.stats.state != SyncState::Locked || !stream || !expected ||
-        sync.absentMisses || !sync.previous.valid || parity > 1 || !p.canUpload(parity) ||
+    const bool tracking = sync.stats.state == SyncState::Locked || sync.stats.state == SyncState::Coast;
+    if (!p.udp || !p.waitUs || !tracking || !stream || !expected ||
+        !sync.previous.valid || parity > 1 || !p.canUpload(parity) ||
         p.udp->hasReached(stream,expected) || p.udp->streamChanged(stream)) return false;
 
-    const uint64_t deadline = qpcUs() + p.waitUs;
+    // On a stalled/paused stream, latestFrame does not advance after a timeout,
+    // so consecutive misses still spend only one wait budget (even when static
+    // hitch handling keeps expectedFrame unchanged). On an active stream where
+    // a new frame arrived just after timeout, resume waiting so tight-phase
+    // jitter does not snowball into depth-hold and SEARCH.
+    constexpr uint64_t activeStreamMaxAgeUs = 80'000;
+    constexpr unsigned tightPhaseWaitUs = 7500;
+    constexpr double tightPhaseLeadMs = 12.0;
+    const uint32_t latest = p.udp->latestFrame(stream);
+    const bool progressedAfterTimeout =
+        p.lastWaitTimeoutStream != stream || int32_t(latest - p.lastWaitTimeoutLatest) > 0;
+    const bool allowRetryWait = sync.absentMisses == 0 ||
+        (sync.absentMisses <= 2 && progressedAfterTimeout);
+    const uint64_t startUs = qpcUs();
+    if (!allowRetryWait || !p.udp->isRecent(stream, startUs, activeStreamMaxAgeUs)) return false;
+
+    const bool tightPhase = (sync.stats.hasLearnedLead && sync.stats.learnedLeadMs < tightPhaseLeadMs) ||
+                            (sync.stats.match.frame != 0 && sync.stats.leadMs < tightPhaseLeadMs);
+    const unsigned budgetUs = (!p.waitUsExplicit && tightPhase)
+                                  ? std::max(p.waitUs, tightPhaseWaitUs)
+                                  : p.waitUs;
+    const uint64_t deadline = startUs + budgetUs;
     ++sync.stats.waitCalls;
     for (;;) {
         const auto now = qpcUs();
-        if (now >= deadline) return false;
+        if (now >= deadline) {
+            p.lastWaitTimeoutStream = stream;
+            p.lastWaitTimeoutLatest = p.udp->latestFrame(stream);
+            return false;
+        }
         const auto sliceUs = std::min(waitSliceUs, unsigned(deadline - now));
         if (p.udp->waitForFrame(stream,expected,sliceUs)) {
+            p.lastWaitTimeoutStream = 0;
             ++sync.stats.waitHits;
             return true;
         }

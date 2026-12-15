@@ -668,10 +668,10 @@ index 0000000..8f083c5
 +} // namespace veyra::pipeline::aux
 diff --git a/include/veyra/pipeline/AuxUdpReceiver.h b/include/veyra/pipeline/AuxUdpReceiver.h
 new file mode 100644
-index 0000000..2622ba1
+index 0000000..b5751a4
 --- /dev/null
 +++ b/include/veyra/pipeline/AuxUdpReceiver.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +#pragma once
 +
 +#include "veyra/pipeline/AuxGuidance.h"
@@ -711,6 +711,8 @@ index 0000000..2622ba1
 +    Stats stats() const;
 +    bool hasReached(uint32_t stream, uint32_t frame) const;
 +    bool streamChanged(uint32_t stream) const;
++    uint32_t latestFrame(uint32_t stream) const;
++    bool isRecent(uint32_t stream, uint64_t nowUs, uint64_t maxIdleUs) const;
 +    // Callers keep their shared_ptr<AuxUdpReceiver> alive throughout the wait.
 +    // The receiver joins its publisher and closes the event on final release.
 +    bool waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const;
@@ -3503,10 +3505,10 @@ index 0000000..49efdd8
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
 new file mode 100644
-index 0000000..d49e94e
+index 0000000..bf1d925
 --- /dev/null
 +++ b/src/pipeline/AuxGuidance.cpp
-@@ -0,0 +1,1586 @@
+@@ -0,0 +1,1640 @@
 +#include "veyra/pipeline/AuxGuidance.h"
 +#include "veyra/pipeline/AuxUdpReceiver.h"
 +#include "veyra/Log.h"
@@ -4167,8 +4169,11 @@ index 0000000..d49e94e
 +            return eligible(c) && withinLead(c,current);
 +        });
 +        Candidate* best = nullptr;
++        Candidate* tightPrior = nullptr;
++        double tightPriorErr = 12.0;
 +        float bestScore = INFINITY;
 +        float runnerUpScore = INFINITY;
++        float tightPriorScore = INFINITY;
 +        for (auto& c : candidates) {
 +            if (!eligible(c) || (gateLead && !withinLead(c,current))) continue;
 +            const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
@@ -4177,10 +4182,29 @@ index 0000000..d49e94e
 +                bestScore = score;
 +                best = &c;
 +            } else runnerUpScore = std::min(runnerUpScore,score);
++            if (warm && score <= warmSearchThreshold) {
++                const double err = std::abs(lead(c, current) - stats.learnedLeadMs);
++                if (err <= tightPriorErr &&
++                    (!tightPrior || err < tightPriorErr || c.entry.frame > tightPrior->entry.frame)) {
++                    tightPriorErr = err;
++                    tightPrior = &c;
++                    tightPriorScore = score;
++                }
++            }
 +        }
 +        stats.rhoBest = best ? bestScore : -1;
-+        if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) ||
-+            runnerUpScore - bestScore < (warm ? warmSearchMargin : searchMargin)) {
++        const bool marginOk = best && runnerUpScore - bestScore >= (warm ? warmSearchMargin : searchMargin);
++        if (best && bestScore <= (warm ? warmSearchThreshold : searchThreshold) && !marginOk && tightPrior) {
++            // Steady-speed walking or panning ties adjacent frames' warps; break
++            // the tie using the candidate sitting tightly (< half a 40 FPS period)
++            // on the learned lead while still requiring streak >= 2 below.
++            best = tightPrior;
++            bestScore = tightPriorScore;
++            stats.rhoBest = tightPriorScore;
++        } else if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) || !marginOk) {
++            best = nullptr;
++        }
++        if (!best) {
 +            streak = searchFrame = 0;
 +            return nullptr;
 +        }
@@ -4454,6 +4478,9 @@ index 0000000..d49e94e
 +    std::wstring mapName, lockName;
 +    std::shared_ptr<AuxUdpReceiver> udp;
 +    unsigned waitUs = 3500;
++    bool waitUsExplicit = false;
++    mutable uint32_t lastWaitTimeoutStream = 0;
++    mutable uint32_t lastWaitTimeoutLatest = 0;
 +    std::array<SparseBgCell, maxSparse> sparseScratch;
 +    bool useDefaultTransport = false;
 +    HANDLE mapping = nullptr, mutex = nullptr;
@@ -4658,8 +4685,10 @@ index 0000000..d49e94e
 +            if (length && length < std::size(value)) {
 +                wchar_t* end = nullptr;
 +                const double ms = std::wcstod(value,&end);
-+                if (end != value && !*end && std::isfinite(ms))
++                if (end != value && !*end && std::isfinite(ms)) {
 +                    p.waitUs = unsigned(std::lround(std::clamp(ms,0.0,8.0)*1000.0));
++                    p.waitUsExplicit = true;
++                }
 +            }
 +            p.sync.prepare();
 +        }
@@ -4792,17 +4821,44 @@ index 0000000..d49e94e
 +    auto& p = *p_;
 +    auto& sync = p.sync;
 +    const auto stream = sync.stream, expected = sync.expectedFrame;
-+    if (!p.udp || !p.waitUs || sync.stats.state != SyncState::Locked || !stream || !expected ||
-+        sync.absentMisses || !sync.previous.valid || parity > 1 || !p.canUpload(parity) ||
++    const bool tracking = sync.stats.state == SyncState::Locked || sync.stats.state == SyncState::Coast;
++    if (!p.udp || !p.waitUs || !tracking || !stream || !expected ||
++        !sync.previous.valid || parity > 1 || !p.canUpload(parity) ||
 +        p.udp->hasReached(stream,expected) || p.udp->streamChanged(stream)) return false;
 +
-+    const uint64_t deadline = qpcUs() + p.waitUs;
++    // On a stalled/paused stream, latestFrame does not advance after a timeout,
++    // so consecutive misses still spend only one wait budget (even when static
++    // hitch handling keeps expectedFrame unchanged). On an active stream where
++    // a new frame arrived just after timeout, resume waiting so tight-phase
++    // jitter does not snowball into depth-hold and SEARCH.
++    constexpr uint64_t activeStreamMaxAgeUs = 80'000;
++    constexpr unsigned tightPhaseWaitUs = 7500;
++    constexpr double tightPhaseLeadMs = 12.0;
++    const uint32_t latest = p.udp->latestFrame(stream);
++    const bool progressedAfterTimeout =
++        p.lastWaitTimeoutStream != stream || int32_t(latest - p.lastWaitTimeoutLatest) > 0;
++    const bool allowRetryWait = sync.absentMisses == 0 ||
++        (sync.absentMisses <= 2 && progressedAfterTimeout);
++    const uint64_t startUs = qpcUs();
++    if (!allowRetryWait || !p.udp->isRecent(stream, startUs, activeStreamMaxAgeUs)) return false;
++
++    const bool tightPhase = (sync.stats.hasLearnedLead && sync.stats.learnedLeadMs < tightPhaseLeadMs) ||
++                            (sync.stats.match.frame != 0 && sync.stats.leadMs < tightPhaseLeadMs);
++    const unsigned budgetUs = (!p.waitUsExplicit && tightPhase)
++                                  ? std::max(p.waitUs, tightPhaseWaitUs)
++                                  : p.waitUs;
++    const uint64_t deadline = startUs + budgetUs;
 +    ++sync.stats.waitCalls;
 +    for (;;) {
 +        const auto now = qpcUs();
-+        if (now >= deadline) return false;
++        if (now >= deadline) {
++            p.lastWaitTimeoutStream = stream;
++            p.lastWaitTimeoutLatest = p.udp->latestFrame(stream);
++            return false;
++        }
 +        const auto sliceUs = std::min(waitSliceUs, unsigned(deadline - now));
 +        if (p.udp->waitForFrame(stream,expected,sliceUs)) {
++            p.lastWaitTimeoutStream = 0;
 +            ++sync.stats.waitHits;
 +            return true;
 +        }
@@ -5192,10 +5248,10 @@ index 0000000..c42ffc1
 +} // namespace veyra::pipeline::aux
 diff --git a/src/pipeline/AuxUdpReceiver.cpp b/src/pipeline/AuxUdpReceiver.cpp
 new file mode 100644
-index 0000000..3b7635c
+index 0000000..0fc096a
 --- /dev/null
 +++ b/src/pipeline/AuxUdpReceiver.cpp
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,667 @@
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
 +
@@ -5435,6 +5491,7 @@ index 0000000..3b7635c
 +    uint32_t peerAddress = 0;
 +    std::jthread worker;
 +    std::atomic<uint64_t> latestPublished{0};
++    std::atomic<uint64_t> latestPublishedUs{0};
 +    HANDLE publishEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 +    std::array<RingSlot, slots> ring;
 +    std::array<Assembly, 4> pending;
@@ -5564,8 +5621,10 @@ index 0000000..3b7635c
 +        // One publisher. An older assembly can finish after a more recent
 +        // frame in a different slot; never move this stream backwards.
 +        const auto last = latestPublished.load(std::memory_order_relaxed);
-+        if (uint32_t(last >> 32) != entry.stream || int32_t(entry.frame - uint32_t(last)) > 0)
++        if (uint32_t(last >> 32) != entry.stream || int32_t(entry.frame - uint32_t(last)) > 0) {
++            latestPublishedUs.store(entry.receivedUs, std::memory_order_relaxed);
 +            latestPublished.store(frameKey(entry), std::memory_order_release);
++        }
 +        if (publishEvent) SetEvent(publishEvent);
 +        completed.fetch_add(1, std::memory_order_release);
 +    }
@@ -5760,6 +5819,18 @@ index 0000000..3b7635c
 +bool AuxUdpReceiver::streamChanged(uint32_t stream) const {
 +    const auto current = uint32_t(impl_->latestPublished.load(std::memory_order_acquire) >> 32);
 +    return current && current != stream;
++}
++
++uint32_t AuxUdpReceiver::latestFrame(uint32_t stream) const {
++    const auto last = impl_->latestPublished.load(std::memory_order_acquire);
++    return stream && uint32_t(last >> 32) == stream ? uint32_t(last) : 0;
++}
++
++bool AuxUdpReceiver::isRecent(uint32_t stream, uint64_t nowUs, uint64_t maxIdleUs) const {
++    const auto last = impl_->latestPublished.load(std::memory_order_acquire);
++    if (!stream || uint32_t(last >> 32) != stream) return false;
++    const auto ts = impl_->latestPublishedUs.load(std::memory_order_relaxed);
++    return ts && nowUs >= ts && nowUs - ts <= maxIdleUs;
 +}
 +
 +bool AuxUdpReceiver::waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const {
@@ -10827,10 +10898,10 @@ index cb469d4..ce1ba25 100644
      }
 diff --git a/tests/integration/AuxLumaSyncTests.h b/tests/integration/AuxLumaSyncTests.h
 new file mode 100644
-index 0000000..6676b8c
+index 0000000..402af75
 --- /dev/null
 +++ b/tests/integration/AuxLumaSyncTests.h
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,522 @@
 +#pragma once
 +
 +namespace luma_sync_test {
@@ -10979,7 +11050,7 @@ index 0000000..6676b8c
 +        last = now;
 +        ++slices;
 +    };
-+    constexpr uint64_t budgetUs = 3500, jitterUs = 500;
++    constexpr uint64_t budgetUs = 7500, jitterUs = 500;
 +    const auto begin = aux::qpcUs();
 +    last = begin;
 +    const bool timedOut = !run.input.waitForExpectedFrame(0,checkpoint);
@@ -10997,13 +11068,102 @@ index 0000000..6676b8c
 +    std::printf("aux-wait: timeoutUs=%llu slices=%u longestUs=%llu waitCalls=%llu waitHits=%llu\n",
 +                static_cast<unsigned long long>(elapsed),beforeRepeat,static_cast<unsigned long long>(longest),
 +                static_cast<unsigned long long>(afterRepeat.waitCalls),static_cast<unsigned long long>(afterRepeat.waitHits));
-+    check("aux-wait: default 3500us deadline returns to preview at each 500us slice",
-+          timedOut && beforeRepeat >= 4 && longest <= aux::waitSliceUs + jitterUs &&
++    check("aux-wait: tight-phase 7500us deadline returns to preview at each 500us slice",
++          timedOut && beforeRepeat >= 10 && longest <= aux::waitSliceUs + jitterUs &&
 +          elapsed >= budgetUs && elapsed <= budgetUs + jitterUs && afterTimeout.waitCalls == 2);
 +    check("aux-wait: consecutive misses in LOCKED spend only one wait budget",
 +          firstMissing.reusePreviousDepth && afterTimeout.state == SyncState::Locked &&
 +          skipped && repeated.reusePreviousDepth && slices == beforeRepeat &&
 +          afterRepeat.waitCalls == 2 && afterRepeat.waitHits == 1 && afterRepeat.depthHoldCount == 2);
++
++    // Because static hitch kept expectedFrame at 83 across both misses, publishing
++    // 83 now advances latestFrame past the timeout (82 -> 83) so a 5.0 ms delayed
++    // next frame (84) resumes waiting and lands inside the 7.5 ms tight-phase budget.
++    const auto latePrev = run.publish(83,target);
++    const auto latePrevSel = latePrev ? run.select(thumb,latePrev) : aux::Selection{};
++    // Force a single miss on 84 -> timeout records latest=83, then publish 84 late -> 85 arrives 5ms late.
++    // Even simpler: verify directly from absentMisses=2 by advancing expected via one moving capture, OR
++    // verify 5.0 ms tight-phase arrival directly on 84 after 83 restores lock!
++    std::atomic<bool> retryArmed{false};
++    std::atomic<uint64_t> retrySendAt{0};
++    uint64_t retryRx = 0;
++    std::thread retrySender([&] {
++        retryArmed.store(true);
++        while (!retrySendAt.load()) YieldProcessor();
++        const auto due = retrySendAt.load();
++        while (aux::qpcUs() < due) YieldProcessor();
++        retryRx = run.publish(84,target);
++    });
++    while (!retryArmed.load()) YieldProcessor();
++    const auto retryCapture = aux::qpcUs();
++    retrySendAt.store(retryCapture + 5000);
++    const bool retryHit = latePrevSel.mvValid && run.input.waitForExpectedFrame(0,{});
++    const auto retrySel = run.select(thumb,retryCapture);
++    retrySender.join();
++    const auto afterRetry = run.input.syncStats();
++    check("aux-wait: tight-phase 7.5ms budget catches a 5.0ms delayed frame without depth-hold",
++          retryHit && retryRx >= retryCapture + 5000 && retrySel.mvValid && !retrySel.reusePreviousDepth &&
++          afterRetry.state == SyncState::Locked && afterRetry.match.frame == 84 &&
++          afterRetry.waitCalls == 3 && afterRetry.waitHits == 2);
++
++    // COAST with a live stream must also wait for the expected frame instead of
++    // immediately skipping and cascading into depth-hold.
++    run.cells.fill(AuxCell{0,0,16384});
++    const auto coastFrame = run.publish(85,target);
++    const auto coastSel = coastFrame ? run.select(thumb,coastFrame) : aux::Selection{};
++    const auto inCoast = run.input.syncStats();
++    std::atomic<bool> coastArmed{false};
++    std::atomic<uint64_t> coastSendAt{0};
++    uint64_t coastRx = 0;
++    std::thread coastSender([&] {
++        coastArmed.store(true);
++        while (!coastSendAt.load()) YieldProcessor();
++        const auto due = coastSendAt.load();
++        while (aux::qpcUs() < due) YieldProcessor();
++        coastRx = run.publish(86,target);
++    });
++    while (!coastArmed.load()) YieldProcessor();
++    const auto coastCapture = aux::qpcUs();
++    coastSendAt.store(coastCapture + 1500);
++    const bool coastHit = coastSel.mvValid && run.input.waitForExpectedFrame(0,{});
++    const auto coastAfterSel = run.select(thumb,coastCapture);
++    coastSender.join();
++    const auto afterCoast = run.input.syncStats();
++    check("aux-wait: active stream waits during COAST tracking without depth-hold",
++          inCoast.state == SyncState::Coast && coastHit && coastRx >= coastCapture + 1500 &&
++          coastAfterSel.mvValid && !coastAfterSel.reusePreviousDepth && afterCoast.match.frame == 86 &&
++          afterCoast.waitCalls == 4 && afterCoast.waitHits == 3);
++
++    // Stale/paused stream (active-stream retry after a single miss): publish 87
++    // late while absentMisses==1 (moving capture advanced expectedFrame 87->88)
++    // and confirm wait resumes for 88!
++    aux::LumaThumb shifted = thumb;
++    for (auto& px : shifted.y) px = uint8_t(std::min(255, int(px) + 12));
++    const auto miss87Begin = aux::qpcUs();
++    const bool miss87TimedOut = !run.input.waitForExpectedFrame(0,{});
++    const auto miss87Sel = run.select(shifted,miss87Begin); // moving -> expectedFrame advances 87 -> 88, absentMisses=1
++    const auto late87 = run.publish(87,target); // stream IS alive; latestFrame advances 86 -> 87
++    std::atomic<bool> recovArmed{false};
++    std::atomic<uint64_t> recovSendAt{0};
++    uint64_t recovRx = 0;
++    std::thread recovSender([&] {
++        recovArmed.store(true);
++        while (!recovSendAt.load()) YieldProcessor();
++        const auto due = recovSendAt.load();
++        while (aux::qpcUs() < due) YieldProcessor();
++        recovRx = run.publish(88,target);
++    });
++    while (!recovArmed.load()) YieldProcessor();
++    const auto recovCapture = aux::qpcUs();
++    recovSendAt.store(recovCapture + 1500);
++    const bool recovHit = miss87TimedOut && miss87Sel.reusePreviousDepth && late87 &&
++                          run.input.waitForExpectedFrame(0,{});
++    const auto recovSel = run.select(thumb,recovCapture);
++    recovSender.join();
++    const auto afterRecov = run.input.syncStats();
++    check("aux-wait: active stream resumes waiting when prior frame arrives late (absentMisses=1)",
++          recovHit && recovRx >= recovCapture + 1500 && recovSel.mvValid && !recovSel.reusePreviousDepth &&
++          afterRecov.match.frame == 88 && afterRecov.waitCalls == 6 && afterRecov.waitHits == 4);
 +}
 +
 +} // namespace luma_sync_test
@@ -16310,7 +16470,7 @@ index 6556cf4..d65ef8d 100644
  
      using FrameGenFn = std::function<void(AVFrame* f, double frameTime)>;
 diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
-index aeb175a..2f9df7a 100644
+index aeb175a..75e64fb 100644
 --- a/tests/integration/GuidanceProviderTests.cpp
 +++ b/tests/integration/GuidanceProviderTests.cpp
 @@ -3,12 +3,27 @@
@@ -16376,7 +16536,7 @@ index aeb175a..2f9df7a 100644
      back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
      list->ResourceBarrier(1, &back);
      list->Close();
-@@ -92,28 +107,1485 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
+@@ -92,28 +107,1497 @@ bool readbackFirstPixels(gfx::D3D12DeviceContext& ctx, ID3D12Resource* tex,
      ctx.directQueue()->Signal(ctx.fence(), v);
      if (!ctx.waitForFenceValue(v)) { return false; }
  
@@ -16789,8 +16949,20 @@ index aeb175a..2f9df7a 100644
 +    check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
 +          relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
 +    check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
-+    // Remove the future-cut fixture before testing exact expected CUT below.
++    // Remove the future-cut fixture before testing warm tied pan & exact expected CUT below.
 +    distract(0,0,futureCut,captureUs-175'000);
++    // Warm tied constant-rate pan (adjacent frames share identical MV within the
++    // warm window) must break the tie via the tight +-12ms prior in 2 matches
++    // instead of stalling in SEARCH until the player stops moving.
++    (void)sample(0, {}, true);
++    distract(6, 0, frame + 8, captureUs - 65'000); // same MV inside +-65ms window, 25ms off learnedLeadMs=40ms
++    const auto tieRelock0 = moving(6, 6);
++    distract(6, 0, frame + 8, captureUs - 65'000);
++    const auto tieRelock1 = moving(6, 6);
++    check("aux-sync: warm tied constant-rate pan re-locks via tight prior in two matches",
++          !tieRelock0.depthValid && tieRelock1.mvValid && input.syncStats().state == Locked &&
++          input.syncStats().match.frame == frame);
++    distract(0, 0, frame + 8, captureUs - 175'000);
 +    const auto cut = moving(0,0,aux::FLAG_CUT);
 +    check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
 +    check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);
@@ -17869,7 +18041,7 @@ index aeb175a..2f9df7a 100644
      std::printf("guidance-provider: zero provider initialize\n");
      GuidanceConfig cfg;
      cfg.workingWidth = 1920;
-@@ -177,6 +1649,46 @@ int main() {
+@@ -177,6 +1661,46 @@ int main() {
          check("zero:confidence-gpu-all-zero", false);
      }
  

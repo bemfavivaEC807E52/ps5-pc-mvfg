@@ -37,6 +37,8 @@ public:
     Stats stats() const;
     bool hasReached(uint32_t stream, uint32_t frame) const;
     bool streamChanged(uint32_t stream) const;
+    uint32_t latestFrame(uint32_t stream) const;
+    bool isRecent(uint32_t stream, uint64_t nowUs, uint64_t maxIdleUs) const;
     // Callers keep their shared_ptr<AuxUdpReceiver> alive throughout the wait.
     // The receiver joins its publisher and closes the event on final release.
     bool waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const;

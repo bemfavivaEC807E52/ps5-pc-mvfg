@@ -180,13 +180,13 @@ R0 = mean |Y_cur − Y_prev|                              （缩略图中心区�
 
 | 机制 | 实现逻辑（对应源码） |
 |---|---|
-| **SEARCH → LOCKED** | 冷启动需连续 3 对匹配成功，已学到延迟后仅需 2 对；冷启门槛 `ρ ≤ 0.75` 且领先次优候选至少 `0.08`，热重锁放宽至 `ρ ≤ 0.80` / 差值 `0.05` |
+| **SEARCH → LOCKED** | 冷启动需连续 3 对匹配成功，已学到延迟后仅需 2 对；冷启门槛 `ρ ≤ 0.75` 且领先次优候选至少 `0.08`，热重锁放宽至 `ρ ≤ 0.80` / 差值 `0.05`，并在匀速运动导致相邻候选平分时以 `learnedLeadMs ± 12 ms` 紧先验打破僵局（`VGA5.7.2`） |
 | **学习链路提前量（QPC 微秒）** | 桥接器与 Veyra 均使用 `QueryPerformanceCounter` 微秒时间戳（`VGM2` 的 `receivedUs` 与 `captureUs`），消除 15.6 ms 系统时钟格点量化；按流维护 `learnedLeadMs` 指数滑动平均（`α = 0.10`，限幅 `0–350 ms`），实机稳定收敛在 **`30–35 ms`** |
 | **±65 ms 热重锁窗口** | 学到链路延迟后，重锁搜索仅考察距离 `learnedLeadMs` ±65 ms 内的候选帧，既快又不易误锁 |
 | **静止与切镜后按 `lead` 取数** | 已知 `learnedLeadMs` 且画面静止（`R0 < 0.004`）或刚发生切镜时，直接按最接近 `learnedLeadMs` 的有效候选锚定（不污染 `learnedLeadMs`）；若画面静止而候选运动矢量中位数 `≥ 2.0` 渲染像素则自动拒绝，防止静态 2D 菜单误吃运动 3D 数据 |
 | **LOCKED 锁帧与 `lag` 滞后守门** | 沿预期下一帧连续递进；偏移 `±1/±2` 帧需要**连续 3 次明确胜出**（活跃运动 `R0 ≥ 0.015`、同方向、领先 ≥ `0.15`）才移相。运动中高残差但无明确更优候选时，按 `lead` 刷新新鲜深度并回退 MV，避免无限期冻结旧深度 |
 | **COAST 与低运动保持** | 画面静止（`R0 < 0.004`）或低运动噪点期（`R0 < 0.015`）平稳保持，除非出现显著反超候选 |
-| **断包保深度容错** | 针对网络断流/主机暂停单独设有 **8 帧 `absentMisses` 预算**，期间保深度（`depthHoldCount`、`seed=0`），超限后退回 `SEARCH` |
+| **断包保深度与低余量等包** | 针对网络断流/主机暂停单独设有 **8 帧 `absentMisses` 预算**，期间保深度（`depthHoldCount`、`seed=0`），超限后退回 `SEARCH`。在 `LOCKED`/`COAST` 且 UDP 活跃（`≤ 80 ms`）时支持短暂等包（默认 `3.5 ms`，当瞬时或学习 `leadMs < 12 ms` 时自动扩至 `7.5 ms`，可用 `VEYRA_AUX_WAIT_MS` 覆写），并仅在 UDP 帧号确实推进时允许有限重试（`VGA5.7.1`/`VGA5.7.2`） |
 | **切镜处理** | `FLAG_CUT` 当帧重置 FG 历史（`seed=1`），随后借助已学习的 `lead` 在 1–2 帧内快速恢复原生引导 |
 
 Veyra 每秒输出一条 `aux-sync` 状态日志，包含小数 `leadMs`、`learnedLeadMs`、活跃运动 `leadJitterMs`、`R0`、`rhoE`、`rhoBest`、`slips`、`matched`、`mvFallback`、`depthHoldCount`、`mode` 以及 `lag` 校验计数（`checked`、`clear`、`own`、`minus1`、`minus2`、`plus1`、`plus2`）。
@@ -525,7 +525,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.5 + 保留 v2.2.4 / v2.2.3）──
 │   ├── veyra-v2.2.5-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.5 (4be50a1) 的合并补丁
-│   ├── patches-v225/0001…0031-*.patch    v2.2.5 完整 31 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v225/0001…0042-*.patch    v2.2.5 完整 42 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.4-aux-guidance.patch   上一版 v2.2.4 (d4f731f) 合并补丁
 │   ├── patches-v224/0001…0015-*.patch    上一版 v2.2.4 15 提交 `git am` 补丁序列
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁
@@ -669,7 +669,7 @@ git apply ../ps5-pc-mvfg/veyra-patch/veyra-v2.2.5-aux-guidance.patch
 
 | 测试套件 | 覆盖范围 | 结果 |
 |---|---|---|
-| `GuidanceProviderTests` (`veyra_guidance_tests`) | 光学标记解码、亮度缩略图（行序 SIMD 快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（Rank-ZNCC 视觉亮度指纹同步 + 竞争候选/静止时序守门、锁帧/滑行/静止与切镜按 `lead` 取数、3 次胜出 `lag` 滞后、学习延迟、断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid`/稀疏背景/解析式相机融合、5 点象限色彩匹配、`AuxClean` 3×3 离散去孤点及间歇误选不误锁 HUD 回归、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`193 / 193`** 通过（v2.2.5） |
+| `GuidanceProviderTests` (`veyra_guidance_tests`) | 光学标记解码、亮度缩略图（行序 SIMD 快路径与通用路径、NV12/P010、翻转步长）、`VGM2` QPC 微秒精度与 `VGM1` 拒绝、同步状态机（Rank-ZNCC 视觉亮度指纹同步 + 竞争候选/静止时序守门、锁帧/滑行/静止与切镜按 `lead` 取数、`±12 ms` 热搜破平局、低余量 `7.5 ms` UDP 等包、3 次胜出 `lag` 滞后、学习延迟、断包容错）、配对抓取与 `--replay`、`raw`/`native`/`hybrid`/稀疏背景/解析式相机融合、`VGA4` UI 掩膜、`VGA5` 4×4 深度掩码 + `VGA5.4` TAA 抖动对齐 + `VGA5.5–5.7` 稀疏色提示与高速转圈回归、`AuxClean` 3×3 离散去孤点、相机拟合生命周期、NR 反向深度与 FG 正向深度、HUD 锁存、MV 爆发保深度 | RTX 4090 上 **`340 / 340`** 通过（v2.2.5 / VGA5.7.2） |
 | `AuxUdpTests` (`veyra_aux_udp_tests`) | 内嵌 C++ UDP 接收器（`AuxUdpReceiver`）与 `Vga2Decoder`（`VGA3`/`VGA2`/`VGA1` 条带解码、ZigZag/XOR 反差分、`16×9` 亮度指纹与稀疏背景解包、源 IP 过滤、CRC/坏分片、乱序重组、无锁环形队列交接） | RTX 4090 上 **`8 / 8`** 通过（v2.2.5） |
 | `RepairFgTests` (`sr3-aux-protected-vga3`) | RTX 4090 实卡同时开启 SR（`1080p→4K`）+ DLSSNR + DLSS-G 3× 与 VGA3 外部引导的端到端读回及帧池租约保护验证 | **全部通过**（`sr=12 nr=12 generated=20/20`） |
 | `test_vga3_codec.cpp` | PS5 `VGA3` ZigZag 差分编码、`16×9` 亮度指纹量化、稀疏背景抽样与容量边界宿主单元测试 | **全部通过** |

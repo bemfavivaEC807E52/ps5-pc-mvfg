@@ -146,7 +146,7 @@ void testArrivalWait(gfx::D3D12DeviceContext& ctx, const aux::LumaThumb& thumb,
         last = now;
         ++slices;
     };
-    constexpr uint64_t budgetUs = 3500, jitterUs = 500;
+    constexpr uint64_t budgetUs = 7500, jitterUs = 500;
     const auto begin = aux::qpcUs();
     last = begin;
     const bool timedOut = !run.input.waitForExpectedFrame(0,checkpoint);
@@ -164,13 +164,102 @@ void testArrivalWait(gfx::D3D12DeviceContext& ctx, const aux::LumaThumb& thumb,
     std::printf("aux-wait: timeoutUs=%llu slices=%u longestUs=%llu waitCalls=%llu waitHits=%llu\n",
                 static_cast<unsigned long long>(elapsed),beforeRepeat,static_cast<unsigned long long>(longest),
                 static_cast<unsigned long long>(afterRepeat.waitCalls),static_cast<unsigned long long>(afterRepeat.waitHits));
-    check("aux-wait: default 3500us deadline returns to preview at each 500us slice",
-          timedOut && beforeRepeat >= 4 && longest <= aux::waitSliceUs + jitterUs &&
+    check("aux-wait: tight-phase 7500us deadline returns to preview at each 500us slice",
+          timedOut && beforeRepeat >= 10 && longest <= aux::waitSliceUs + jitterUs &&
           elapsed >= budgetUs && elapsed <= budgetUs + jitterUs && afterTimeout.waitCalls == 2);
     check("aux-wait: consecutive misses in LOCKED spend only one wait budget",
           firstMissing.reusePreviousDepth && afterTimeout.state == SyncState::Locked &&
           skipped && repeated.reusePreviousDepth && slices == beforeRepeat &&
           afterRepeat.waitCalls == 2 && afterRepeat.waitHits == 1 && afterRepeat.depthHoldCount == 2);
+
+    // Because static hitch kept expectedFrame at 83 across both misses, publishing
+    // 83 now advances latestFrame past the timeout (82 -> 83) so a 5.0 ms delayed
+    // next frame (84) resumes waiting and lands inside the 7.5 ms tight-phase budget.
+    const auto latePrev = run.publish(83,target);
+    const auto latePrevSel = latePrev ? run.select(thumb,latePrev) : aux::Selection{};
+    // Force a single miss on 84 -> timeout records latest=83, then publish 84 late -> 85 arrives 5ms late.
+    // Even simpler: verify directly from absentMisses=2 by advancing expected via one moving capture, OR
+    // verify 5.0 ms tight-phase arrival directly on 84 after 83 restores lock!
+    std::atomic<bool> retryArmed{false};
+    std::atomic<uint64_t> retrySendAt{0};
+    uint64_t retryRx = 0;
+    std::thread retrySender([&] {
+        retryArmed.store(true);
+        while (!retrySendAt.load()) YieldProcessor();
+        const auto due = retrySendAt.load();
+        while (aux::qpcUs() < due) YieldProcessor();
+        retryRx = run.publish(84,target);
+    });
+    while (!retryArmed.load()) YieldProcessor();
+    const auto retryCapture = aux::qpcUs();
+    retrySendAt.store(retryCapture + 5000);
+    const bool retryHit = latePrevSel.mvValid && run.input.waitForExpectedFrame(0,{});
+    const auto retrySel = run.select(thumb,retryCapture);
+    retrySender.join();
+    const auto afterRetry = run.input.syncStats();
+    check("aux-wait: tight-phase 7.5ms budget catches a 5.0ms delayed frame without depth-hold",
+          retryHit && retryRx >= retryCapture + 5000 && retrySel.mvValid && !retrySel.reusePreviousDepth &&
+          afterRetry.state == SyncState::Locked && afterRetry.match.frame == 84 &&
+          afterRetry.waitCalls == 3 && afterRetry.waitHits == 2);
+
+    // COAST with a live stream must also wait for the expected frame instead of
+    // immediately skipping and cascading into depth-hold.
+    run.cells.fill(AuxCell{0,0,16384});
+    const auto coastFrame = run.publish(85,target);
+    const auto coastSel = coastFrame ? run.select(thumb,coastFrame) : aux::Selection{};
+    const auto inCoast = run.input.syncStats();
+    std::atomic<bool> coastArmed{false};
+    std::atomic<uint64_t> coastSendAt{0};
+    uint64_t coastRx = 0;
+    std::thread coastSender([&] {
+        coastArmed.store(true);
+        while (!coastSendAt.load()) YieldProcessor();
+        const auto due = coastSendAt.load();
+        while (aux::qpcUs() < due) YieldProcessor();
+        coastRx = run.publish(86,target);
+    });
+    while (!coastArmed.load()) YieldProcessor();
+    const auto coastCapture = aux::qpcUs();
+    coastSendAt.store(coastCapture + 1500);
+    const bool coastHit = coastSel.mvValid && run.input.waitForExpectedFrame(0,{});
+    const auto coastAfterSel = run.select(thumb,coastCapture);
+    coastSender.join();
+    const auto afterCoast = run.input.syncStats();
+    check("aux-wait: active stream waits during COAST tracking without depth-hold",
+          inCoast.state == SyncState::Coast && coastHit && coastRx >= coastCapture + 1500 &&
+          coastAfterSel.mvValid && !coastAfterSel.reusePreviousDepth && afterCoast.match.frame == 86 &&
+          afterCoast.waitCalls == 4 && afterCoast.waitHits == 3);
+
+    // Stale/paused stream (active-stream retry after a single miss): publish 87
+    // late while absentMisses==1 (moving capture advanced expectedFrame 87->88)
+    // and confirm wait resumes for 88!
+    aux::LumaThumb shifted = thumb;
+    for (auto& px : shifted.y) px = uint8_t(std::min(255, int(px) + 12));
+    const auto miss87Begin = aux::qpcUs();
+    const bool miss87TimedOut = !run.input.waitForExpectedFrame(0,{});
+    const auto miss87Sel = run.select(shifted,miss87Begin); // moving -> expectedFrame advances 87 -> 88, absentMisses=1
+    const auto late87 = run.publish(87,target); // stream IS alive; latestFrame advances 86 -> 87
+    std::atomic<bool> recovArmed{false};
+    std::atomic<uint64_t> recovSendAt{0};
+    uint64_t recovRx = 0;
+    std::thread recovSender([&] {
+        recovArmed.store(true);
+        while (!recovSendAt.load()) YieldProcessor();
+        const auto due = recovSendAt.load();
+        while (aux::qpcUs() < due) YieldProcessor();
+        recovRx = run.publish(88,target);
+    });
+    while (!recovArmed.load()) YieldProcessor();
+    const auto recovCapture = aux::qpcUs();
+    recovSendAt.store(recovCapture + 1500);
+    const bool recovHit = miss87TimedOut && miss87Sel.reusePreviousDepth && late87 &&
+                          run.input.waitForExpectedFrame(0,{});
+    const auto recovSel = run.select(thumb,recovCapture);
+    recovSender.join();
+    const auto afterRecov = run.input.syncStats();
+    check("aux-wait: active stream resumes waiting when prior frame arrives late (absentMisses=1)",
+          recovHit && recovRx >= recovCapture + 1500 && recovSel.mvValid && !recovSel.reusePreviousDepth &&
+          afterRecov.match.frame == 88 && afterRecov.waitCalls == 6 && afterRecov.waitHits == 4);
 }
 
 } // namespace luma_sync_test

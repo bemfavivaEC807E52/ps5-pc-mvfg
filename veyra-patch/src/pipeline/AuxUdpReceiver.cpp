@@ -237,6 +237,7 @@ struct AuxUdpReceiver::Impl {
     uint32_t peerAddress = 0;
     std::jthread worker;
     std::atomic<uint64_t> latestPublished{0};
+    std::atomic<uint64_t> latestPublishedUs{0};
     HANDLE publishEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::array<RingSlot, slots> ring;
     std::array<Assembly, 4> pending;
@@ -366,8 +367,10 @@ struct AuxUdpReceiver::Impl {
         // One publisher. An older assembly can finish after a more recent
         // frame in a different slot; never move this stream backwards.
         const auto last = latestPublished.load(std::memory_order_relaxed);
-        if (uint32_t(last >> 32) != entry.stream || int32_t(entry.frame - uint32_t(last)) > 0)
+        if (uint32_t(last >> 32) != entry.stream || int32_t(entry.frame - uint32_t(last)) > 0) {
+            latestPublishedUs.store(entry.receivedUs, std::memory_order_relaxed);
             latestPublished.store(frameKey(entry), std::memory_order_release);
+        }
         if (publishEvent) SetEvent(publishEvent);
         completed.fetch_add(1, std::memory_order_release);
     }
@@ -562,6 +565,18 @@ bool AuxUdpReceiver::hasReached(uint32_t stream, uint32_t frame) const {
 bool AuxUdpReceiver::streamChanged(uint32_t stream) const {
     const auto current = uint32_t(impl_->latestPublished.load(std::memory_order_acquire) >> 32);
     return current && current != stream;
+}
+
+uint32_t AuxUdpReceiver::latestFrame(uint32_t stream) const {
+    const auto last = impl_->latestPublished.load(std::memory_order_acquire);
+    return stream && uint32_t(last >> 32) == stream ? uint32_t(last) : 0;
+}
+
+bool AuxUdpReceiver::isRecent(uint32_t stream, uint64_t nowUs, uint64_t maxIdleUs) const {
+    const auto last = impl_->latestPublished.load(std::memory_order_acquire);
+    if (!stream || uint32_t(last >> 32) != stream) return false;
+    const auto ts = impl_->latestPublishedUs.load(std::memory_order_relaxed);
+    return ts && nowUs >= ts && nowUs - ts <= maxIdleUs;
 }
 
 bool AuxUdpReceiver::waitForFrame(uint32_t stream, uint32_t frame, unsigned timeoutUs) const {

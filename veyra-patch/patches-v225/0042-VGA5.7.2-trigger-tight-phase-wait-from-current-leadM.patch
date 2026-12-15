@@ -1,0 +1,100 @@
+From de6ddde28a210999efaafdd8374fe08bb0dcd56a Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:34:06 +0800
+Subject: [PATCH 42/42] VGA5.7.2: trigger tight-phase wait from current leadMs
+ and break warm SEARCH ties via +-12ms prior
+
+---
+ src/pipeline/AuxGuidance.cpp                | 31 ++++++++++++++++++---
+ tests/integration/GuidanceProviderTests.cpp | 14 +++++++++-
+ 2 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index fe01fb3..bf1d925 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -658,8 +658,11 @@ struct CleanSync {
+             return eligible(c) && withinLead(c,current);
+         });
+         Candidate* best = nullptr;
++        Candidate* tightPrior = nullptr;
++        double tightPriorErr = 12.0;
+         float bestScore = INFINITY;
+         float runnerUpScore = INFINITY;
++        float tightPriorScore = INFINITY;
+         for (auto& c : candidates) {
+             if (!eligible(c) || (gateLead && !withinLead(c,current))) continue;
+             const float score = residual(current, previous, &c) / std::max(stats.r0, 1e-4f);
+@@ -668,10 +671,29 @@ struct CleanSync {
+                 bestScore = score;
+                 best = &c;
+             } else runnerUpScore = std::min(runnerUpScore,score);
++            if (warm && score <= warmSearchThreshold) {
++                const double err = std::abs(lead(c, current) - stats.learnedLeadMs);
++                if (err <= tightPriorErr &&
++                    (!tightPrior || err < tightPriorErr || c.entry.frame > tightPrior->entry.frame)) {
++                    tightPriorErr = err;
++                    tightPrior = &c;
++                    tightPriorScore = score;
++                }
++            }
+         }
+         stats.rhoBest = best ? bestScore : -1;
+-        if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) ||
+-            runnerUpScore - bestScore < (warm ? warmSearchMargin : searchMargin)) {
++        const bool marginOk = best && runnerUpScore - bestScore >= (warm ? warmSearchMargin : searchMargin);
++        if (best && bestScore <= (warm ? warmSearchThreshold : searchThreshold) && !marginOk && tightPrior) {
++            // Steady-speed walking or panning ties adjacent frames' warps; break
++            // the tie using the candidate sitting tightly (< half a 40 FPS period)
++            // on the learned lead while still requiring streak >= 2 below.
++            best = tightPrior;
++            bestScore = tightPriorScore;
++            stats.rhoBest = tightPriorScore;
++        } else if (!best || bestScore > (warm ? warmSearchThreshold : searchThreshold) || !marginOk) {
++            best = nullptr;
++        }
++        if (!best) {
+             streak = searchFrame = 0;
+             return nullptr;
+         }
+@@ -1309,8 +1331,9 @@ bool Input::waitForExpectedFrame(unsigned parity, const std::function<void()>& c
+     const uint64_t startUs = qpcUs();
+     if (!allowRetryWait || !p.udp->isRecent(stream, startUs, activeStreamMaxAgeUs)) return false;
+ 
+-    const unsigned budgetUs = (!p.waitUsExplicit && sync.stats.hasLearnedLead &&
+-                               sync.stats.learnedLeadMs < tightPhaseLeadMs)
++    const bool tightPhase = (sync.stats.hasLearnedLead && sync.stats.learnedLeadMs < tightPhaseLeadMs) ||
++                            (sync.stats.match.frame != 0 && sync.stats.leadMs < tightPhaseLeadMs);
++    const unsigned budgetUs = (!p.waitUsExplicit && tightPhase)
+                                   ? std::max(p.waitUs, tightPhaseWaitUs)
+                                   : p.waitUs;
+     const uint64_t deadline = startUs + budgetUs;
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 2f9df7a..75e64fb 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -511,8 +511,20 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
+     check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
+           relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
+     check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
+-    // Remove the future-cut fixture before testing exact expected CUT below.
++    // Remove the future-cut fixture before testing warm tied pan & exact expected CUT below.
+     distract(0,0,futureCut,captureUs-175'000);
++    // Warm tied constant-rate pan (adjacent frames share identical MV within the
++    // warm window) must break the tie via the tight +-12ms prior in 2 matches
++    // instead of stalling in SEARCH until the player stops moving.
++    (void)sample(0, {}, true);
++    distract(6, 0, frame + 8, captureUs - 65'000); // same MV inside +-65ms window, 25ms off learnedLeadMs=40ms
++    const auto tieRelock0 = moving(6, 6);
++    distract(6, 0, frame + 8, captureUs - 65'000);
++    const auto tieRelock1 = moving(6, 6);
++    check("aux-sync: warm tied constant-rate pan re-locks via tight prior in two matches",
++          !tieRelock0.depthValid && tieRelock1.mvValid && input.syncStats().state == Locked &&
++          input.syncStats().match.frame == frame);
++    distract(0, 0, frame + 8, captureUs - 175'000);
+     const auto cut = moving(0,0,aux::FLAG_CUT);
+     check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
+     check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);
+-- 
+2.55.0.windows.5
+

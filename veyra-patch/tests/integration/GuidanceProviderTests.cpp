@@ -511,8 +511,20 @@ void testCleanSync(gfx::D3D12DeviceContext& ctx) {
     check("aux-sync: learned lead gates warm candidates and re-locks in two matches",!relock0.depthValid &&
           relock1.mvValid && input.syncStats().match.frame == frame && input.syncStats().slips == 0);
     check("aux-sync: early sideband cut does not interrupt warm SEARCH",!relock0.cut && !relock1.cut);
-    // Remove the future-cut fixture before testing exact expected CUT below.
+    // Remove the future-cut fixture before testing warm tied pan & exact expected CUT below.
     distract(0,0,futureCut,captureUs-175'000);
+    // Warm tied constant-rate pan (adjacent frames share identical MV within the
+    // warm window) must break the tie via the tight +-12ms prior in 2 matches
+    // instead of stalling in SEARCH until the player stops moving.
+    (void)sample(0, {}, true);
+    distract(6, 0, frame + 8, captureUs - 65'000); // same MV inside +-65ms window, 25ms off learnedLeadMs=40ms
+    const auto tieRelock0 = moving(6, 6);
+    distract(6, 0, frame + 8, captureUs - 65'000);
+    const auto tieRelock1 = moving(6, 6);
+    check("aux-sync: warm tied constant-rate pan re-locks via tight prior in two matches",
+          !tieRelock0.depthValid && tieRelock1.mvValid && input.syncStats().state == Locked &&
+          input.syncStats().match.frame == frame);
+    distract(0, 0, frame + 8, captureUs - 175'000);
     const auto cut = moving(0,0,aux::FLAG_CUT);
     check("aux-sync: expected cut rejects depth and resets tracking", cut.cut && !cut.depthValid && input.syncStats().state == Search);
     check("aux-sync: reacquires the first moving pair beyond the cut",moving(2,2).mvValid && moving(3,3).mvValid);

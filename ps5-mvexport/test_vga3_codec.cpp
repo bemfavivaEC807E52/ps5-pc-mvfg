@@ -645,6 +645,54 @@ void test_sparse_rank(const std::filesystem::path* directory)
                 limb.size(), rest, slow);
 }
 
+// The rank is the motion difference alone. It knows neither depth nor place,
+// so it does not prefer a character: 32768 cells of a background whose layers
+// move 3 pixels apart fill the map, and the 320 cells of a character in front
+// of it, whose layers move 2 pixels apart, are the ones left out. They are
+// the cells that lose least without their far layer, and the floor says so.
+void test_rank_is_motion_alone()
+{
+    const uint32_t gw = vga3::v5_width, gh = vga3::v5_height, limit = vga3::v55_sparse_limit;
+    Cells cells(gw * gh);
+    for (auto& cell : cells)
+        cell = {0, 0x200u, 0, 0xffff0000u};
+    // The character comes first in wire order and is the closest thing in the frame.
+    std::vector<uint32_t> character;
+    for (uint32_t y = 0; y < 40; ++y)
+        for (uint32_t x = 236; x < 244; ++x)
+        {
+            character.push_back(y * gw + x);
+            cells[character.back()] = {32, 0xf000u, 0, 0x0f0f0200u};
+        }
+    const uint32_t first = 100 * gw;
+    for (uint32_t i = first; i < first + limit; ++i)
+        cells[i] = {48, 0x4b0u, 0, 0x0f0f0200u};
+    vga3::Workspace& workspace = scratch;
+    Bytes wire(vga3::max_vga55_payload, 0x96);
+    const auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(),
+                                                   wire.size() - vga3::frame_ext55_bytes, workspace, nullptr, limit);
+    require(vga3::sparse_rank(cells[first]) == 36 && vga3::sparse_rank(cells[character[0]]) == 16 &&
+            reference_rank(cells[first]) == 36 && reference_rank(cells[character[0]]) == 16,
+            "3 px is rank 36 and 2 px is rank 16, whatever the depth");
+    require(payload.bytes && (payload.flags & vga3::has_sparse_truncated) && get_be16(wire.data() + 2) == limit &&
+            payload.sparse_hits == limit + character.size() && payload.sparse_floor == 17,
+            "a background of rank 36 that fills the map states a floor of 17");
+    uint32_t floor = 0;
+    const auto kept = reference_sparse(cells, limit, floor);
+    require(floor == 17 && kept.size() == limit && kept.front() == first && kept.back() == first + limit - 1,
+            "the reference keeps the background and none of the character");
+    const uint8_t* pos = wire.data() + 8 + vga3::fingerprint_bytes + get_be32(wire.data() + 4);
+    const auto planes = read_block(pos, wire.data() + payload.bytes, limit * 11);
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < limit; ++i)
+    {
+        index += uint32_t(planes[i]) | (uint32_t(planes[limit + i]) << 8) | (uint32_t(planes[2 * limit + i]) << 16);
+        require(index == first + i, "every cell sent is a background cell, in wire order");
+    }
+    std::printf("VGA5.5 rank motion-only limit=%u background=%u@36 kept=%u character=%zu@16 kept=0 floor=17 exact\n",
+                limit, limit, limit, character.size());
+}
+
 // The largest VGA5.5 payload: 640x360 noise with a full map. Only the index
 // deltas of so dense a map still compress.
 void test_vga55_bound()
@@ -807,6 +855,7 @@ int main(int argc, char** argv)
         test_vga5(vga3::v5_width, vga3::v5_height, 32769, true, nullptr, vga3::v55_sparse_limit);
         test_vga5(vga3::v5_width, vga3::v5_height, 60000, false, nullptr, vga3::v55_sparse_limit);
         test_sparse_rank(argc > 1 ? &directory : nullptr);
+        test_rank_is_motion_alone();
         test_vga55_bound();
         test_frame_ext(0, false);
         test_frame_ext(64, false);

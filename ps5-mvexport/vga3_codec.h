@@ -13,6 +13,9 @@ constexpr uint32_t v5_width = 480, v5_height = 270;
 constexpr uint32_t max_width = 640, max_height = 360;
 static_assert(v5_width <= max_width && v5_height <= max_height);
 constexpr uint32_t v5_sparse_limit = 12288, v5_sparse_cell_bytes = 11;
+// VGA5.5 carries up to a quarter of the 480x270 map and ranks the cells of a
+// map that is still too large.
+constexpr uint32_t v55_sparse_limit = 32768;
 constexpr uint32_t strip_rows = 32;
 constexpr uint32_t fingerprint_width = 16;
 constexpr uint32_t fingerprint_height = 9;
@@ -34,6 +37,12 @@ static_assert(ui_raw_bytes == 129600 && max_payload == 512288 && max_vga5_payloa
 constexpr size_t frame_ext_bytes = 8;
 constexpr uint8_t frame_ext_version = 1;
 constexpr size_t max_vga54_payload = max_vga5_payload + frame_ext_bytes;
+// VGA5.5 adds the floor of a truncated sparse map to that block.
+constexpr size_t frame_ext55_bytes = 10;
+constexpr uint8_t frame_ext55_version = 2;
+constexpr size_t max_vga55_payload = max_vga5_payload +
+    (v55_sparse_limit - v5_sparse_limit) * v5_sparse_cell_bytes + frame_ext55_bytes;
+static_assert(max_vga55_payload == 1872730);
 
 constexpr uint8_t has_luma_fp = 0x04;
 constexpr uint8_t has_sparse_bg = 0x08;
@@ -50,14 +59,18 @@ static_assert(sizeof(Cell) == 16);
 
 struct Workspace {
     static constexpr size_t strip = strip_rows * max_width * 6;
-    static constexpr size_t sparse = v5_sparse_limit * v5_sparse_cell_bytes;
+    static constexpr size_t sparse = v55_sparse_limit * v5_sparse_cell_bytes;
     uint8_t planes[strip > sparse ? strip : sparse];
 };
-static_assert(sizeof(Workspace::planes) == 135168 && legacy_sparse_limit * 9 <= sizeof(Workspace::planes));
+static_assert(sizeof(Workspace::planes) == 360448 && legacy_sparse_limit * 9 <= sizeof(Workspace::planes));
 
 struct Payload {
     size_t bytes;
     uint8_t flags;
+    // VGA5 only. A truncated map holds every mixed cell whose sparse_rank is
+    // at least sparse_floor. Zero when complete, 0xffff when it holds no such set.
+    uint16_t sparse_floor;
+    uint32_t sparse_hits; // mixed cells before the limit
 };
 
 inline void store_be16(uint8_t* out, uint16_t value)
@@ -174,15 +187,27 @@ inline void make_fingerprint(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     }
 }
 
+// Four times the squared motion difference between a mixed cell's two layers,
+// in render pixels and capped at 16 bits. Without its far layer a cell moves
+// its background by that difference, so a truncated VGA5 map keeps the cells
+// where it is largest.
+inline uint32_t sparse_rank(const Cell& cell)
+{
+    const int64_t dx = int32_t(int16_t(cell.w0)) - int32_t(int16_t(cell.w2));
+    const int64_t dy = int32_t(int16_t(cell.w0 >> 16)) - int32_t(int16_t(cell.w2 >> 16));
+    const uint64_t rank = uint64_t(dx * dx + dy * dy) >> 6;
+    return rank < 0xffffu ? uint32_t(rank) : 0xffffu;
+}
+
 template<bool Mask16>
 inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
-                             size_t capacity, Workspace& workspace)
+                             size_t capacity, Workspace& workspace, uint32_t sparse_limit)
 {
     constexpr size_t primary_offset = 8 + fingerprint_bytes;
-    constexpr uint32_t sparse_limit = Mask16 ? v5_sparse_limit : legacy_sparse_limit;
     constexpr uint32_t sparse_bytes_per_cell = Mask16 ? v5_sparse_cell_bytes : 9u;
     if (capacity <= primary_offset || !cells || !output || !gw || gw > (Mask16 ? max_width : legacy_width) ||
-        !gh || gh > (Mask16 ? max_height : legacy_height))
+        !gh || gh > (Mask16 ? max_height : legacy_height) ||
+        sparse_limit > (Mask16 ? v55_sparse_limit : legacy_sparse_limit))
         return {};
     const size_t primary_bytes = encode_primary_strips<true>(
         cells, gw, gh, output + primary_offset, capacity - primary_offset, workspace);
@@ -197,6 +222,29 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     for (uint32_t i = 0; i < gw * gh; ++i)
         hits += eligible(cells[i]);
     const uint32_t count = hits < sparse_limit ? hits : sparse_limit;
+    // Every rank at or above floor is sent, and tie_keep of the tie_total
+    // cells one below it. Legacy maps and complete maps are all one tie.
+    uint32_t floor = 1, tie_keep = count, tie_total = hits;
+    const bool ranked = Mask16 && hits > sparse_limit;
+    if (ranked)
+    {
+        // Radix select the sparse_limit highest ranks, high byte first.
+        uint32_t coarse[256] = {}, fine[256] = {};
+        for (uint32_t i = 0; i < gw * gh; ++i)
+            if (eligible(cells[i]))
+                ++coarse[sparse_rank(cells[i]) >> 8];
+        uint32_t above = 0, high = 255, low = 255;
+        while (above + coarse[high] <= sparse_limit)
+            above += coarse[high--];
+        for (uint32_t i = 0; i < gw * gh; ++i)
+            if (eligible(cells[i]) && (sparse_rank(cells[i]) >> 8) == high)
+                ++fine[sparse_rank(cells[i]) & 255u];
+        while (above + fine[low] <= sparse_limit)
+            above += fine[low--];
+        floor = ((high << 8) | low) + 1;
+        tie_keep = sparse_limit - above;
+        tie_total = fine[low];
+    }
     size_t position = primary_offset + primary_bytes;
     if (count)
     {
@@ -206,11 +254,17 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
             const Cell& cell = cells[i];
             if (!eligible(cell))
                 continue;
-            // Select an evenly distributed subset while retaining wire order.
-            accumulator += count;
-            if (accumulator < hits)
+            const uint32_t rank = ranked ? sparse_rank(cell) : 0;
+            if (rank + 1 < floor)
                 continue;
-            accumulator -= hits;
+            if (rank + 1 == floor)
+            {
+                // Select an evenly distributed subset while retaining wire order.
+                accumulator += tie_keep;
+                if (accumulator < tie_total)
+                    continue;
+                accumulator -= tie_total;
+            }
             const uint32_t delta = i - previous_idx;
             previous_idx = i;
             workspace.planes[entry] = uint8_t(delta);
@@ -242,7 +296,7 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     store_be16(output + 2, uint16_t(count));
     store_be32(output + 4, uint32_t(primary_bytes));
     make_fingerprint(cells, gw, gh, output + 8);
-    return {position, flags};
+    return {position, flags, uint16_t(!ranked ? 0u : floor < 0xffffu ? floor : 0xffffu), hits};
 }
 
 // VGA4 and VGA5 use the same optional, little-endian packed UI words.
@@ -270,7 +324,7 @@ inline Payload append_ui(Payload payload, uint8_t* output, size_t capacity, cons
 inline Payload encode_vga3_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
                                    size_t capacity, Workspace& workspace)
 {
-    return encode_layers<false>(cells, gw, gh, output, capacity, workspace);
+    return encode_layers<false>(cells, gw, gh, output, capacity, workspace, legacy_sparse_limit);
 }
 
 inline Payload encode_vga4_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
@@ -281,9 +335,10 @@ inline Payload encode_vga4_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
 }
 
 inline Payload encode_vga5_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
-                                   size_t capacity, Workspace& workspace, const uint32_t* ui_words)
+                                   size_t capacity, Workspace& workspace, const uint32_t* ui_words,
+                                   uint32_t sparse_limit = v5_sparse_limit)
 {
-    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace);
+    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace, sparse_limit);
     return append_ui(prefix, output, capacity, ui_words);
 }
 
@@ -292,6 +347,7 @@ inline Payload encode_vga5_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
 struct FrameExt {
     int16_t jitter_x_q14, jitter_y_q14; // render pixels * 16384
     uint8_t upscaler;                   // 1 = fallback TAAU, 2 = PSSR
+    uint8_t version = frame_ext_version; // frame_ext55_version also sends Payload::sparse_floor
 };
 
 // VGA5 only. The length and version close the block so a receiver can find it
@@ -300,19 +356,24 @@ inline Payload append_frame_ext(Payload payload, uint8_t* output, size_t capacit
 {
     if (!payload.bytes)
         return payload;
+    const bool with_floor = ext.version == frame_ext55_version;
+    const size_t bytes = with_floor ? frame_ext55_bytes : frame_ext_bytes;
     if (!(payload.flags & has_sparse_mask16) || (payload.flags & has_frame_ext) ||
-        capacity < payload.bytes || capacity - payload.bytes < frame_ext_bytes)
+        (!with_floor && ext.version != frame_ext_version) ||
+        capacity < payload.bytes || capacity - payload.bytes < bytes)
         return {};
     auto* block = output + payload.bytes;
     store_be16(block, uint16_t(ext.jitter_x_q14));
     store_be16(block + 2, uint16_t(ext.jitter_y_q14));
     block[4] = ext.upscaler;
     block[5] = 0;
-    block[6] = uint8_t(frame_ext_bytes);
-    block[7] = frame_ext_version;
+    if (with_floor)
+        store_be16(block + 6, payload.sparse_floor);
+    block[bytes - 2] = uint8_t(bytes);
+    block[bytes - 1] = ext.version;
     output[1] |= 0x40u;
     payload.flags |= has_frame_ext;
-    payload.bytes += frame_ext_bytes;
+    payload.bytes += bytes;
     return payload;
 }
 

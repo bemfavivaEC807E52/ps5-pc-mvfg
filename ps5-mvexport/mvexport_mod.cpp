@@ -93,6 +93,10 @@ static constexpr size_t SLOT_BYTES = vga3::max_width * vga3::max_height * sizeof
 static constexpr uint32_t UDP_CHUNK_LEGACY = 1140u, UDP_CHUNK_V5 = 1400u;
 #define VGA_HDR_LEN 60u
 static_assert(VGA_HDR_LEN + UDP_CHUNK_V5 + 28u <= 1500u);
+// The pacing multiplies the bytes of one frame on the wire by the TSC rate.
+// Even at 16 GHz the product of the largest frame stays inside 64 bits.
+static_assert((vga3::max_vga56_payload / UDP_CHUNK_V5 + 1u) * (UDP_CHUNK_V5 + VGA_HDR_LEN + 42ull) <=
+              UINT64_MAX / 16000000000ull);
 
 /* Driver log redirection (prebuilt ps5vk calls open/fopen renamed to these) */
 static const char *ps5fg_log_path(const char *p, char *buf, size_t n)
@@ -599,11 +603,15 @@ static struct sockaddr_in g_udp_dst = {};
 static UdpMode g_udp_mode = UDP_OFF;
 // Sender thread only. "vga54" is VGA5 with the per-frame extension block.
 // "vga55" also raises the sparse limit and states a truncated map's floor.
+// "vga56" is "vga55" with the colour hints of the mixed cells it sends.
 static uint8_t g_udp_ext_version = 0;
+static bool g_udp_hints = false;
 static uint64_t g_sparse_trunc = 0;
 // Since the last stats line: the most mixed cells in one frame before the
-// limit, and the highest floor of a truncated map.
+// limit, the highest floor of a truncated map, and the largest frame on the
+// wire with the longest time to encode and to send one.
 static uint32_t g_sparse_raw_max = 0, g_sparse_floor_max = 0;
+static uint32_t g_udp_wire_max = 0, g_udp_enc_us_max = 0, g_udp_send_us_max = 0;
 static uint32_t g_stream_id = 0x50353031u; /* randomized per boot from tsc() */
 static uint16_t g_disp_w = 2560u, g_disp_h = 1440u;
 static uint64_t g_udp_ok = 0, g_udp_err = 0, g_udp_bytes_acc = 0, g_udp_enc_us_acc = 0, g_udp_send_us_acc = 0;
@@ -623,7 +631,8 @@ static UdpMode poll_udp_cfg(void)
     if (got < 2 || !parse_ipv4(ip, &net_ip) || port == 0 || port > 65535)
         return UDP_OFF;
     UdpMode m = UDP_VGA2;
-    g_udp_ext_version = got < 3 ? 0 : strcmp(mode_str, "vga55") == 0 ? vga3::frame_ext55_version :
+    g_udp_hints = got >= 3 && strcmp(mode_str, "vga56") == 0;
+    g_udp_ext_version = got < 3 ? 0 : (g_udp_hints || strcmp(mode_str, "vga55") == 0) ? vga3::frame_ext55_version :
                         strcmp(mode_str, "vga54") == 0 ? vga3::frame_ext_version : 0;
     if (got >= 3)
     {
@@ -809,7 +818,7 @@ struct ui_control
 
 static uint8_t g_raw_payload[vga3::legacy_width * vga3::legacy_height * 6u];
 static_assert(sizeof(g_raw_payload) == 320u * 180u * 6u);
-static uint8_t g_comp_payload[vga3::max_vga55_payload];
+static uint8_t g_comp_payload[vga3::max_vga56_payload];
 static vga3::Workspace g_codec_workspace;
 
 static bool valid_fov(float fov)
@@ -864,7 +873,8 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
             const bool vga55 = g_udp_ext_version == vga3::frame_ext55_version;
             encoded = vga3::encode_vga5_payload(cells, gw, gh, g_comp_payload,
                                                  sizeof(g_comp_payload) - vga3::frame_ext55_bytes, g_codec_workspace,
-                                                 ui_words, vga55 ? vga3::v55_sparse_limit : vga3::v5_sparse_limit);
+                                                 ui_words, vga55 ? vga3::v56_sparse_limit : vga3::v5_sparse_limit,
+                                                 g_udp_hints);
             g_sparse_trunc += (encoded.flags & vga3::has_sparse_truncated) != 0;
             if (encoded.sparse_hits > g_sparse_raw_max)
                 g_sparse_raw_max = encoded.sparse_hits;
@@ -996,9 +1006,9 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
     {
         if (vga5 && ci > 0 && (ci & 3u) == 0u)
         {
-            // 650 Mbit/s on the wire. Account for actual successful packet
+            // 800 Mbit/s on the wire. Account for actual successful packet
             // lengths and the time already spent inside sendto().
-            const uint64_t target_tsc = send_origin_tsc + (paced_bytes * g_tsc_hz) / 81250000ull;
+            const uint64_t target_tsc = send_origin_tsc + vga3::pace_ticks(paced_bytes, g_tsc_hz);
             const uint64_t batch_cap = tsc() + (500ull * g_tsc_hz) / 1000000ull;
             const uint64_t deadline = int64_t(target_tsc - batch_cap) > 0 ? batch_cap : target_tsc;
             while (int64_t(deadline - tsc()) > 0)
@@ -1040,10 +1050,18 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
     const uint64_t t2 = tsc();
     if (ok)
     {
+        const uint64_t wire = payload_len + (size_t)chunks * VGA_HDR_LEN;
+        const uint64_t enc_us = tsc_to_us(t1 - t0), send_us = tsc_to_us(t2 - t1);
         g_udp_ok++;
-        g_udp_bytes_acc += payload_len + (size_t)chunks * VGA_HDR_LEN;
-        g_udp_enc_us_acc += tsc_to_us(t1 - t0);
-        g_udp_send_us_acc += tsc_to_us(t2 - t1);
+        g_udp_bytes_acc += wire;
+        g_udp_enc_us_acc += enc_us;
+        g_udp_send_us_acc += send_us;
+        if (wire > g_udp_wire_max)
+            g_udp_wire_max = (uint32_t)wire;
+        if (enc_us > g_udp_enc_us_max)
+            g_udp_enc_us_max = (uint32_t)enc_us;
+        if (send_us > g_udp_send_us_max)
+            g_udp_send_us_max = (uint32_t)send_us;
     }
     else
     {
@@ -1090,13 +1108,15 @@ static void save_snapshot(const char *tag, int idx, const inline_slot &s, const 
     uint32_t row[vga3::max_width * 2];
     const size_t row_bytes = s.gw * 2u * sizeof(uint32_t);
     bool saved = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h);
+    const bool v5_cells = s.gw > vga3::legacy_width || s.gh > vga3::legacy_height;
     for (uint32_t y = 0; saved && y < s.gh; ++y)
     {
         for (uint32_t x = 0; x < s.gw; ++x)
         {
             const vga3::Cell &cell = cells[y * s.gw + x];
             row[2 * x] = cell.w0;
-            row[2 * x + 1] = cell.w1;
+            // The readers know the two flag bits of a mixed VGA5 cell as clear.
+            row[2 * x + 1] = v5_cells && (cell.w3 >> 16) != 0xffffu ? cell.w1 & 0x3fffffffu : cell.w1;
         }
         saved = write(fd, row, row_bytes) == (ssize_t)row_bytes;
     }
@@ -1338,6 +1358,10 @@ static void *send_worker(void *)
         int max_q4 = 0;
         uint32_t min_d16 = 65535u, max_d16 = 0u;
         uint32_t min_l14 = 16383u, max_l14 = 0u;
+        // A mixed VGA5 cell is neither bad nor sentinel: the exporter keeps
+        // its colour hint in those two bits.
+        const bool v5_cells = s.gw > vga3::legacy_width || s.gh > vga3::legacy_height;
+        uint32_t hints[4] = {};
         for (uint32_t i = 0; i < cell_count; i++)
         {
             const uint32_t w0 = cells[i].w0;
@@ -1345,8 +1369,11 @@ static void *send_worker(void *)
             const int16_t mx = (int16_t)(w0 & 0xffffu);
             const int16_t my = (int16_t)(w0 >> 16);
             const uint16_t d16 = (uint16_t)(w1 & 0xffffu);
-            const uint16_t hi = (uint16_t)(w1 >> 16);
+            const bool mixed = v5_cells && (cells[i].w3 >> 16) != 0xffffu;
+            const uint16_t hi = (uint16_t)((w1 >> 16) & (mixed ? 0x3fffu : 0xffffu));
             const uint32_t l14 = (uint32_t)(hi & 0x3fffu);
+            if (mixed)
+                hints[w1 >> vga3::sparse_hint_shift]++;
             if (hi & 0x8000u)
                 bad++;
             if (hi & 0x4000u)
@@ -1461,7 +1488,8 @@ static void *send_worker(void *)
                  "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u sparse_trunc=%llu "
                  "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus "
                  "far=%.1f jit=%s n=%u x=[%.4f..%.4f] y=[%.4f..%.4f] last=(%.4f,%.4f) jit_bad=%llu/%llu "
-                 "sparse_raw_max=%u sparse_floor_max=%u\n",
+                 "sparse_raw_max=%u sparse_floor_max=%u wire_max=%uB enc_max=%uus send_max=%uus "
+                 "hints=%u/%u/%u/%u\n",
                  game_fps, export_fps, s.rw, s.rh, s.gw, s.gh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
                  (double)min_l14 / 16383.0, (double)max_l14 / 16383.0,
@@ -1487,8 +1515,10 @@ static void *send_worker(void *)
                  (double)jit_last[0], (double)jit_last[1],
                  (unsigned long long)__atomic_load_n(&g_jit_f8_bad, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_jit_p_bad, __ATOMIC_RELAXED),
-                 g_sparse_raw_max, g_sparse_floor_max);
+                 g_sparse_raw_max, g_sparse_floor_max, g_udp_wire_max, g_udp_enc_us_max, g_udp_send_us_max,
+                 hints[0], hints[1], hints[2], hints[3]);
             g_sparse_raw_max = g_sparse_floor_max = 0;
+            g_udp_wire_max = g_udp_enc_us_max = g_udp_send_us_max = 0;
             jit_n = jit_kind = 0;
             t_report = report_at;
             flips_at_report = cur_flips;

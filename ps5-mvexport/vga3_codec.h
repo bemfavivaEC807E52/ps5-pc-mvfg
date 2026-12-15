@@ -16,6 +16,23 @@ constexpr uint32_t v5_sparse_limit = 12288, v5_sparse_cell_bytes = 11;
 // VGA5.5 carries up to a quarter of the 480x270 map and ranks the cells of a
 // map that is still too large.
 constexpr uint32_t v55_sparse_limit = 32768;
+// What a VGA5.5 or VGA5.6 sender keeps of a map. A frame of 32768 cells took
+// long enough to encode and send that the receiver lost its place in the
+// stream; the wire format and the receiver still hold v55_sparse_limit.
+constexpr uint32_t v56_sparse_limit = 16384;
+static_assert(v56_sparse_limit <= v55_sparse_limit);
+// A mixed VGA5 cell is neither bad nor all sentinel, and the exporter keeps
+// its colour hint in those two bits of w1: 0 none, 1 the near layer is the
+// darker, 2 the near layer is the brighter, 3 colour does not tell them apart.
+constexpr uint32_t sparse_hint_shift = 30;
+// VGA5.6 ends the sparse block with the hints of the cells it sends: two bits
+// each in wire order, four cells to a byte from bit 0. Bit 7 of the section
+// mask says the plane is there.
+constexpr uint16_t section_sparse_hints = 0x0080;
+constexpr uint32_t sparse_hint_bytes(uint32_t count)
+{
+    return (count + 3) / 4;
+}
 constexpr uint32_t strip_rows = 32;
 constexpr uint32_t fingerprint_width = 16;
 constexpr uint32_t fingerprint_height = 9;
@@ -43,6 +60,15 @@ constexpr uint8_t frame_ext55_version = 2;
 constexpr size_t max_vga55_payload = max_vga5_payload +
     (v55_sparse_limit - v5_sparse_limit) * v5_sparse_cell_bytes + frame_ext55_bytes;
 static_assert(max_vga55_payload == 1872730);
+constexpr size_t max_vga56_payload = max_vga55_payload + sparse_hint_bytes(v55_sparse_limit);
+static_assert(max_vga56_payload == 1880922);
+// VGA5 datagrams leave in batches of four, paced to this rate on the wire.
+constexpr uint64_t udp_pace_bytes_per_second = 100000000; // 800 Mbit/s
+// Ticks after the first datagram of a frame at which wire_bytes have left.
+constexpr uint64_t pace_ticks(uint64_t wire_bytes, uint64_t ticks_per_second)
+{
+    return wire_bytes * ticks_per_second / udp_pace_bytes_per_second;
+}
 
 constexpr uint8_t has_luma_fp = 0x04;
 constexpr uint8_t has_sparse_bg = 0x08;
@@ -59,10 +85,10 @@ static_assert(sizeof(Cell) == 16);
 
 struct Workspace {
     static constexpr size_t strip = strip_rows * max_width * 6;
-    static constexpr size_t sparse = v55_sparse_limit * v5_sparse_cell_bytes;
+    static constexpr size_t sparse = v55_sparse_limit * v5_sparse_cell_bytes + sparse_hint_bytes(v55_sparse_limit);
     uint8_t planes[strip > sparse ? strip : sparse];
 };
-static_assert(sizeof(Workspace::planes) == 360448 && legacy_sparse_limit * 9 <= sizeof(Workspace::planes));
+static_assert(sizeof(Workspace::planes) == 368640 && legacy_sparse_limit * 9 <= sizeof(Workspace::planes));
 
 struct Payload {
     size_t bytes;
@@ -201,13 +227,13 @@ inline uint32_t sparse_rank(const Cell& cell)
 
 template<bool Mask16>
 inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
-                             size_t capacity, Workspace& workspace, uint32_t sparse_limit)
+                             size_t capacity, Workspace& workspace, uint32_t sparse_limit, bool hints = false)
 {
     constexpr size_t primary_offset = 8 + fingerprint_bytes;
     constexpr uint32_t sparse_bytes_per_cell = Mask16 ? v5_sparse_cell_bytes : 9u;
     if (capacity <= primary_offset || !cells || !output || !gw || gw > (Mask16 ? max_width : legacy_width) ||
         !gh || gh > (Mask16 ? max_height : legacy_height) ||
-        sparse_limit > (Mask16 ? v55_sparse_limit : legacy_sparse_limit))
+        sparse_limit > (Mask16 ? v55_sparse_limit : legacy_sparse_limit) || (hints && !Mask16))
         return {};
     const size_t primary_bytes = encode_primary_strips<true>(
         cells, gw, gh, output + primary_offset, capacity - primary_offset, workspace);
@@ -246,8 +272,13 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
         tie_total = fine[low];
     }
     size_t position = primary_offset + primary_bytes;
+    // A map with no cell has no block to end with a plane of hints.
+    const bool hinted = hints && count;
     if (count)
     {
+        const uint32_t cell_planes = sparse_bytes_per_cell * count;
+        if (hinted)
+            memset(workspace.planes + cell_planes, 0, sparse_hint_bytes(count));
         uint32_t accumulator = 0, entry = 0, previous_idx = 0;
         for (uint32_t i = 0; i < gw * gh; ++i)
         {
@@ -281,10 +312,14 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
             far[6 * count] = uint8_t((cell.w3 >> 16) & (Mask16 ? 0xffu : 0xfu));
             if constexpr (Mask16)
                 far[7 * count] = uint8_t(cell.w3 >> 24);
+            if (hinted)
+                workspace.planes[cell_planes + entry / 4] |=
+                    uint8_t((cell.w1 >> sparse_hint_shift) << (2 * (entry % 4)));
             ++entry;
         }
-        const size_t sparse_bytes = encode_block(workspace.planes, sparse_bytes_per_cell * count, output + position,
-                                                 capacity - position);
+        const size_t sparse_bytes = encode_block(workspace.planes,
+                                                 cell_planes + (hinted ? sparse_hint_bytes(count) : 0u),
+                                                 output + position, capacity - position);
         if (!sparse_bytes)
             return {};
         position += sparse_bytes;
@@ -292,7 +327,8 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     const uint8_t flags = has_luma_fp | (count ? has_sparse_bg : 0) | (Mask16 ? has_sparse_mask16 : 0) |
                           (Mask16 && hits > sparse_limit ? has_sparse_truncated : 0);
     // Subflag 0 is primary. Each additional section uses its outer flag shifted right once.
-    store_be16(output, uint16_t(1u | (flags >> 1)));
+    // The outer flags are full, so only the section mask states the hints.
+    store_be16(output, uint16_t(1u | (flags >> 1) | (hinted ? section_sparse_hints : 0u)));
     store_be16(output + 2, uint16_t(count));
     store_be32(output + 4, uint32_t(primary_bytes));
     make_fingerprint(cells, gw, gh, output + 8);
@@ -336,9 +372,9 @@ inline Payload encode_vga4_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
 
 inline Payload encode_vga5_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
                                    size_t capacity, Workspace& workspace, const uint32_t* ui_words,
-                                   uint32_t sparse_limit = v5_sparse_limit)
+                                   uint32_t sparse_limit = v5_sparse_limit, bool hints = false)
 {
-    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace, sparse_limit);
+    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace, sparse_limit, hints);
     return append_ui(prefix, output, capacity, ui_words);
 }
 

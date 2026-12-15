@@ -694,8 +694,9 @@ void test_rank_is_motion_alone()
 }
 
 // The largest VGA5.5 payload: 640x360 noise with a full map. Only the index
-// deltas of so dense a map still compress.
-void test_vga55_bound()
+// deltas of so dense a map still compress. VGA5.6 adds a plane of hints,
+// which are noise too.
+void test_vga55_bound(bool hints)
 {
     const uint32_t gw = vga3::max_width, gh = vga3::max_height;
     Cells cells(gw * gh);
@@ -718,34 +719,202 @@ void test_vga55_bound()
     for (auto& word : words)
         word = noise();
     vga3::Workspace& workspace = scratch;
-    Bytes wire(vga3::max_vga55_payload + 1, 0x96);
-    auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(),
-                                             vga3::max_vga55_payload - vga3::frame_ext55_bytes, workspace,
-                                             words.data(), vga3::v55_sparse_limit);
+    const size_t bound = hints ? vga3::max_vga56_payload : vga3::max_vga55_payload;
+    Bytes wire(bound + 1, 0x96);
+    auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(), bound - vga3::frame_ext55_bytes,
+                                             workspace, words.data(), vga3::v55_sparse_limit, hints);
     const uint32_t count = get_be16(wire.data() + 2);
     require(payload.bytes && count == vga3::v55_sparse_limit && payload.sparse_hits == count &&
-            !(payload.flags & vga3::has_sparse_truncated) && payload.sparse_floor == 0,
-            "a full VGA5.5 map of noise encodes");
+            !(payload.flags & vga3::has_sparse_truncated) && payload.sparse_floor == 0 &&
+            get_be16(wire.data()) == (hints ? 0x9fu : 0x1fu), "a full VGA5.5 map of noise encodes");
     const uint8_t* pos = wire.data() + 8 + vga3::fingerprint_bytes;
     const uint8_t* const end = wire.data() + payload.bytes;
     require(get_be32(wire.data() + 4) == vga3::max_primary_bytes, "incompressible strips are stored raw");
     pos += vga3::max_primary_bytes;
     const uint32_t sparse_packed = get_be32(pos + 4);
-    const auto planes = read_block(pos, end, count * 11);
+    const uint32_t sparse_raw = count * 11 + (hints ? vga3::sparse_hint_bytes(count) : 0u);
+    const auto planes = read_block(pos, end, sparse_raw);
     // Deltas of seven fill three planes; the eight planes of motion, depth and mask are noise.
-    require(sparse_packed > count * 8 && sparse_packed < count * 11 && planes[0] == 0 && planes[1] == 7,
+    require(sparse_packed > sparse_raw - count * 3 && sparse_packed < sparse_raw && planes[0] == 0 && planes[1] == 7,
             "only the index deltas of the sparse block compress");
     pos += 8;
     require(get_be32(pos + 4) == 0, "incompressible UI is stored raw");
     read_block(pos, end, uint32_t(vga3::ui_raw_bytes));
-    const size_t raw = 8 + vga3::fingerprint_bytes + vga3::max_primary_bytes + 8 + count * 11 + 16 + vga3::ui_raw_bytes;
-    require(pos == end && payload.bytes == raw - (count * 11 - sparse_packed), "VGA5.5 payload exact length");
-    payload = vga3::append_frame_ext(payload, wire.data(), vga3::max_vga55_payload,
-                                     {0, 0, 2, vga3::frame_ext55_version});
-    require(payload.bytes && raw + vga3::frame_ext55_bytes == vga3::max_vga55_payload && wire.back() == 0x96 &&
-            (vga3::max_vga55_payload + 1399) / 1400 <= 1344, "the VGA5.5 payload bound and its 1400-byte fragments");
-    std::printf("VGA5.5 bound sparse=%u payload=%zu allRaw=%zu fragments=%zu exact\n", count, payload.bytes,
-                vga3::max_vga55_payload, (vga3::max_vga55_payload + 1399) / 1400);
+    const size_t raw = 8 + vga3::fingerprint_bytes + vga3::max_primary_bytes + 8 + sparse_raw + 16 + vga3::ui_raw_bytes;
+    require(pos == end && payload.bytes == raw - (sparse_raw - sparse_packed), "VGA5.5 payload exact length");
+    payload = vga3::append_frame_ext(payload, wire.data(), bound, {0, 0, 2, vga3::frame_ext55_version});
+    require(payload.bytes && raw + vga3::frame_ext55_bytes == bound && wire.back() == 0x96 &&
+            (bound + 1399) / 1400 <= 1344, "the payload bound and its 1400-byte fragments");
+    std::printf("VGA5.%d bound sparse=%u payload=%zu allRaw=%zu fragments=%zu exact\n", hints ? 6 : 5, count,
+                payload.bytes, bound, (bound + 1399) / 1400);
+}
+
+// VGA5.6: the hints of the cells a map sends close its sparse block, and all
+// else is the VGA5.5 payload. The sender keeps 16384 cells of a larger map.
+void test_hints(const std::filesystem::path* directory)
+{
+    static_assert(vga3::v56_sparse_limit == 16384 && vga3::sparse_hint_shift == 30 &&
+                  vga3::section_sparse_hints == 0x80 && vga3::sparse_hint_bytes(5) == 2 &&
+                  vga3::max_vga56_payload == vga3::max_vga55_payload + 8192);
+    const uint32_t gw = vga3::v5_width, gh = vga3::v5_height, limit = vga3::v56_sparse_limit;
+    const auto hint_of = [](uint32_t index) { return (index * 2654435761u) >> 30; };
+    const auto mixed = [&](uint32_t index, int near_q4, int far_q4) {
+        return vga3::Cell{uint16_t(near_q4), 0x4b0u | (0x1234u << 16) | (hint_of(index) << 30), uint16_t(far_q4),
+                          0x0f0f0200u};
+    };
+    Cells cells(gw * gh);
+    // Plain cells are sentinel, bad or neither: no hint is read from them.
+    const auto clear = [&] {
+        for (uint32_t i = 0; i < cells.size(); ++i)
+            cells[i] = {0, 0x200u | ((i % 3u) << 30), 0, 0xffff0000u};
+    };
+    vga3::Workspace& workspace = scratch;
+    Bytes plain(vga3::max_vga56_payload, 0x96), wire(vga3::max_vga56_payload, 0x69);
+    const size_t capacity = wire.size() - vga3::frame_ext55_bytes;
+    const auto encode = [&](Bytes& out, uint32_t sparse_limit, bool hints) {
+        return vga3::encode_vga5_payload(cells.data(), gw, gh, out.data(), capacity, workspace, nullptr,
+                                         sparse_limit, hints);
+    };
+    const auto hint_at = [](const Bytes& planes, uint32_t count, uint32_t i) {
+        return uint32_t(planes[count * 11 + i / 4] >> (2 * (i % 4))) & 3u;
+    };
+
+    // No mixed cell: no block and no plane, whatever was asked for.
+    clear();
+    auto base = encode(plain, limit, false);
+    auto payload = encode(wire, limit, true);
+    require(base.bytes && payload.bytes == base.bytes && get_be16(wire.data()) == 0x13 &&
+            !std::memcmp(plain.data(), wire.data(), base.bytes), "a map with no cell carries no hints");
+
+    // Five cells, one of each hint and one more: the last byte holds one cell.
+    for (uint32_t i = 0; i < 5; ++i)
+        cells[1000 + 77 * i] = mixed(1000 + 77 * i, 320, 0);
+    cells[1000].w1 = (cells[1000].w1 & 0x3fffffffu) | (3u << 30);
+    cells[1000 + 77].w1 = (cells[1000 + 77].w1 & 0x3fffffffu) | (2u << 30);
+    cells[1000 + 154].w1 = (cells[1000 + 154].w1 & 0x3fffffffu) | (1u << 30);
+    cells[1000 + 231].w1 &= 0x3fffffffu;
+    cells[1000 + 308].w1 |= 3u << 30;
+    base = encode(plain, limit, false);
+    payload = encode(wire, limit, true);
+    size_t head = 8 + vga3::fingerprint_bytes + get_be32(wire.data() + 4);
+    require(base.bytes && payload.bytes && get_be16(plain.data()) == 0x17 && get_be16(wire.data()) == 0x97 &&
+            get_be16(wire.data() + 2) == 5 && payload.flags == base.flags && payload.flags == 0x2c &&
+            !std::memcmp(plain.data() + 2, wire.data() + 2, head - 2),
+            "hints are stated by the section mask alone, and leave the sections before them as they were");
+    {
+        const uint8_t* a = plain.data() + head;
+        const uint8_t* b = wire.data() + head;
+        const auto without = read_block(a, plain.data() + base.bytes, 55);
+        const auto with = read_block(b, wire.data() + payload.bytes, 57);
+        require(a == plain.data() + base.bytes && b == wire.data() + payload.bytes &&
+                !std::memcmp(without.data(), with.data(), 55) && with[55] == 0x1b && with[56] == 0x03,
+                "two bits a cell in wire order, four cells to a byte from bit 0, and zero after the last");
+    }
+    require(!vga3::encode_layers<false>(cells.data(), width, height, wire.data(), wire.size(), workspace,
+                                        vga3::legacy_sparse_limit, true).bytes,
+            "only VGA5 carries hints");
+
+    // The frame of test_sparse_rank within the VGA5.6 limit: the limb's 320
+    // cells of rank 1600, and 16064 of the 24000 foliage cells of rank 36.
+    clear();
+    uint32_t slow = 0, fast = 0;
+    for (uint32_t i = 0; i < 100 * gw; ++i)
+    {
+        const bool right = i % gw >= gw / 2;
+        cells[i] = mixed(i, 0, right ? 48 : 32);
+        ++(right ? fast : slow);
+    }
+    std::vector<uint32_t> limb;
+    for (uint32_t y = 220; y < 260; ++y)
+        for (uint32_t x = 236; x < 244; ++x)
+        {
+            limb.push_back(y * gw + x);
+            cells[limb.back()] = mixed(limb.back(), 320, 0);
+        }
+    base = encode(plain, limit, false);
+    payload = encode(wire, limit, true);
+    uint32_t floor = 0;
+    const auto kept = reference_sparse(cells, limit, floor);
+    require(base.bytes && payload.bytes && floor == 37 && base.sparse_floor == 37 && payload.sparse_floor == 37 &&
+            payload.flags == base.flags && (payload.flags & vga3::has_sparse_truncated) &&
+            payload.sparse_hits == slow + fast + limb.size() && get_be16(wire.data() + 2) == limit &&
+            kept.size() == limit && get_be16(plain.data()) == 0x37 && get_be16(wire.data()) == 0xb7,
+            "a VGA5.6 sender keeps 16384 cells and states the floor of the rest");
+    head = 8 + vga3::fingerprint_bytes + get_be32(wire.data() + 4);
+    require(payload.bytes > base.bytes && payload.bytes - base.bytes <= vga3::sparse_hint_bytes(limit) + 64 &&
+            !std::memcmp(plain.data() + 2, wire.data() + 2, head - 2), "the plane costs at most a byte for four cells");
+    uint32_t histogram[4] = {}, limb_kept = 0;
+    {
+        const uint8_t* a = plain.data() + head;
+        const uint8_t* b = wire.data() + head;
+        const auto without = read_block(a, plain.data() + base.bytes, limit * 11);
+        const auto with = read_block(b, wire.data() + payload.bytes, limit * 11 + limit / 4);
+        require(a == plain.data() + base.bytes && b == wire.data() + payload.bytes &&
+                !std::memcmp(without.data(), with.data(), limit * 11), "the eleven planes are those of VGA5.5");
+        for (uint32_t i = 0; i < limit; ++i)
+        {
+            require(hint_at(with, limit, i) == hint_of(kept[i]), "each cell sent keeps its own hint");
+            ++histogram[hint_of(kept[i])];
+            limb_kept += cells[kept[i]].w0 == 320u;
+        }
+    }
+    require(limb_kept == limb.size() && histogram[0] && histogram[1] && histogram[2] && histogram[3],
+            "every hint value crosses the wire");
+    const size_t before = payload.bytes;
+    payload = vga3::append_frame_ext(payload, wire.data(), wire.size(),
+                                     {int16_t(-2222), int16_t(3333), 2, vga3::frame_ext55_version});
+    require(payload.bytes == before + 10 && get_be16(wire.data()) == 0xf7 && get_be16(wire.data() + before + 6) == 37 &&
+            wire[before + 8] == 10 && wire[before + 9] == 2, "the VGA5.5 block follows the hints");
+    if (directory)
+    {
+        // What the receiver holds for each cell: the hint above its index.
+        Bytes reference;
+        for (const auto cell : kept)
+            for (const auto value : {cell | (hint_of(cell) << 30), cells[cell].w2, cells[cell].w3})
+            {
+                append16(reference, uint16_t(value));
+                append16(reference, uint16_t(value >> 16));
+            }
+        write_bytes(*directory / "vga56-payload.bin", wire.data(), payload.bytes);
+        write_bytes(*directory / "vga56-sparse.bin", reference.data(), reference.size());
+    }
+    std::printf("VGA5.6 hints limit=%u mixed=%u sent=%u floor=%u limb=%u/%zu hints=%u/%u/%u/%u plane=%u "
+                "payload=%zu vga55=%zu exact\n", limit, payload.sparse_hits, limit, floor, limb_kept, limb.size(),
+                histogram[0], histogram[1], histogram[2], histogram[3], vga3::sparse_hint_bytes(limit),
+                payload.bytes, base.bytes + 10);
+}
+
+// 800 Mbit/s on the wire, in the ticks of any TSC a console could have.
+void test_pacing()
+{
+    static_assert(vga3::udp_pace_bytes_per_second * 8 == 800000000);
+    static_assert(vga3::pace_ticks(0, 3000000000ull) == 0 &&
+                  vga3::pace_ticks(vga3::udp_pace_bytes_per_second, 3000000000ull) == 3000000000ull);
+    // The largest frame: 1400-byte fragments under a 60-byte header and 42 bytes of UDP, IP and Ethernet.
+    constexpr uint64_t fragments = (vga3::max_vga56_payload + 1399) / 1400;
+    constexpr uint64_t largest = vga3::max_vga56_payload + fragments * (60 + 42);
+    static_assert(fragments == 1344 && largest == 2018010);
+    for (const uint64_t hz : {1000000ull, 1596000000ull, 3500000000ull, 16000000000ull})
+    {
+        require(largest <= UINT64_MAX / hz, "one frame times the tick rate fits 64 bits");
+        uint64_t previous = 0;
+        for (uint64_t bytes = 0; bytes <= largest; bytes += 1502)
+        {
+            const uint64_t ticks = vga3::pace_ticks(bytes, hz);
+            // Exact to the tick against 128-bit arithmetic, and never ahead of the rate.
+            const auto exact = static_cast<unsigned __int128>(bytes) * hz / vga3::udp_pace_bytes_per_second;
+            require(ticks == uint64_t(exact) && ticks >= previous, "pacing ticks are exact and monotonic");
+            previous = ticks;
+        }
+    }
+    // A 162 KB frame, the live VGA5.5 average: 1.99 ms at 650 Mbit/s and 1.62 ms now.
+    const double hz = 1596000000.0;
+    const double now_ms = double(vga3::pace_ticks(162000, uint64_t(hz))) * 1000.0 / hz;
+    require(now_ms > 1.619 && now_ms < 1.621 && 162000.0 * 1000.0 / 81250000.0 > 1.99, "800 Mbit/s");
+    std::printf("PACING rate=%lluB/s largestFrame=%lluB fragments=%llu frame162k=%.3fms largest=%.3fms exact\n",
+                static_cast<unsigned long long>(vga3::udp_pace_bytes_per_second),
+                static_cast<unsigned long long>(largest), static_cast<unsigned long long>(fragments), now_ms,
+                double(largest) * 1000.0 / double(vga3::udp_pace_bytes_per_second));
 }
 
 // The VGA5.4 block is appended after every other section and leaves the rest
@@ -854,9 +1023,16 @@ int main(int argc, char** argv)
         test_vga5(vga3::v5_width, vga3::v5_height, 32768, true, nullptr, vga3::v55_sparse_limit);
         test_vga5(vga3::v5_width, vga3::v5_height, 32769, true, nullptr, vga3::v55_sparse_limit);
         test_vga5(vga3::v5_width, vga3::v5_height, 60000, false, nullptr, vga3::v55_sparse_limit);
+        // What a VGA5.5 or VGA5.6 sender keeps: 33113 is the largest map of the live VGA5.5 session.
+        test_vga5(vga3::v5_width, vga3::v5_height, 16384, true, nullptr, vga3::v56_sparse_limit);
+        test_vga5(vga3::v5_width, vga3::v5_height, 16385, true, nullptr, vga3::v56_sparse_limit);
+        test_vga5(vga3::v5_width, vga3::v5_height, 33113, false, nullptr, vga3::v56_sparse_limit);
         test_sparse_rank(argc > 1 ? &directory : nullptr);
         test_rank_is_motion_alone();
-        test_vga55_bound();
+        test_vga55_bound(false);
+        test_vga55_bound(true);
+        test_hints(argc > 1 ? &directory : nullptr);
+        test_pacing();
         test_frame_ext(0, false);
         test_frame_ext(64, false);
         test_frame_ext(64, true);

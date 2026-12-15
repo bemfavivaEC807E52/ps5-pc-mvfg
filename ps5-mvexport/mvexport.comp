@@ -12,6 +12,13 @@
 //   w2: farthest valid mvx_q4 and mvy_q4 packed like w0
 //   w3: low 16 = farthest depth_u16. Legacy uses bits 16..19 for the quadrant
 //       mask and bit 31 for presence. VGA5 uses a 4x4 mask (0xffff = absent).
+// A VGA5 cell with a mask is neither bad nor sentinel. Its two flag bits in w1
+// hold the VGA5.6 colour hint instead: how the linear colours of the mask's
+// near samples lie against those of its far samples.
+//   0 = no statement
+//   1 = every near sample is darker than every far sample by half a stop
+//   2 = every near sample is brighter than every far sample by half a stop
+//   3 = neither side lies an eighth of a stop above the other in R, G, B or luma
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -142,10 +149,15 @@ void main()
         const bool sparse = have_valid && have_far && !cell_bad &&
             best_d - far_d > max(best_d * 0.08, 0.0005) && dot(mv_span, mv_span) > 2.25;
         uint mask16 = 0xffffu;
+        uint hint = 0u;
         if (sparse)
         {
             mask16 = 0u;
             const float midpoint = 0.5 * (best_d + far_d);
+            // R, G, B and luma: the lowest and the highest on each side of the mask.
+            vec4 near_lo = vec4(3.0e38), near_hi = vec4(0.0);
+            vec4 far_lo = vec4(3.0e38), far_hi = vec4(0.0);
+            bool colour_ok = true;
             for (uint by = 0u; by < 4u; ++by)
             {
                 const float ry = (float(gy) + (float(by) + 0.5) * 0.25) * float(pc.rh) / float(pc.grid_h);
@@ -156,12 +168,44 @@ void main()
                     const int px = clamp(int(floor(rx)), 0, int(pc.rw) - 1);
                     const float qd = texelFetch(depth_tex, ivec2(px, py), 0).x;
                     const bool valid = qd >= 0.0 && qd <= 1.0;
-                    if (!valid || qd >= midpoint)
+                    const bool fg = !valid || qd >= midpoint;
+                    if (fg)
                         mask16 |= 1u << (by * 4u + bx);
+                    const vec3 raw = texelFetch(colour_tex, ivec2(px, py), 0).rgb;
+                    colour_ok = colour_ok && !any(isnan(raw)) && !any(isinf(raw));
+                    const vec3 rgb = max(raw, vec3(0.0));
+                    const vec4 sample_c = vec4(rgb, dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
+                    if (fg)
+                    {
+                        near_lo = min(near_lo, sample_c);
+                        near_hi = max(near_hi, sample_c);
+                    }
+                    else
+                    {
+                        far_lo = min(far_lo, sample_c);
+                        far_hi = max(far_hi, sample_c);
+                    }
                 }
             }
+            // Ratios of scene-linear values survive exposure, and their order
+            // survives a tone curve. The offset keeps the noise of deep shadow
+            // from counting as contrast.
+            if (colour_ok && mask16 != 0u && mask16 != 0xffffu)
+            {
+                const float floor_c = 1.0 / 256.0;
+                const float half_stop = 1.41421356, eighth_stop = 1.09050773;
+                const vec4 n_lo = near_lo + floor_c, n_hi = near_hi + floor_c;
+                const vec4 f_lo = far_lo + floor_c, f_hi = far_hi + floor_c;
+                if (f_lo.w >= half_stop * n_hi.w)
+                    hint = 1u;
+                else if (n_lo.w >= half_stop * f_hi.w)
+                    hint = 2u;
+                else if (!any(greaterThanEqual(f_lo, eighth_stop * n_hi)) &&
+                         !any(greaterThanEqual(n_lo, eighth_stop * f_hi)))
+                    hint = 3u;
+            }
         }
-        outb.cells[gy * pc.grid_w + gx] = uvec4(w0, w1, w2, far_u16 | (mask16 << 16u));
+        outb.cells[gy * pc.grid_w + gx] = uvec4(w0, w1 | (hint << 30u), w2, far_u16 | (mask16 << 16u));
         return;
     }
 

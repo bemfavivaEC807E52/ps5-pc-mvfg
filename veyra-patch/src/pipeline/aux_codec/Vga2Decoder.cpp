@@ -104,9 +104,10 @@ bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
     const auto* block = wire.data() + wire.size() - bytes;
     const int x = std::bit_cast<int16_t>(readBe16(block)), y = std::bit_cast<int16_t>(readBe16(block + 2));
     const unsigned source = block[4];
-    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) || block[5])
-        return false;
+    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) || block[5] ||
+        (version >= 2 && bytes < frameExt55Bytes)) return false;
     jitter_ = {float(x) / 16384.0f, float(y) / 16384.0f, uint8_t(source)};
+    sparseFloor_ = version >= 2 ? readBe16(block + 6) : uint16_t{0};
     wire = wire.first(wire.size() - bytes);
     return true;
 }
@@ -114,6 +115,7 @@ bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
 bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
                              unsigned version) {
     jitter_ = {};
+    sparseFloor_ = 0;
     if ((version != 4 && version != 5) ||
         ((flags & FLAG_SPARSE_MASK16) != 0) != (version == 5) ||
         ((flags & FLAG_HAS_FRAME_EXT) != 0 && (version != 5 || !takeFrameExt(wire))) ||
@@ -152,7 +154,11 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
     const unsigned expected = 1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u) |
                               (mask16 ? 16u : 0u) | (truncated ? 32u : 0u) |
                               ((flags & FLAG_HAS_FRAME_EXT) ? 64u : 0u);
-    if (subFlags != expected || count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
+    // The outer flags are full: only the section mask states a VGA5.6 plane
+    // of hints, which belongs to the sparse block of a VGA5 map.
+    const bool hinted = (subFlags & sectionSparseHints) != 0;
+    if ((subFlags & ~sectionSparseHints) != expected || (hinted && !(mask16 && hasSparse)) ||
+        count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
         hasSparse != (count != 0)) return false;
 
     wire = wire.subspan(vga3HeaderBytes);
@@ -170,7 +176,8 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
     const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
     wire = wire.subspan(stripHeader);
     const unsigned stored = comp ? comp : raw;
-    if (raw != count * (mask16 ? sparseWireCellBytesV5 : sparseWireCellBytes) ||
+    const unsigned cellBytes = count * (mask16 ? sparseWireCellBytesV5 : sparseWireCellBytes);
+    if (raw != cellBytes + (hinted ? sparseHintBytes(count) : 0u) ||
         comp > lz4Bound(raw) || stored > wire.size()) return false;
     const auto* planes = wire.data();
     wire = wire.subspan(stored);
@@ -192,9 +199,12 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width, 
         const uint16_t mask = mask16 ? field(9) : uint16_t(planes[8 * count + i]);
         index += delta;
         if ((i && !delta) || index >= width * height || (mask16 ? mask == 0xffffu : mask > 15u)) return false;
-        sparse_[i] = {index, std::bit_cast<int16_t>(field(mv)), std::bit_cast<int16_t>(field(mv+2)),
-                      field(mv+4), mask};
+        const unsigned hint = hinted ? (unsigned(planes[cellBytes + i / 4]) >> (2 * (i % 4))) & 3u : 0u;
+        sparse_[i] = {index | (hint << sparseHintShift), std::bit_cast<int16_t>(field(mv)),
+                      std::bit_cast<int16_t>(field(mv+2)), field(mv+4), mask};
     }
+    // The last byte holds no more cells than the map has.
+    if (hinted && (count & 3u) && (planes[raw - 1] >> (2 * (count & 3u)))) return false;
     sparseCount_ = count;
     return true;
 }

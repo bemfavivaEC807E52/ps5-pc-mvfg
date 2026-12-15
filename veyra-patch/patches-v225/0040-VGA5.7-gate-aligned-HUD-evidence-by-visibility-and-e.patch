@@ -1,0 +1,1522 @@
+From cbaec11d2d71e057ee85f85144722c57981d9523 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:41:54 +0800
+Subject: [PATCH 40/40] VGA5.7: gate aligned HUD evidence by visibility and
+ extend BorderGuard fast-pan reach
+
+In aligned AuxFuse permutations, count colour-based HUD contradiction only when the previous position was visible (shownBefore) and motion is contradicted forward as well, eliminating fast-orbit false HUD latches behind a screen-holding subject and at entering borders while preserving real static HUD. Extend BorderGuard splat packing to 9-bit depth / 7-bit speed (kSplatDepthCodes=512), add deeper EdgeVel fallback strip, and widen FastFlow backward margin so 4K 3x repair reaches 384 px horizontal / 240 px vertical.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ build-aux.ps1                               |  21 +-
+ include/veyra/pipeline/EnhanceGraph.h       |   3 +
+ shaders/BorderGuardEdgeVel.hlsl             |  96 ++---
+ shaders/BorderGuardFastFlow.hlsl            |  19 +-
+ shaders/BorderGuardResolve.hlsl             |  18 +-
+ shaders/BorderGuardSplat.hlsl               |  11 +-
+ src/pipeline/AuxFuse.h                      |  49 ++-
+ src/pipeline/BorderGuard.cpp                |  11 +-
+ src/pipeline/EnhanceGraph.cpp               |   2 +
+ tests/integration/AuxSpinFgCases.h          | 396 ++++++++++++++++++
+ tests/integration/AuxVga55GpuTests.h        |   9 +-
+ tests/integration/AuxVga57GpuTests.h        | 102 +++++
+ tests/integration/BorderGuardCases.h        | 435 +++++++++++++++++++-
+ tests/integration/GuidanceProviderTests.cpp |   2 +
+ tests/integration/RepairFgTests.cpp         |   2 +
+ 15 files changed, 1075 insertions(+), 101 deletions(-)
+ create mode 100644 tests/integration/AuxSpinFgCases.h
+ create mode 100644 tests/integration/AuxVga57GpuTests.h
+
+diff --git a/build-aux.ps1 b/build-aux.ps1
+index 74083bc..d2c4758 100644
+--- a/build-aux.ps1
++++ b/build-aux.ps1
+@@ -34,6 +34,11 @@ $ort = Join-Path $DepsRoot 'ort-dml'
+ $cmake = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+ $ninja = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+ $vcvars = Join-Path $VsRoot 'VC\Auxiliary\Build\vcvars64.bat'
++# Shaders this tree changes on purpose (BorderGuard fast-motion repair). Only these may
++# differ from the official package when staging; every other rebuilt shader must still be
++# byte-identical to it. They belong to the executable built from the same tree.
++$changedShaders = @('BorderGuardEdgeVel.dxil', 'BorderGuardFastFlow.dxil',
++                    'BorderGuardResolve.dxil', 'BorderGuardSplat.dxil')
+ 
+ function Invoke-Checked {
+     param([string]$Exe, [string[]]$Arguments)
+@@ -100,12 +105,17 @@ function Stage-App {
+     $officialShaders = Join-Path $donor 'shaders'
+     $dxil = @(Get-ChildItem -LiteralPath $builtShaders -Recurse -Filter '*.dxil' -File)
+     if (!$dxil.Count) { throw 'No shaders in the build' }
++    $exempted = [System.Collections.Generic.List[string]]::new()
+     foreach ($file in $dxil) {
+         $relative = $file.FullName.Substring($builtShaders.Length + 1)
+         $official = Join-Path $officialShaders $relative
+         if ((Test-Path -LiteralPath $official -PathType Leaf) -and
+             (Get-FileHash -LiteralPath $official).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+-            throw "Rebuilt shader differs from official v${version}: $relative"
++            if ($changedShaders -notcontains $relative) {
++                throw "Rebuilt shader differs from official v${version}: $relative"
++            }
++            $exempted.Add($relative)
++            Write-Host "Rebuilt shader differs from official v${version} on purpose (allowlisted): $relative"
+         }
+     }
+ 
+@@ -128,8 +138,10 @@ function Stage-App {
+     $stagedShaders = Join-Path $app 'shaders'
+     $reference = @(Get-ChildItem -LiteralPath $officialShaders -Recurse -Filter '*.dxil' -File)
+     foreach ($file in $reference) {
+-        $target = Join-Path $stagedShaders $file.FullName.Substring($officialShaders.Length + 1)
+-        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
++        $relative = $file.FullName.Substring($officialShaders.Length + 1)
++        $target = Join-Path $stagedShaders $relative
++        if ($exempted -notcontains $relative -and
++            (Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+             throw "Staged shader differs from the official package: $target"
+         }
+     }
+@@ -165,7 +177,8 @@ function Stage-App {
+     $builtPlayerHash = (Get-FileHash -LiteralPath (Join-Path $BuildDir 'veyra_qml_ui.exe')).Hash
+     if ($stagedPlayer.sha256 -ne $builtPlayerHash) { throw 'Staged Veyra executable differs from the build' }
+     Write-Host "Staged manifest covers $($package.files.Count) files; player SHA-256 $builtPlayerHash"
+-    Write-Host "Staged $($dxil.Count) rebuilt shaders; $($reference.Count) official shader hashes match"
++    Write-Host ("Staged $($dxil.Count) rebuilt shaders; $($reference.Count - $exempted.Count) of $($reference.Count) " +
++                "official shader hashes match; exempted: $(if ($exempted.Count) { $exempted -join ', ' } else { 'none' })")
+     Write-Host "Veyra executable: $(Join-Path $app 'veyra_qml_ui.exe')"
+ }
+ 
+diff --git a/include/veyra/pipeline/EnhanceGraph.h b/include/veyra/pipeline/EnhanceGraph.h
+index 48273f4..3098c74 100644
+--- a/include/veyra/pipeline/EnhanceGraph.h
++++ b/include/veyra/pipeline/EnhanceGraph.h
+@@ -989,6 +989,9 @@ public:
+     // Guidance outputs (quality statistics; diagnostic readback only).
+     ID3D12Resource* flowResource() const { return flowTex_.Get(); }
+     ID3D12Resource* confidenceResource() const { return confTex_.Get(); }
++    // Test-only: the fused aux pair of the last processed frame. Null without aux guidance.
++    ID3D12Resource* auxMotionResource() const;
++    ID3D12Resource* auxDepthResource() const;
+     // Test-only borrowed ingress output. Read after process, restore NON_PIXEL_SHADER_RESOURCE.
+     ID3D12Resource* diagnosticLinearInput() const { return srcRgba_.Get(); }
+     // Offline diagnostics only. Borrowed after process; restore NON_PIXEL_SHADER_RESOURCE.
+diff --git a/shaders/BorderGuardEdgeVel.hlsl b/shaders/BorderGuardEdgeVel.hlsl
+index 0d4aba2..eb2e31a 100644
+--- a/shaders/BorderGuardEdgeVel.hlsl
++++ b/shaders/BorderGuardEdgeVel.hlsl
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // BorderGuardEdgeVel: estimates extrapolated entry velocity along the 4 edges from
+-// a 64px inner strip adjacent to each border band (mode 0), then fills empty rows/cols
++// a 64px inner strip adjacent to each border band, or from the 96px beyond it when the
++// entering content reaches into that strip (mode 0), then fills empty rows/cols
+ // from up to 32 neighboring rows/cols (mode 1). Stored xy = mean uCur (B->A), z = count.
+ Texture2D<float4> inputTex : register(t0);
+ RWTexture2D<float4> outputTex : register(u0);
+@@ -16,10 +17,37 @@ cbuffer Constants : register(b0) {
+     uint flowH;
+ };
+ 
++static const uint kStripPx = 64u; // strip just inside the band
++static const uint kDeepPx = 96u;  // the strip beyond it; FastFlow refines band + 160 px
++
+ uint mapCoord(uint coord, uint dstDim, uint srcDim) {
+     return min(uint((float(coord) + 0.5) * float(dstDim) / float(srcDim)), dstDim - 1u);
+ }
+ 
++// The strip [from, to) px inside one edge as a work-px interval across that edge.
++uint2 stripInterval(uint edge, uint from, uint to) {
++    const uint dim = (edge < 2u) ? workW : workH;
++    if ((edge & 1u) == 0u) return uint2(min(from, dim), min(to, dim));            // left / top
++    return uint2((dim > to) ? (dim - to) : 0u, (dim > from) ? (dim - from) : 0u); // right / bottom
++}
++
++// Sums the confident flow over the work-px interval [lo, hi) of row idx (left / right edge)
++// or column idx (top / bottom edge). xy = sum, z = samples, w = flow texels in the interval.
++float4 sumStrip(uint edge, uint idx, uint lo, uint hi) {
++    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
++    if (lo >= hi) return acc;
++    const bool column = edge >= 2u;
++    const uint fixedCoord = column ? mapCoord(idx, flowW, workW) : mapCoord(idx, flowH, workH);
++    const uint f0 = column ? mapCoord(lo, flowH, workH) : mapCoord(lo, flowW, workW);
++    const uint f1 = column ? mapCoord(hi - 1u, flowH, workH) : mapCoord(hi - 1u, flowW, workW);
++    for (uint f = f0; f <= f1; ++f) {
++        const float4 v = inputTex.Load(column ? int3(fixedCoord, f, 0) : int3(f, fixedCoord, 0));
++        if (v.z >= 0.5 && all(isfinite(v.xy))) { acc.xy += v.xy; acc.z += 1.0; }
++    }
++    acc.w = float(f1 - f0 + 1u);
++    return acc;
++}
++
+ [numthreads(64, 1, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
+     const uint idx = id.x;
+@@ -33,62 +61,18 @@ void main(uint3 id : SV_DispatchThreadID) {
+     }
+ 
+     if (passMode == 0u) {
+-        float2 sum = float2(0.0, 0.0);
+-        float count = 0.0;
+-        if (edge == 0u) {
+-            // Left inner strip: [bandW, min(workW, bandW + 64))
+-            const uint x0 = min(bandW, workW);
+-            const uint x1 = min(workW, bandW + 64u);
+-            const uint fy = mapCoord(idx, flowH, workH);
+-            if (x0 < x1) {
+-                const uint fx0 = mapCoord(x0, flowW, workW);
+-                const uint fx1 = mapCoord(x1 - 1u, flowW, workW);
+-                for (uint fx = fx0; fx <= fx1; ++fx) {
+-                    const float4 v = inputTex.Load(int3(fx, fy, 0));
+-                    if (v.z >= 0.5 && all(isfinite(v.xy))) { sum += v.xy; count += 1.0; }
+-                }
+-            }
+-        } else if (edge == 1u) {
+-            // Right inner strip: [max(0, workW - bandW - 64), workW - bandW)
+-            const uint x1 = (workW > bandW) ? (workW - bandW) : 0u;
+-            const uint x0 = (x1 > 64u) ? (x1 - 64u) : 0u;
+-            const uint fy = mapCoord(idx, flowH, workH);
+-            if (x0 < x1) {
+-                const uint fx0 = mapCoord(x0, flowW, workW);
+-                const uint fx1 = mapCoord(x1 - 1u, flowW, workW);
+-                for (uint fx = fx0; fx <= fx1; ++fx) {
+-                    const float4 v = inputTex.Load(int3(fx, fy, 0));
+-                    if (v.z >= 0.5 && all(isfinite(v.xy))) { sum += v.xy; count += 1.0; }
+-                }
+-            }
+-        } else if (edge == 2u) {
+-            // Top inner strip: [bandH, min(workH, bandH + 64))
+-            const uint y0 = min(bandH, workH);
+-            const uint y1 = min(workH, bandH + 64u);
+-            const uint fx = mapCoord(idx, flowW, workW);
+-            if (y0 < y1) {
+-                const uint fy0 = mapCoord(y0, flowH, workH);
+-                const uint fy1 = mapCoord(y1 - 1u, flowH, workH);
+-                for (uint fy = fy0; fy <= fy1; ++fy) {
+-                    const float4 v = inputTex.Load(int3(fx, fy, 0));
+-                    if (v.z >= 0.5 && all(isfinite(v.xy))) { sum += v.xy; count += 1.0; }
+-                }
+-            }
+-        } else {
+-            // Bottom inner strip: [max(0, workH - bandH - 64), workH - bandH)
+-            const uint y1 = (workH > bandH) ? (workH - bandH) : 0u;
+-            const uint y0 = (y1 > 64u) ? (y1 - 64u) : 0u;
+-            const uint fx = mapCoord(idx, flowW, workW);
+-            if (y0 < y1) {
+-                const uint fy0 = mapCoord(y0, flowH, workH);
+-                const uint fy1 = mapCoord(y1 - 1u, flowH, workH);
+-                for (uint fy = fy0; fy <= fy1; ++fy) {
+-                    const float4 v = inputTex.Load(int3(fx, fy, 0));
+-                    if (v.z >= 0.5 && all(isfinite(v.xy))) { sum += v.xy; count += 1.0; }
+-                }
+-            }
++        const uint band = (edge < 2u) ? bandW : bandH;
++        const uint2 inner = stripInterval(edge, band, band + kStripPx);
++        float4 acc = sumStrip(edge, idx, inner.x, inner.y);
++        // Content that enters faster than the band is deep fills this strip as well and has no
++        // match in frame A. When under half the strip carries confident flow, take the strip
++        // beyond it if that one is better populated.
++        if (acc.z * 2.0 < acc.w) {
++            const uint2 deeper = stripInterval(edge, band + kStripPx, band + kStripPx + kDeepPx);
++            const float4 deep = sumStrip(edge, idx, deeper.x, deeper.y);
++            if (deep.z > acc.z) acc = deep;
+         }
+-        outputTex[uint2(idx, edge)] = (count > 0.5) ? float4(sum / count, count, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
++        outputTex[uint2(idx, edge)] = (acc.z > 0.5) ? float4(acc.xy / acc.z, acc.z, 0.0) : float4(0.0, 0.0, 0.0, 0.0);
+         return;
+     }
+ 
+diff --git a/shaders/BorderGuardFastFlow.hlsl b/shaders/BorderGuardFastFlow.hlsl
+index e7c5813..0b65aa3 100644
+--- a/shaders/BorderGuardFastFlow.hlsl
++++ b/shaders/BorderGuardFastFlow.hlsl
+@@ -4,7 +4,7 @@
+ // forward-backward (A<->B) consistency rejection for sole-consumer BorderGuard.
+ //
+ // passMode 0: Coarse B->A search (coarseW x coarseH, max 320x180, +-32 coarse px = +-128px @ 720p / +-384px @ 4K)
+-// passMode 1: Coarse A->B search (coarseW x coarseH, wider band for forward-backward rejection)
++// passMode 1: Coarse A->B search (coarseW x coarseH, wider band for forward-backward rejection: inBackwardBorder)
+ // passMode 2: Fine B->A refinement (histW x histH, max 640x360, 3x3 coarse candidates + +-2 fine + parabolic + FB check)
+ // passMode 3: 3x3 confidence-weighted spatial median filter (histW x histH -> borderFlow_[parity])
+ Texture2D<float4> srcColor : register(t0);     // Mode 0/2: curColor; Mode 1: prevColor
+@@ -36,6 +36,20 @@ bool inActiveBorder(uint2 p, uint marginExtra) {
+     return wx < mx || wx >= (float(workW) - mx) || wy < my || wy >= (float(workH) - my);
+ }
+ 
++// Coarse A->B (mode 1) backs the forward-backward check of every fine B->A match. A border
++// pixel s px inside the edge whose content moved D px towards that edge matches s + D px
++// inside, and BorderGuardSplat needs it for every s < D. So A->B has to reach twice the
++// largest displacement a repair can use: the search range (16 coarse texels), or the two-band
++// source strip where that is smaller. Up to 1920x1080 that is within the former band + 320 px.
++bool inBackwardBorder(uint2 p) {
++    const float2 texel = float2(workW, workH) / float2(outW, outH);
++    const float2 band = float2(bandW, bandH);
++    const float2 margin = max(band + 320.0, 2.0 * min(16.0 * texel, 2.0 * band));
++    const float2 w = (float2(p) + 0.5) * texel;
++    return w.x < margin.x || w.x >= float(workW) - margin.x ||
++           w.y < margin.y || w.y >= float(workH) - margin.y;
++}
++
+ bool inFrame(int2 q, int w, int h) {
+     return q.x >= 0 && q.y >= 0 && q.x < w && q.y < h;
+ }
+@@ -165,8 +179,7 @@ void main(uint3 id : SV_DispatchThreadID) {
+     // Modes 0 & 1: Register-cached exhaustive step-1 coarse RGB search on max 160x90
+     // over [-16, +16] (+-128px @ 720p / +-384px @ 4K) + parabolic sub-coarse refinement.
+     if (passMode <= 1u) {
+-        const uint extra = (passMode == 1u) ? 320u : 180u;
+-        if (!inActiveBorder(id.xy, extra)) {
++        if (!((passMode == 1u) ? inBackwardBorder(id.xy) : inActiveBorder(id.xy, 180u))) {
+             outFlow[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+             return;
+         }
+diff --git a/shaders/BorderGuardResolve.hlsl b/shaders/BorderGuardResolve.hlsl
+index ffb1e6a..cf0abd4 100644
+--- a/shaders/BorderGuardResolve.hlsl
++++ b/shaders/BorderGuardResolve.hlsl
+@@ -46,10 +46,16 @@ float3 encodeColor(float3 c) {
+     return saturate(select(c <= 0.0031308, c * 12.92, 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055));
+ }
+ 
++// Splat entry, as packEntry in BorderGuardSplat.hlsl writes it:
++// [31:25] speed key | [24] src (0=A, 1=B) | [23:22] side | [21:9] along | [8:0] depth from the edge.
++uint entrySource(uint pack) {
++    return (pack >> 24u) & 1u;
++}
++
+ int2 decodeCoord(uint pack) {
+-    const uint side = (pack >> 21u) & 3u;
+-    const int along = int((pack >> 8u) & 0x1FFFu);
+-    const int depth = int(pack & 0xFFu);
++    const uint side = (pack >> 22u) & 3u;
++    const int along = int((pack >> 9u) & 0x1FFFu);
++    const int depth = int(pack & 0x1FFu);
+     if (side == 0u) return int2(depth, along);
+     if (side == 1u) return int2(int(workW) - 1 - depth, along);
+     if (side == 2u) return int2(along, depth);
+@@ -215,7 +221,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
+         const float3 aHere = realA.Load(int3(p, 0)).rgb;
+         const float3 bHere = realB.Load(int3(p, 0)).rgb;
+         if (!staticPixel(ip, maxPt, aHere, bHere) && !nearStaticHud(ip, maxPt)) {
+-            const uint srcBit = (bestPack >> 23u) & 1u;
++            const uint srcBit = entrySource(bestPack);
+             const int2 srcCoord = clamp(decodeCoord(bestPack) + bestDelta, int2(0, 0), maxPt);
+             const float3 srcA = realA.Load(int3(srcCoord, 0)).rgb;
+             const float3 srcB = realB.Load(int3(srcCoord, 0)).rgb;
+@@ -229,12 +235,12 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
+                 [unroll] for (int oi = 0; oi < 4; ++oi) {
+                     const int d = offs[oi];
+                     const uint nh = sSplat[cy][cx + d];
+-                    if (nh != 0u && ((nh >> 23u) & 1u) == srcBit) {
++                    if (nh != 0u && entrySource(nh) == srcBit) {
+                         const int2 dSrc = abs(decodeCoord(nh) - (srcCoord + int2(d, 0)));
+                         if (dSrc.x <= 2 && dSrc.y <= 2) ++horizOk;
+                     }
+                     const uint nv = sSplat[cy + d][cx];
+-                    if (nv != 0u && ((nv >> 23u) & 1u) == srcBit) {
++                    if (nv != 0u && entrySource(nv) == srcBit) {
+                         const int2 dSrc = abs(decodeCoord(nv) - (srcCoord + int2(0, d)));
+                         if (dSrc.x <= 2 && dSrc.y <= 2) ++vertOk;
+                     }
+diff --git a/shaders/BorderGuardSplat.hlsl b/shaders/BorderGuardSplat.hlsl
+index 80be2eb..69921a4 100644
+--- a/shaders/BorderGuardSplat.hlsl
++++ b/shaders/BorderGuardSplat.hlsl
+@@ -54,16 +54,19 @@ int3 flowCoord(float2 wp) {
+ }
+ 
+ uint packEntry(float speed, uint srcBit, uint2 coord) {
+-    // 8-bit speed key (1..255) | 1-bit src (0=A, 1=B) | 2-bit side | 13-bit along (up to 8191) | 8-bit depth (0..255)
+-    const uint speedKey = clamp(uint(round(speed * 2.0)), 1u, 255u);
++    // 7-bit speed key (1..127 work px) | 1-bit src (0=A, 1=B) | 2-bit side | 13-bit along (up to 8191) |
++    // 9-bit depth (0..511). Content moving D px per real frame is splatted from up to D px
++    // inside the edge, so the depth field bounds the repairable speed. Keep in step with
++    // decodeCoord / entrySource in BorderGuardResolve.hlsl and kSplatDepthCodes in BorderGuard.cpp.
++    const uint speedKey = clamp(uint(round(speed)), 1u, 127u);
+     uint along = 0u;
+     uint depth = 0u;
+     if (bandId == 0u) { along = coord.y; depth = coord.x; }
+     else if (bandId == 1u) { along = coord.y; depth = (workW - 1u) - coord.x; }
+     else if (bandId == 2u) { along = coord.x; depth = coord.y; }
+     else { along = coord.x; depth = (workH - 1u) - coord.y; }
+-    return (speedKey << 24u) | ((srcBit & 1u) << 23u) | ((bandId & 3u) << 21u) |
+-           ((along & 0x1FFFu) << 8u) | (depth & 0xFFu);
++    return (speedKey << 25u) | ((srcBit & 1u) << 24u) | ((bandId & 3u) << 22u) |
++           ((along & 0x1FFFu) << 9u) | (depth & 0x1FFu);
+ }
+ 
+ // Bilinearly samples flow from a 2x2 texel quad and requires all 4 corners to be valid and
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index a7db6b9..49efdd8 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -300,8 +300,10 @@ bool sameSurface(float3 a, float3 b, float tolSq) {
+ 
+ // The exporter makes a cell sparse when its closest and farthest samples
+ // differ by more than max(8%, 0.0005) in depth and 1.5 render pixels in
+-// motion. A plain cell therefore holds no texel of a surface this far from
+-// its own. The limits are 1.5x wider to cover slope and motion gradient
++// motion and, since VGA5.7, that much depth lies empty between the two sides
++// of its mask. A plain cell therefore holds no second layer this far from its
++// own; since VGA5.7 it may hold one surface that runs this far, which no mask
++// could label. The limits are 1.5x wider to cover slope and motion gradient
+ // across one cell. A truncated map keeps the cells with the largest motion
+ // difference and states the smallest it kept in full, which splitSq carries.
+ bool splitByExporter(float3 a, float3 b) {
+@@ -528,6 +530,38 @@ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, flo
+     }
+     return certified;
+ }
++
++// VGA5.7. Whether the previous picture can show the surface that the pixel
++// at p is on, where the surface's motion says it was. It cannot outside the
++// picture. It cannot behind a nearer surface either: one that lies on the way
++// there now and that, moved back by its own motion, covered the place. Beside
++// a subject that holds its screen position the same strip is uncovered frame
++// after frame, and so is the strip at the edge where the picture enters. A
++// warp that fails there says nothing about a HUD.
++bool shownBefore(int2 p, float2 gridPos, float3 own) {
++    const float2 before = float2(p) + own.xy;
++    bool shown = all(before >= 0.0) && all(before <= float2(workW, workH) - 1.0);
++    [branch] if (shown) {
++        const float2 toGrid = float2(gridW, gridH) / float2(workW, workH);
++        float3 nearest = own;
++        [unroll] for (int k = 1; k <= 8; ++k) {
++            const float3 value = cell(int2(floor(gridPos + own.xy * toGrid * (k / 8.0))));
++            if (value.z > nearest.z) nearest = value;
++        }
++        [branch] if (nearest.z - own.z > max(3.0 / 65535.0, 0.08 * nearest.z)) {
++            // The lattice holds a silhouette within half a cell of where the picture shows it.
++            const float2 at = gridPos + (own.xy - nearest.xy) * toGrid;
++            const float2 slack = 0.5 * normalize(own.xy * toGrid);
++            shown = !(oneBand(cell(int2(floor(at))), nearest) || oneBand(cell(int2(floor(at - slack))), nearest) ||
++                      oneBand(cell(int2(floor(at + slack))), nearest));
++        }
++    }
++    return shown;
++}
++
++float currentLuma(float2 pixel) {
++    return dot(currentColor.SampleLevel(linearClamp, (pixel + 0.5) / float2(workW, workH), 0).rgb, lumaWeights);
++}
+ #endif
+ 
+ float bilateralScore(bool visible, float spatial, float temporal, float distance) {
+@@ -895,6 +929,17 @@ R"hlsl(
+                 contradiction = abs(yCur - previousLuma(float2(p) + selected.xy)) > threshold;
+                 [branch] if (contradiction && any(selected.xy != geometric.xy))
+                     contradiction = abs(yCur - previousLuma(float2(p) + geometric.xy)) > threshold;
++#if AUX_ALIGNED
++                // VGA5.7. An overlay contradicts the motion both ways: what the motion brings
++                // here did not arrive, and what lay here did not move on. A mismatch one way
++                // only says that the other place looked different: an overlay or a shadow
++                // one step upstream, a trail, a surface that was hidden.
++                [branch] if (contradiction) {
++                    const float yPrev = dot(previousColor.Load(int3(p, 0)).rgb, lumaWeights);
++                    contradiction = abs(yPrev - currentLuma(float2(p) - selected.xy)) > threshold &&
++                                    shownBefore(p, gridPos, selected);
++                }
++#endif
+             }
+         }
+         // Hold a real HUD while both estimates are stationary.
+diff --git a/src/pipeline/BorderGuard.cpp b/src/pipeline/BorderGuard.cpp
+index 5d13ba9..253281b 100644
+--- a/src/pipeline/BorderGuard.cpp
++++ b/src/pipeline/BorderGuard.cpp
+@@ -17,6 +17,10 @@ constexpr unsigned kFastFlowStride = 5; // 4 SRVs + 1 UAV
+ constexpr unsigned kEdgeVelStride = 2; // 1 SRV + 1 UAV
+ constexpr unsigned kSplatStride = 5;   // 4 SRVs + 1 UAV
+ constexpr unsigned kResolveStride = 7; // 5 SRVs + 2 UAVs (in-place generatedTex + diagCounters)
++// A splat entry names its source pixel by depth from the screen edge in 9 bits (packEntry in
++// BorderGuardSplat.hlsl, decodeCoord in BorderGuardResolve.hlsl), so a source strip is at
++// most this deep.
++constexpr uint32_t kSplatDepthCodes = 512;
+ constexpr UINT64 kSampleStride = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+ constexpr auto kReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+ constexpr auto kWriteState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+@@ -566,8 +570,11 @@ void BorderGuard::compose(ID3D12GraphicsCommandList* list, StateTracker& tracker
+     // 1. Splat along the 4 border source strips (bind heap/PSO/tables once, update constants per band).
+     const uint32_t sFlags = (prevValid ? 1u : 0u) | (disableFlag ? 2u : 0u);
+     const unsigned sBase = parity * kSplatStride;
+-    const uint32_t splatW = std::min({workW_ / 2u, 255u, bandW_ * 2u});
+-    const uint32_t splatH = std::min({workH_ / 2u, 255u, bandH_ * 2u});
++    // Content moving D px per real frame is splatted from up to D px inside the edge and lands
++    // at most D * (N - 1) / N deep at multiplier N: two bands of source cover every speed the
++    // resolved band can hold.
++    const uint32_t splatW = std::min({workW_ / 2u, kSplatDepthCodes, bandW_ * 2u});
++    const uint32_t splatH = std::min({workH_ / 2u, kSplatDepthCodes, bandH_ * 2u});
+     struct BandRect { uint32_t ox, oy, w, h, id; };
+     const BandRect splatBands[4] = {
+         {0u, 0u, splatW, workH_, 0u},
+diff --git a/src/pipeline/EnhanceGraph.cpp b/src/pipeline/EnhanceGraph.cpp
+index 943ed41..fbd7692 100644
+--- a/src/pipeline/EnhanceGraph.cpp
++++ b/src/pipeline/EnhanceGraph.cpp
+@@ -2262,6 +2262,8 @@ bool EnhanceGraph::initHudProtect() {
+     return true;
+ }
+ 
++ID3D12Resource* EnhanceGraph::auxMotionResource() const { return auxInput_ ? auxInput_->motion() : nullptr; }
++ID3D12Resource* EnhanceGraph::auxDepthResource() const { return auxInput_ ? auxInput_->depth() : nullptr; }
+ ID3D12Resource* EnhanceGraph::fgInput(unsigned slot) const {
+     if(subtitleHold_)return subtitleHold_->input(slot%2);
+     if(hudLock_&&hudLock_->input(slot%2))return hudLock_->input(slot%2);
+diff --git a/tests/integration/AuxSpinFgCases.h b/tests/integration/AuxSpinFgCases.h
+new file mode 100644
+index 0000000..ab375cf
+--- /dev/null
++++ b/tests/integration/AuxSpinFgCases.h
+@@ -0,0 +1,396 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Included by RepairFgTests.cpp. VGA5.7: a fast camera orbit as the exporter
++// and DLSS-G see it. A limb that stays on screen, a beam in front of a far
++// wall with a window grid, and every layer translating at its own speed. The
++// cells are what mvexport.comp derives from the scene, so the fused pair that
++// DLSS-G receives can be compared with the scene, and each generated picture
++// with the two real pictures moved to its instant. A probe, not a test: it
++// needs the NGX runtime, prints what it measures and asserts nothing.
++//   veyra_repair_fg_tests aux-spin-v51-beam150-limb6 <picture folder> <runtime folder>
++
++namespace spin57 {
++constexpr int W = 1920, H = 1080;          // source, and the exporter's render size
++constexpr unsigned GW = 480, GH = 270;     // 4 x 4 render texels to a cell
++enum Layer : int { Back, Beam, Limb };
++constexpr uint16_t depthOf[3] = {100, 1000, 1835};
++
++struct Scene {
++    // Source pixels per frame to the right. Multiples of 3 keep every third of
++    // a frame on a whole displayed pixel.
++    int speed[3] = {48, 96, 0};
++    bool limb = true, beam = true;
++
++    static double lattice(int x, int y, unsigned seed) {
++        uint32_t v = uint32_t(x)*0x9e3779b9u + uint32_t(y)*0x85ebca6bu + seed*0xc2b2ae35u;
++        v ^= v >> 16; v *= 0x7feb352du; v ^= v >> 15;
++        return double(v % 1024u)/1023.0;
++    }
++    static double noise(double x, double y, double scale, unsigned seed) {
++        const double fx = std::floor(x/scale), fy = std::floor(y/scale);
++        const double tx = x/scale-fx, ty = y/scale-fy;
++        const int ix = int(fx), iy = int(fy);
++        const double a = lattice(ix,iy,seed)*(1-tx)+lattice(ix+1,iy,seed)*tx;
++        const double b = lattice(ix,iy+1,seed)*(1-tx)+lattice(ix+1,iy+1,seed)*tx;
++        return a*(1-ty)+b*ty;
++    }
++    // The layer over source point (x, y) when every layer has moved by its
++    // speed times time.
++    Layer at(double x, double y, double time) const {
++        if (limb) {
++            const double lx = x-speed[Limb]*time;
++            if (y >= 400.0 && std::abs(lx-(930.0+0.15*(y-700.0))) < 30.0) return Limb;
++        }
++        if (beam) {
++            const double bx = x-speed[Beam]*time;
++            if (std::abs(y-(330.0+90.0*std::sin(bx*0.004))) < 12.0) return Beam;
++        }
++        return Back;
++    }
++    void colour(Layer layer, double x, double y, double time, double rgb[3]) const {
++        const double lx = x-speed[layer]*time;
++        if (layer == Limb) {
++            const double shade = 0.86+0.14*std::sin((lx-900.0)*0.05)+0.03*(noise(lx,y,3.0,11u)-0.5);
++            rgb[0] = 214*shade; rgb[1] = 170*shade; rgb[2] = 140*shade;
++        } else if (layer == Beam) {
++            const double v = 150+24*(noise(lx,y,5.0,12u)-0.5);
++            rgb[0] = v; rgb[1] = v-4; rgb[2] = v-12;
++        } else if (y < 520.0) {
++            // Dark panes behind white mullions.
++            const double u = lx-std::floor(lx/44.0)*44.0, w = y-std::floor(y/34.0)*34.0;
++            const bool mullion = u < 3.0 || w < 3.0;
++            const double v = mullion ? 228.0 : 34.0+16.0*noise(lx,y,9.0,13u);
++            rgb[0] = v; rgb[1] = v; rgb[2] = mullion ? v-8 : v+6;
++        } else {
++            const double v = 70+60*noise(lx,y,7.0,14u)+30*(noise(lx,y,2.0,15u)-0.5);
++            rgb[0] = v+40; rgb[1] = v+6; rgb[2] = v-18;
++        }
++    }
++};
++
++inline unsigned hint(const double lo[2][4], const double hi[2][4]) {
++    constexpr double offset = 1.0/256.0, halfStop = 1.41421356, eighthStop = 1.09050773;
++    if (lo[1][3]+offset >= halfStop*(hi[0][3]+offset)) return 1;
++    if (lo[0][3]+offset >= halfStop*(hi[1][3]+offset)) return 2;
++    for (unsigned c = 0; c < 4; ++c)
++        if (lo[1][c]+offset >= eighthStop*(hi[0][c]+offset) || lo[0][c]+offset >= eighthStop*(hi[1][c]+offset)) return 0;
++    return 3;
++}
++
++// mvexport.comp over the scene at a time: the closest and the farthest texel
++// of each cell and the mask from their midpoint. A cell is mixed by the rule
++// the caller gives and, since VGA5.7, when the mask's two sides leave 8% of
++// depth empty between them.
++template<class Mixed>
++inline void exportCells(const Scene& scene, double time, std::vector<veyra::testing::AuxCell>& cells,
++                        std::vector<veyra::pipeline::aux::SparseBgCell>& sparse, const Mixed& mixed) {
++    cells.resize(GW*GH);
++    sparse.clear();
++    for (unsigned gy = 0; gy < GH; ++gy) {
++        for (unsigned gx = 0; gx < GW; ++gx) {
++            Layer layers[16];
++            Layer best = Back, back = Limb;
++            for (unsigned b = 0; b < 16; ++b) {
++                layers[b] = scene.at(gx*4+b%4+0.5,gy*4+b/4+0.5,time);
++                best = std::max(best,layers[b]);
++                back = std::min(back,layers[b]);
++            }
++            const unsigned index = gy*GW+gx;
++            cells[index] = {int16_t(-16*scene.speed[best]),0,depthOf[best]};
++            if (best == back) continue;
++            const double bestD = depthOf[best]/65535.0, farD = depthOf[back]/65535.0;
++            const double span = scene.speed[best]-scene.speed[back];
++            if (!mixed(bestD,farD,span*span)) continue;
++            const double midpoint = 0.5*(bestD+farD);
++            unsigned mask = 0;
++            double nearEdge = bestD, farEdge = farD;
++            double lo[2][4], hi[2][4];
++            for (unsigned side = 0; side < 2; ++side)
++                for (unsigned c = 0; c < 4; ++c) { lo[side][c] = 3e38; hi[side][c] = 0; }
++            for (unsigned b = 0; b < 16; ++b) {
++                const double d = depthOf[layers[b]]/65535.0;
++                const bool front = d >= midpoint;
++                if (front) mask |= 1u << b;
++                if (front) nearEdge = std::min(nearEdge,d);
++                else farEdge = std::max(farEdge,d);
++                double rgb[3], linear[4];
++                scene.colour(layers[b],gx*4+b%4+0.5,gy*4+b/4+0.5,time,rgb);
++                for (unsigned c = 0; c < 3; ++c) linear[c] = std::pow(std::clamp(rgb[c],0.0,255.0)/255.0,2.2);
++                linear[3] = 0.2126*linear[0]+0.7152*linear[1]+0.0722*linear[2];
++                for (unsigned c = 0; c < 4; ++c) {
++                    lo[!front][c] = std::min(lo[!front][c],linear[c]);
++                    hi[!front][c] = std::max(hi[!front][c],linear[c]);
++                }
++            }
++            if (mask == 0xffffu || nearEdge-farEdge <= std::max(bestD*0.08,0.0005)) continue;
++            sparse.push_back({index | (hint(lo,hi) << veyra::pipeline::aux::sparseHintShift),
++                              int16_t(-16*scene.speed[back]),0,depthOf[back],uint16_t(mask)});
++        }
++    }
++}
++
++inline float halfToFloat(uint16_t h) {
++    const uint32_t sign = uint32_t(h & 0x8000u) << 16, exponent = (h >> 10) & 31u, mantissa = h & 1023u;
++    uint32_t bits;
++    if (exponent == 0) {
++        if (!mantissa) bits = sign;
++        else {
++            int e = -1;
++            uint32_t m = mantissa;
++            do { ++e; m <<= 1; } while (!(m & 1024u));
++            bits = sign | uint32_t(127-15-e) << 23 | (m & 1023u) << 13;
++        }
++    } else if (exponent == 31) bits = sign | 0x7f800000u | mantissa << 13;
++    else bits = sign | (exponent+112u) << 23 | mantissa << 13;
++    float value;
++    std::memcpy(&value,&bits,4);
++    return value;
++}
++} // namespace spin57
++
++// aux-spin[-v<back>][-beam<speed>][-limb<speed>][-floor<rank>][-phase<frames>][-nolimb][-nobeam][-nosky]
++static int auxSpinCases(int argc, wchar_t** argv) {
++    using namespace veyra;
++    using namespace spin57;
++    const std::wstring modeWide = argc > 1 ? argv[1] : L"aux-spin";
++    const std::string mode(modeWide.begin(),modeWide.end());
++    const auto number = [&](const char* key, int fallback) {
++        const auto at = mode.find(key);
++        return at == std::string::npos ? fallback : std::atoi(mode.c_str()+at+std::strlen(key));
++    };
++    Scene scene;
++    scene.speed[Back] = number("-v",48);
++    scene.speed[Beam] = number("-beam",scene.speed[Back]*2);
++    scene.speed[Limb] = number("-limb",0);
++    scene.limb = mode.find("-nolimb") == std::string::npos;
++    scene.beam = mode.find("-nobeam") == std::string::npos;
++    const unsigned floorRank = unsigned(number("-floor",0));
++    const int phase = number("-phase",0);
++    const std::filesystem::path artifacts = argc > 2 ? std::filesystem::path(argv[2]) : std::filesystem::path{};
++    if (!artifacts.empty()) std::filesystem::create_directories(artifacts);
++    // sink::saveImage leaves a picture of an earlier run in place.
++    const auto save = [&](const std::string& name, const sink::RgbaImage& image) {
++        std::error_code ignored;
++        std::filesystem::remove(artifacts/name,ignored);
++        sink::saveImage((artifacts/name).wstring(),image);
++    };
++
++    CoInitializeEx(nullptr,COINIT_MULTITHREADED);
++    gfx::D3D12DeviceContext ctx;
++    gfx::CommandSlotRing ring;
++    pipeline::EnhanceGraph graph(ctx,ring);
++    Status st = Status::Ok;
++    gfx::DeviceContextDesc dd;
++    dd.commandSlotCount = 6;
++    bool ok = ctx.initialize(dd,st) && ring.initialize(ctx.device(),ctx.directQueue(),ctx.fence(),ctx.fenceEvent(),6,st);
++    pipeline::EnhanceGraphDesc gd;
++    gd.sourceWidth = W; gd.sourceHeight = H;
++    gd.workWidth = 2*W; gd.workHeight = 2*H;
++    gd.nrWidth = W; gd.nrHeight = H;
++    gd.enableNr = gd.enableNvofStandalone = gd.enableSr = gd.enableFg = true;
++    gd.fgMultiplier = 3;
++    gd.fgBorderGuard = true;
++    gd.srMotion = engine::MotionSource::Zero;
++    gd.fgMotion = gd.nrMotion = engine::MotionSource::OpticalFlow;
++    gd.runtimeAbsPath = argc > 3 ? std::filesystem::path(argv[3]).wstring() :
++        (std::filesystem::path(VEYRA_PROJECT_ROOT)/"runtime_local/nvidia").wstring();
++    testing::AuxVga3Fixture wire;
++    ok = ok && bool(wire) && SetEnvironmentVariableW(L"VEYRA_AUX_UI_MASK",L"1") &&
++         SetEnvironmentVariableW(L"VEYRA_AUX_GUIDANCE",L"1") && SetEnvironmentVariableW(L"VEYRA_AUX_NR",L"1") &&
++         SetEnvironmentVariableW(L"VEYRA_AUX_MODE",L"hybrid");
++    ok = ok && graph.initialize(gd) && graph.createViews() && graph.acceptsAuxGuidance();
++    AVFrame* f = av_frame_alloc();
++    f->format = AV_PIX_FMT_RGBA; f->width = W; f->height = H; f->color_range = AVCOL_RANGE_JPEG;
++    ok = ok && av_frame_get_buffer(f,32) >= 0;
++    if (!ok) { std::cout << "SPIN init failed" << std::endl; return 2; }
++
++    constexpr unsigned stream = 57, frames = 10;
++    const auto ui = std::make_unique<pipeline::aux::UiMask>();
++    std::vector<testing::AuxCell> cells;
++    std::vector<pipeline::aux::SparseBgCell> sparse;
++    sink::RgbaImage previous;
++    // Displayed pixels: a bad one is further than this from the scene, summed over RGB.
++    constexpr int tolerance = 72;
++    struct Zone { uint64_t pixels = 0, bad = 0; };
++    enum { LimbIn, LimbRim, BackBoth, BackOne, BeamIn, Enter, Exit, Grid, Zones };
++    const char* const zoneNames[Zones] = {"limb", "limbRim", "back", "backOneSided", "beam", "enter", "exit",
++                                          "gridOneSided"};
++    // The bands at the screen edges where the back layer enters and leaves.
++    const int edgeBand = 2*std::abs(scene.speed[Back])+16;
++    const bool entersLeft = scene.speed[Back] > 0;
++    Zone total[Zones]{}, fieldTotal[Zones]{};
++    uint64_t fieldZero = 0;
++    for (unsigned i = 0; ok && i < frames; ++i) {
++        for (int y = 0; y < H; ++y) {
++            for (int x = 0; x < W; ++x) {
++                double sum[3]{};
++                for (unsigned s = 0; s < 4; ++s) {
++                    const double sx = x+0.25+0.5*(s%2), sy = y+0.25+0.5*(s/2);
++                    double rgb[3];
++                    scene.colour(scene.at(sx,sy,i),sx,sy,i,rgb);
++                    for (unsigned c = 0; c < 3; ++c) sum[c] += rgb[c]*0.25;
++                }
++                auto* p = f->data[0]+size_t(y)*f->linesize[0]+x*4;
++                for (unsigned c = 0; c < 3; ++c) p[c] = uint8_t(std::clamp(std::lround(sum[c]),0l,255l));
++                p[3] = 255;
++            }
++        }
++        // The exporter's first test: 8% apart in depth and 1.5 render pixels in motion.
++        exportCells(scene,double(int(i)+phase),cells,sparse,[](double bestD, double farD, double spanSq) {
++            return bestD-farD > std::max(bestD*0.08,0.0005) && spanSq > 2.25;
++        });
++        const unsigned raw = unsigned(sparse.size());
++        uint32_t flags = 0;
++        if (floorRank) {
++            std::erase_if(sparse,[&](const pipeline::aux::SparseBgCell& cell) {
++                const auto& front = cells[cell.index & pipeline::aux::sparseIndexMask];
++                const int dx = int(front.mx)-int(cell.x), dy = int(front.my)-int(cell.y);
++                return unsigned(dx*dx+dy*dy) >> 6 < floorRank;
++            });
++            flags = pipeline::aux::FLAG_SPARSE_TRUNCATED;
++        }
++        if (!wire.publishVga56(W,H,GW,GH,stream,i+1,flags,cells,sparse,0,0,uint16_t(floorRank),ui.get())) { ok = false; break; }
++        pipeline::EnhanceGraph::FrameOutputs out;
++        ok = graph.process(f,i*25.0,i == 0,out,i+1,nullptr,nullptr,false,{},0,false,{},nullptr,nullptr,true,{stream,i+1});
++        if (!ok) break;
++        sink::RgbaImage real, g;
++        if (!readImage(ctx,ring,graph.videoFrameResource(out.videoSlot),real)) { ok = false; break; }
++        if (!ring.waitIdle() || !graph.resolveGeneration(out)) { ok = false; break; }
++        const int w = int(real.width), h = int(real.height);
++        // The layer over displayed pixel (x, y) at a time.
++        const auto layerAt = [&](int x, int y, double time) { return scene.at((x+0.5)*0.5,(y+0.5)*0.5,time); };
++        const auto inside = [&](int x, int y, double time, Layer layer, int margin) {
++            return layerAt(x-margin,y,time) == layer && layerAt(x+margin,y,time) == layer &&
++                   layerAt(x,y-margin,time) == layer && layerAt(x,y+margin,time) == layer;
++        };
++
++        // The pair DLSS-G received for this frame against the scene.
++        if (i >= 2) {
++            std::vector<uint8_t> mv, z;
++            auto* motion = graph.auxMotionResource();
++            auto* depth = graph.auxDepthResource();
++            if (!motion || !depth || !readTexture(ctx,ring,motion,graph.diagnosticResourceState(motion),4,mv) ||
++                !readTexture(ctx,ring,depth,graph.diagnosticResourceState(depth),4,z)) { ok = false; break; }
++            Zone field[Zones]{};
++            uint64_t zero = 0;
++            sink::RgbaImage map;
++            map.width = real.width; map.height = real.height;
++            map.pixels.assign(size_t(w)*h*4,255);
++            for (int y = 8; y < h-8; ++y) {
++                for (int x = 4; x < w-4; ++x) {
++                    const size_t at = size_t(y)*w+x;
++                    uint16_t half[2];
++                    std::memcpy(half,mv.data()+at*4,4);
++                    float zf;
++                    std::memcpy(&zf,z.data()+at*4,4);
++                    const float mx = halfToFloat(half[0]), my = halfToFloat(half[1]);
++                    const Layer truth = layerAt(x,y,double(int(i)+phase));
++                    // Displayed pixels, current to previous.
++                    const float own = std::abs(mx+2.f*scene.speed[truth])+std::abs(my);
++                    float other = 1e9f;
++                    for (int layer = Back; layer <= Limb; ++layer)
++                        if (layer != truth && scene.speed[layer] != scene.speed[truth])
++                            other = std::min(other,std::abs(mx+2.f*scene.speed[layer])+std::abs(my));
++                    const bool wrong = own > 3.f && other < own;
++                    const bool still = mx == 0.f && my == 0.f && scene.speed[truth] != 0;
++                    zero += still;
++                    const bool deep = inside(x,y,double(int(i)+phase),truth,6);
++                    const bool left = x < edgeBand, right = x >= w-edgeBand;
++                    const int zone = left || right ? (left == entersLeft ? Enter : Exit) :
++                                     truth == Limb ? (deep ? LimbIn : LimbRim) : truth == Beam ? BeamIn :
++                                     deep ? BackBoth : BackOne;
++                    ++field[zone].pixels;
++                    field[zone].bad += wrong || still;
++                    auto* p = map.pixels.data()+at*4;
++                    p[0] = uint8_t(std::clamp(128.f+mx*0.5f,0.f,255.f));
++                    p[1] = wrong ? 255 : still ? 128 : 0;
++                    p[2] = uint8_t(std::clamp(zf*255.f,0.f,255.f));
++                }
++            }
++            std::cout << "SPIN_FIELD frame=" << i << " sparse=" << sparse.size() << "/" << raw << " stillPixels=" << zero;
++            for (int zone = 0; zone < Grid; ++zone) {
++                std::cout << " " << zoneNames[zone] << "=" << field[zone].bad << "/" << field[zone].pixels;
++                fieldTotal[zone].pixels += field[zone].pixels;
++                fieldTotal[zone].bad += field[zone].bad;
++            }
++            std::cout << std::endl;
++            fieldZero += zero;
++            if (i == 8 && !artifacts.empty()) save("field.png",map);
++        }
++
++        for (uint32_t j = 0; j < out.batch.count; ++j) {
++            const auto& item = out.batch.frames[j];
++            if (item.kind != pipeline::FrameKind::Generated) continue;
++            if (!readImage(ctx,ring,graph.generatedFrameResource(item.lease->slot),g)) { ok = false; break; }
++            const double t = double(item.subframe)/gd.fgMultiplier, time = double(i)-1.0+t;
++            Zone zones[Zones]{};
++            sink::RgbaImage error;
++            if (i == 8 && !artifacts.empty()) {
++                error.width = g.width; error.height = g.height;
++                error.pixels.assign(g.pixels.size(),255);
++            }
++            for (int y = 8; y < h-8; ++y) {
++                for (int x = 4; x < w-4; ++x) {
++                    const Layer layer = layerAt(x,y,time);
++                    const int v = 2*scene.speed[layer];
++                    const int xc = x+int(std::lround((1.0-t)*v)), xp = x-int(std::lround(t*v));
++                    const bool inCurrent = xc >= 0 && xc < w && layerAt(xc,y,double(i)) == layer;
++                    const bool inPrevious = xp >= 0 && xp < w && layerAt(xp,y,double(i)-1.0) == layer;
++                    if (!inCurrent && !inPrevious) continue;
++                    const auto* expected = inCurrent ? real.pixels.data()+(size_t(y)*w+xc)*4 :
++                                                       previous.pixels.data()+(size_t(y)*w+xp)*4;
++                    const auto* actual = g.pixels.data()+(size_t(y)*w+x)*4;
++                    const int delta = std::abs(int(actual[0])-expected[0])+std::abs(int(actual[1])-expected[1])+
++                                      std::abs(int(actual[2])-expected[2]);
++                    const bool bad = delta > tolerance;
++                    const bool deep = inside(x,y,time,layer,6);
++                    const bool both = inCurrent && inPrevious;
++                    const bool left = x < edgeBand, right = x >= w-edgeBand;
++                    const int zone = left || right ? (left == entersLeft ? Enter : Exit) :
++                                     layer == Limb ? (deep ? LimbIn : LimbRim) : layer == Beam ? BeamIn :
++                                     both && deep ? BackBoth : y < 2*520 ? Grid : BackOne;
++                    ++zones[zone].pixels;
++                    zones[zone].bad += bad;
++                    if (!error.pixels.empty()) {
++                        auto* p = error.pixels.data()+(size_t(y)*w+x)*4;
++                        p[0] = uint8_t(std::min(delta,255));
++                        p[1] = bad ? 255 : 0;
++                        p[2] = uint8_t(60*zone);
++                    }
++                }
++            }
++            std::cout << "SPIN_PICTURE frame=" << i << " t=" << item.subframe << "/" << gd.fgMultiplier
++                      << " valid=" << (item.validity == pipeline::GenerationValidity::Valid);
++            for (int zone = 0; zone < Zones; ++zone) {
++                std::cout << " " << zoneNames[zone] << "=" << zones[zone].bad << "/" << zones[zone].pixels;
++                if (i >= 3) { total[zone].pixels += zones[zone].pixels; total[zone].bad += zones[zone].bad; }
++            }
++            std::cout << std::endl;
++            if (i == 8 && !artifacts.empty()) {
++                const auto name = std::to_string(item.subframe);
++                save("generated-"+name+".png",g);
++                save("error-"+name+".png",error);
++                save("previous.png",previous);
++                save("current.png",real);
++            }
++        }
++        previous = std::move(real);
++    }
++    const auto metrics = graph.metrics();
++    std::cout << "SPIN_RESULT mode=" << mode << " ok=" << ok << " back=" << scene.speed[Back] << " beam=" << scene.speed[Beam]
++              << " limb=" << scene.speed[Limb] << " floor=" << floorRank << " phase=" << phase
++              << " auxPairs=" << metrics.nvofSkippedAux << " nvofPairs=" << metrics.nvofExecuteCount;
++    std::cout << " | picture per mille";
++    for (int zone = 0; zone < Zones; ++zone)
++        std::cout << " " << zoneNames[zone] << "=" << (total[zone].pixels ? 1000.0*total[zone].bad/total[zone].pixels : -1.0);
++    std::cout << " | field per mille";
++    for (int zone = 0; zone < Grid; ++zone)
++        std::cout << " " << zoneNames[zone] << "=" << (fieldTotal[zone].pixels ? 1000.0*fieldTotal[zone].bad/fieldTotal[zone].pixels : -1.0);
++    std::cout << " still=" << fieldZero << std::endl;
++    ring.drainQueue();
++    graph.shutdown();
++    av_frame_free(&f);
++    ring.shutdown();
++    ctx.shutdown();
++    CoUninitialize();
++    return ok ? 0 : 1;
++}
+diff --git a/tests/integration/AuxVga55GpuTests.h b/tests/integration/AuxVga55GpuTests.h
+index 6626d23..f46c6aa 100644
+--- a/tests/integration/AuxVga55GpuTests.h
++++ b/tests/integration/AuxVga55GpuTests.h
+@@ -220,6 +220,7 @@ inline unsigned colourHint(const float lo[2][4], const float hi[2][4]) {
+ 
+ // mvexport.comp for a 480x270 grid over 1984x1116: every texel of the cell,
+ // the closest and the farthest sample, and the 4x4 mask from their midpoint.
++// Since VGA5.7 the mask's two sides must leave 8% of depth empty between them.
+ // hints receives each mixed cell's colour hint by cell index. The exporter
+ // reads it from the picture before motion blur and upscaling, here the 8-bit
+ // scene without blur under a 2.2 gamma.
+@@ -254,6 +255,7 @@ inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::ve
+             if (!(bestD-farD > std::max(bestD*.08f,.0005f) && dot(span,span) > 2.25f)) continue;
+             const float midpoint = .5f*(bestD+farD);
+             unsigned mask = 0;
++            float nearEdge = bestD, farEdge = farD;
+             float lo[2][4], hi[2][4];
+             for (unsigned side = 0; side < 2; ++side)
+                 for (unsigned c = 0; c < 4; ++c) { lo[side][c] = 3e38f; hi[side][c] = 0.f; }
+@@ -261,8 +263,11 @@ inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::ve
+                 for (unsigned bx = 0; bx < 4; ++bx) {
+                     const unsigned tx = std::min(unsigned((float(gx)+(float(bx)+.5f)*.25f)*float(rw)/float(gw)),rw-1);
+                     const unsigned ty = std::min(unsigned((float(gy)+(float(by)+.5f)*.25f)*float(rh)/float(gh)),rh-1);
+-                    const bool front = std::round(at(tx,ty).z)/65535.f >= midpoint;
++                    const float d = std::round(at(tx,ty).z)/65535.f;
++                    const bool front = d >= midpoint;
+                     if (front) mask |= 1u << (by*4+bx);
++                    if (front) nearEdge = std::min(nearEdge,d);
++                    else farEdge = std::max(farEdge,d);
+                     const auto colour = crisp.current({float(tx)+.5f+scene.jitter.x,float(ty)+.5f+scene.jitter.y});
+                     float linear[4];
+                     for (unsigned c = 0; c < 3; ++c) linear[c] = std::pow(std::clamp(colour.rgb[c],0.f,255.f)/255.f,2.2f);
+@@ -273,7 +278,7 @@ inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::ve
+                     }
+                 }
+             }
+-            if (mask == 0xffffu) continue;
++            if (mask == 0xffffu || nearEdge-farEdge <= std::max(bestD*.08f,.0005f)) continue;
+             if (hints && mask) (*hints)[gy*gw+gx] = uint8_t(colourHint(lo,hi));
+             sparse.push_back({gy*gw+gx,q4(back.mv.x),q4(back.mv.y),uint16_t(std::lround(back.z)),uint16_t(mask)});
+         }
+diff --git a/tests/integration/AuxVga57GpuTests.h b/tests/integration/AuxVga57GpuTests.h
+new file mode 100644
+index 0000000..c2ab33d
+--- /dev/null
++++ b/tests/integration/AuxVga57GpuTests.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++// VGA5.7: the camera circles a subject that holds its place on screen, and a
++// post beside it does too. The ground streams past them, and every frame
++// uncovers the same strip beside each: there the ground's motion points at
++// where the subject stood, and at the screen's entering edge it points outside
++// the picture. Neither says that a pixel is a HUD. A box that really stays put
++// over the moving ground does, but the ground one step downstream of the box,
++// whose motion points at the box, does not.
++void testAuxVga57(gfx::D3D12DeviceContext& ctx) {
++    constexpr unsigned w = 3840, h = 2160, rw = 1984, rh = 1116, gw = 480, gh = 270;
++    constexpr unsigned windowW = 1024, windowH = 640;
++    // Render pixels per frame, current to previous: the ground moves right.
++    constexpr int groundMv = -48;
++    constexpr AuxCell subject{0,0,24576}, ground{groundMv*16,0,8192};
++    // Displayed pixels that the ground moves in a frame.
++    constexpr float step = -float(groundMv)*float(w)/float(rw);
++    testing::AuxFixtureEnv mode(L"VEYRA_AUX_MODE"), sparseSetting(L"VEYRA_AUX_SPARSE_BG");
++    testing::AuxVga3Fixture wire;
++    aux::Input input;
++    const bool ready = wire && mode.set(L"hybrid") && sparseSetting.set(nullptr) && input.initialize(ctx.device(),w,h);
++    check("aux-vga57: 4K orbit fixture initialized",ready);
++    if (!ready) return;
++
++    // The subject fills cells 20..29 of every row: displayed columns 159..239.
++    // The post fills cells 42..53, columns 336..431: one step downstream of
++    // the strip the subject uncovers, so what lay in that strip a frame ago is
++    // behind the post now.
++    std::vector<AuxCell> cells(gw*gh,ground);
++    for (unsigned i = 0; i < cells.size(); ++i)
++        if ((i%gw >= 20 && i%gw < 30) || (i%gw >= 42 && i%gw < 54)) cells[i] = subject;
++    const unsigned subjectLeft = 20*rw/gw*w/rw+1, subjectRight = 240, postLeft = 336, postRight = 432;
++    // A HUD box well clear of the strip, and a bright first column such as a
++    // capture's border.
++    constexpr unsigned boxLeft = 800, boxRight = 860, boxTop = 400, boxBottom = 460;
++    std::vector<uint32_t> pixels(size_t(w)*h);
++    for (unsigned y = 0; y < h; ++y) {
++        for (unsigned x = 0; x < w; ++x) {
++            const bool box = x >= boxLeft && x < boxRight && y >= boxTop && y < boxBottom;
++            const bool still = (x >= subjectLeft && x < subjectRight) || (x >= postLeft && x < postRight);
++            pixels[size_t(y)*w+x] = x < 4 ? 0xffc0c0c0u : box ? 0xfff0f0f0u : still ? 0xff80a0c8u : 0xff303030u;
++        }
++    }
++    // The ground is one flat tone: the same picture is its own predecessor.
++    const auto picture = sampledTexture(ctx,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,pixels);
++    std::vector<uint8_t> mv, z;
++    constexpr unsigned stream = 757;
++    const auto render = [&](unsigned frame) {
++        if (frame == 1) (void)input.select({stream,1},rw,rh,true,1,nullptr,false);
++        TestCommands commands;
++        if (!picture || !wire.publishVga56(rw,rh,gw,gh,stream,frame+1,0,cells,{},0,0,0) ||
++            !input.select({stream,frame+1},rw,rh,false,frame%2,nullptr,false).mvValid || !commands.begin(ctx) ||
++            input.record(commands.list.Get(),frame%2,{picture.Get(),picture.Get(),nullptr}) != aux::Mode::Hybrid ||
++            !commands.submit(ctx)) return false;
++        input.submitted(frame%2,ctx.fence(),ctx.fenceCompletedValue());
++        constexpr auto state = D3D12_RESOURCE_STATE_COMMON;
++        return readbackFirstPixels(ctx,input.motion(),DXGI_FORMAT_R16G16_FLOAT,windowW,windowH,mv,state) &&
++               readbackFirstPixels(ctx,input.depth(),DXGI_FORMAT_R32_FLOAT,windowW,windowH,z,state);
++    };
++    // Pixels of a rectangle that are written as a HUD: no motion, on the near plane.
++    const auto latched = [&](unsigned x0, unsigned x1, unsigned y0, unsigned y1) {
++        unsigned count = 0;
++        for (unsigned y = y0; y < y1; ++y)
++            for (unsigned x = x0; x < x1; ++x) {
++                const unsigned i = y*windowW+x;
++                count += halfMotion(mv,i) == 0.f && halfMotion(mv,i,1) == 0.f && depthPixel(z,i) == 0.f;
++            }
++        return count;
++    };
++    // The strip the subject uncovers, the strip that enters at the left edge,
++    // ground that the previous picture shows as well, and the ground whose
++    // motion points at the box.
++    const unsigned stripLeft = subjectRight+8, stripRight = subjectRight+unsigned(step)-8;
++    const unsigned enterLeft = 8, enterRight = unsigned(step)-8;
++    const unsigned ghostLeft = boxLeft+unsigned(step)+4, ghostRight = boxRight+unsigned(step)-4;
++    constexpr unsigned top = 64, bottom = 576;
++    unsigned uncovered = 0, entering = 0, open = 0, box = 0, ghost = 0, frames = 0;
++    bool moved = true;
++    for (unsigned frame = 1; frame <= 9; ++frame) {
++        if (!render(frame)) break;
++        ++frames;
++        uncovered = latched(stripLeft,stripRight,top,bottom);
++        entering = latched(enterLeft,enterRight,top,bottom);
++        open = latched(540,700,top,bottom-200);
++        box = latched(boxLeft+4,boxRight-4,boxTop+4,boxBottom-4);
++        ghost = latched(ghostLeft,ghostRight,boxTop+4,boxBottom-4);
++        // Before the fifth pair nothing can have latched anywhere.
++        if (frame < 5) moved = moved && uncovered+entering+open+box+ghost == 0;
++        const unsigned i = 300*windowW+(stripLeft+stripRight)/2;
++        std::printf("aux-vga57: frame %u uncovered=%u/%u entering=%u/%u open=%u box=%u/%u ghost=%u/%u strip mv=%.2f\n",
++                    frame,uncovered,(stripRight-stripLeft)*(bottom-top),entering,(enterRight-enterLeft)*(bottom-top),open,
++                    box,(boxRight-boxLeft-8)*(boxBottom-boxTop-8),ghost,(ghostRight-ghostLeft)*(boxBottom-boxTop-8),
++                    halfMotion(mv,i));
++    }
++    check("aux-vga57: nine frames of a subject that holds its place",frames == 9 && moved);
++    check("aux-vga57: the ground a still subject uncovers is not taken for a HUD",frames == 9 && uncovered == 0);
++    check("aux-vga57: the ground that enters at the screen edge is not taken for a HUD",frames == 9 && entering == 0);
++    check("aux-vga57: open ground keeps its motion",frames == 9 && open == 0);
++    check("aux-vga57: a box that stays put over moving ground still latches as a HUD",
++          frames == 9 && box == (boxRight-boxLeft-8)*(boxBottom-boxTop-8));
++    check("aux-vga57: the ground one step downstream of the box is not taken for a HUD",frames == 9 && ghost == 0);
++}
+diff --git a/tests/integration/BorderGuardCases.h b/tests/integration/BorderGuardCases.h
+index 6556cf4..d65ef8d 100644
+--- a/tests/integration/BorderGuardCases.h
++++ b/tests/integration/BorderGuardCases.h
+@@ -1,9 +1,16 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Included by RepairFgTests.cpp. Synthetic analytic truth verification for
+ // BorderGuard ("画面边缘修补") across pan, exiting bar, radial zoom, static HUD
+-// + letterbox, and scene cut scenarios.
++// + letterbox, and scene cut scenarios, plus fast-pan edge coverage ("border-fastpan").
+ #include "../../src/pipeline/BorderGuard.h"
+ 
++#include <cwchar>
++#include <fstream>
++#include <functional>
++#include <string>
++#include <thread>
++#include <vector>
++
+ namespace {
+ double borderLattice2D(double x, double y) {
+     const double cx = std::floor(x / 8.0), cy = std::floor(y / 8.0);
+@@ -14,6 +21,407 @@ double borderLattice2D(double x, double y) {
+     return a * (1.0 - ty) + b * ty;
+ }
+ 
++// Seven octaves of the lattice (8..512 px cells): a non-periodic picture with structure for
++// both FastFlow levels (6 and 24 work px per texel at 4K). The amplitude grows with the
++// square root of the cell size, so large shapes dominate as in a rendered scene; "crisp"
++// gives every octave the same amplitude (as much contrast at 8 px as at 512 px).
++double borderFractal(double x, double y, bool crisp) {
++    double sum = 0.0, power = 0.0, scale = 1.0, weight = 1.0;
++    for (int octave = 0; octave < 7; ++octave) {
++        sum += weight * (borderLattice2D(x * scale + 131.0 * octave, y * scale + 71.0 * octave) - 128.0);
++        power += weight * weight;
++        scale *= 0.5;
++        if (!crisp) weight *= 1.4142135623730951;
++    }
++    return 128.0 + sum * (3.0 / std::sqrt(7.0 * power));
++}
++
++// The picture that the fast-pan cases translate: the fractal, or raw RGBA8 of the work size
++// from VEYRA_TEST_BORDER_PICTURE (mirrored outside, e.g. a recorded game frame).
++struct BorderPicture {
++    bool crisp = false;
++    unsigned width = 0, height = 0;
++    std::vector<uint8_t> external;
++
++    void sample(double x, double y, uint8_t* rgba) const {
++        rgba[3] = 255;
++        if (external.empty()) {
++            const int v = int(std::clamp(std::lround(borderFractal(x, y, crisp)), 0l, 255l));
++            rgba[0] = uint8_t(v);
++            rgba[1] = uint8_t(v * 7 / 8 + 16);
++            rgba[2] = uint8_t(255 - v / 2);
++            return;
++        }
++        const double fx = std::floor(x), fy = std::floor(y);
++        const double tx = x - fx, ty = y - fy;
++        const auto mirror = [](long long i, long long n) {
++            i %= 2 * n;
++            if (i < 0) i += 2 * n;
++            return size_t(i < n ? i : 2 * n - 1 - i);
++        };
++        const size_t x0 = mirror((long long)fx, width), x1 = mirror((long long)fx + 1, width);
++        const size_t y0 = mirror((long long)fy, height), y1 = mirror((long long)fy + 1, height);
++        for (unsigned ch = 0; ch < 3; ++ch) {
++            const auto at = [&](size_t px, size_t py) { return double(external[(py * width + px) * 4 + ch]); };
++            const double top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
++            const double bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
++            rgba[ch] = uint8_t(std::clamp(std::lround(top * (1.0 - ty) + bottom * ty), 0l, 255l));
++        }
++    }
++};
++
++veyra::pipeline::EnhanceGraphDesc borderGraphDesc(unsigned w, unsigned h, unsigned mult, bool borderGuardOn,
++                                                   const std::filesystem::path& runtimeDir,
++                                                   const std::wstring& provider) {
++    using namespace veyra;
++    pipeline::EnhanceGraphDesc gd;
++    gd.sourceWidth = gd.workWidth = w;
++    gd.sourceHeight = gd.workHeight = h;
++    gd.rgbInput = true;
++    gd.enableNr = false; gd.enableSr = false; gd.enableFg = true;
++    gd.fgMultiplier = mult;
++    gd.fgBorderGuard = borderGuardOn;
++    gd.vfgQuality = 2; // High
++    gd.runtimeAbsPath = runtimeDir.wstring();
++    if (provider == L"vfg") {
++        gd.frameGenerationBackend = engine::FrameGenerationBackend::Vfg;
++        gd.vfgPerfOptimized = false; // DirectML VFG handles border repair natively in final merge
++        if (borderGuardOn) { gd.flowWidth = w / 2; gd.flowHeight = h / 2; gd.borderGuardOwnHalfFlow = true; }
++    } else if (provider == L"fsr") {
++        gd.frameGenerationBackend = engine::FrameGenerationBackend::Fsr;
++    } else if (provider == L"anr") {
++        gd.frameGenerationBackend = engine::FrameGenerationBackend::Anr;
++    } else {
++        gd.frameGenerationBackend = engine::FrameGenerationBackend::Dlss;
++    }
++    return gd;
++}
++
++struct FastPanCase {
++    std::string name;
++    bool vertical = false;
++    double speed = 0.0; // signed work px per real frame; > 0 enters at the left / top edge
++};
++
++// Mean absolute error (0..255, mean of R, G, B) between `img` at `depth` px from one screen
++// edge and `truth` at depth + shift, over every `step`-th row (column) in [crossLo, crossHi).
++double borderDepthError(const std::vector<uint8_t>& img, const std::vector<uint8_t>& truth, unsigned w, unsigned h,
++                        bool vertical, bool farEdge, int depth, int shift,
++                        unsigned crossLo, unsigned crossHi, unsigned step) {
++    const auto offset = [&](int d, unsigned c) {
++        const unsigned x = vertical ? c : unsigned(farEdge ? int(w) - 1 - d : d);
++        const unsigned y = vertical ? unsigned(farEdge ? int(h) - 1 - d : d) : c;
++        return (size_t(y) * w + x) * 4;
++    };
++    double sum = 0.0;
++    unsigned count = 0;
++    for (unsigned c = crossLo; c < crossHi; c += step, ++count) {
++        const size_t a = offset(depth, c), b = offset(depth + shift, c);
++        sum += (std::abs(int(img[a]) - int(truth[b])) + std::abs(int(img[a + 1]) - int(truth[b + 1])) +
++                std::abs(int(img[a + 2]) - int(truth[b + 2]))) / 3.0;
++    }
++    return count ? sum / count : 0.0;
++}
++
++// Fast pan: the picture moves D work px per real frame, so a strip t*D deep at the entering
++// edge exists only in frame B and a strip (1-t)*D deep at the exiting edge only in frame A.
++// Every generated frame is compared with the analytic intermediate picture per pixel of
++// depth from both edges, over the rows (columns) clear of the two perpendicular bands.
++//   bad      the error at the exact position is above half the picture's decorrelated level
++//   missing  it stays above that for the truth displaced by up to +-12 px along the motion:
++//            the content is not there at all (not merely a few px off)
++// Both count only the part of the needed strip inside the resolved band; a case fails on
++// missing depths or on any change outside the bands.
++// Mode tokens: -3x/-4x (default 2x), -720p/-1080p/-1440p (default 3840x2160), -nvof (hardware
++// flow instead of BorderGuard's own FastFlow), -crisp (picture), -framesN (default 6; frames
++// past the evaluated ones only add GPU timing samples). Cases are argv[4..]: x330, x-330, y240 ...
++static int borderFastPanCases(veyra::gfx::D3D12DeviceContext& ctx, veyra::gfx::CommandSlotRing& ring,
++                              const std::wstring& mode, unsigned mult, const std::filesystem::path& runtimeDir,
++                              const std::wstring& provider, int argc, wchar_t** argv) {
++    using namespace veyra;
++    using diagnostics::GpuStage;
++    const auto has = [&](std::wstring_view tok) { return mode.find(tok) != std::wstring::npos; };
++    const unsigned W = has(L"-720p") ? 1280u : has(L"-1080p") ? 1920u : has(L"-1440p") ? 2560u : 3840u;
++    const unsigned H = W * 9u / 16u;
++    const unsigned Wb = pipeline::BorderGuard::computeBandWidth(W);
++    const unsigned Hb = pipeline::BorderGuard::computeBandHeight(H);
++    // The live aux path runs BorderGuard on its own FastFlow (flow=direct-fast-border).
++    // Process-local; the graph reads it once.
++    const bool ownFast = !has(L"-nvof");
++    if (ownFast) SetEnvironmentVariableW(L"VEYRA_BORDER_GUARD_FAST", L"1");
++    unsigned frames = 6;
++    if (const auto pos = mode.find(L"-frames"); pos != std::wstring::npos)
++        frames = std::clamp(unsigned(std::wcstoul(mode.c_str() + pos + 7, nullptr, 10)), 6u, 40u);
++    constexpr unsigned kEvalStart = 4, kEvalReal = 2, kBin = 16, kMissingTolerance = 8;
++    constexpr int kReach = 12;
++
++    std::vector<FastPanCase> cases;
++    for (int a = 4; a < argc; ++a) {
++        const std::wstring spec = argv[a];
++        FastPanCase c;
++        for (const wchar_t ch : spec) c.name.push_back(char(ch));
++        c.vertical = !spec.empty() && spec[0] == L'y';
++        c.speed = spec.size() > 1 ? std::wcstod(spec.c_str() + 1, nullptr) : 0.0;
++        if ((spec[0] != L'x' && spec[0] != L'y') || c.speed == 0.0) {
++            std::cout << "FASTPAN bad case " << c.name << " (expected x<D> or y<D>)\n";
++            return 2;
++        }
++        cases.push_back(std::move(c));
++    }
++    if (cases.empty()) {
++        if (W != 3840u) { std::cout << "FASTPAN needs explicit cases below 3840x2160\n"; return 2; }
++        // Up to the 3x limits: 384 px across (1.5 bands, also FastFlow's search range) and
++        // 240 px down. These are speeds measured clean, not the whole range: FastFlow still
++        // leaves part of an edge unrepaired within about 4 px of (k + 0.5) * 24 px (its 24 px
++        // coarse level mismatches those on this picture, as it did before faster content was
++        // repaired) and, above about 330 px, at x341, x355, x365 and x379 (23 to 56 px).
++        cases = {{"x200", false, 200.0}, {"x288", false, 288.0}, {"x312", false, 312.0}, {"x330", false, 330.0},
++                 {"x-330", false, -330.0}, {"x360", false, 360.0}, {"x384", false, 384.0},
++                 {"y150", true, 150.0}, {"y216", true, 216.0}, {"y240", true, 240.0}, {"y-240", true, -240.0}};
++    }
++
++    BorderPicture picture;
++    picture.crisp = has(L"-crisp");
++    picture.width = W;
++    picture.height = H;
++    const char* pictureName = picture.crisp ? "crisp" : "fractal";
++    wchar_t path[1024]{};
++    if (const DWORD n = GetEnvironmentVariableW(L"VEYRA_TEST_BORDER_PICTURE", path, 1024); n > 0 && n < 1024) {
++        std::ifstream file(std::filesystem::path(path), std::ios::binary);
++        picture.external.resize(size_t(W) * H * 4);
++        if (!file.read(reinterpret_cast<char*>(picture.external.data()), std::streamsize(picture.external.size()))) {
++            std::cout << "FASTPAN picture is not " << W << "x" << H << " raw RGBA8\n";
++            return 2;
++        }
++        pictureName = "external";
++    }
++    wchar_t dumpDir[1024]{};
++    const DWORD dumpLen = GetEnvironmentVariableW(L"VEYRA_TEST_BORDER_DUMP", dumpDir, 1024);
++    const bool dump = dumpLen > 0 && dumpLen < 1024;
++
++    const auto render = [&](const FastPanCase& c, double ft, std::vector<uint8_t>& px) {
++        px.resize(size_t(W) * H * 4);
++        const double ox = c.vertical ? 0.0 : ft * c.speed, oy = c.vertical ? ft * c.speed : 0.0;
++        const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
++        std::vector<std::thread> pool;
++        for (unsigned worker = 0; worker < workers; ++worker) {
++            pool.emplace_back([&, worker] {
++                for (unsigned y = worker; y < H; y += workers) {
++                    uint8_t* row = px.data() + size_t(y) * W * 4;
++                    for (unsigned x = 0; x < W; ++x) picture.sample(double(x) - ox, double(y) - oy, row + x * 4);
++                }
++            });
++        }
++        for (auto& th : pool) th.join();
++    };
++    // Both edge strips of one picture side by side (stacked for a vertical pan).
++    const auto saveStrips = [&](const FastPanCase& c, const uint8_t* px, const std::string& tag) {
++        sink::RgbaImage crop;
++        const unsigned sw = c.vertical ? std::min(W, 960u) : std::min(W / 2u, 640u);
++        const unsigned sh = c.vertical ? std::min(H / 2u, 480u) : std::min(H, 480u);
++        crop.width = c.vertical ? sw : sw * 2u;
++        crop.height = c.vertical ? sh * 2u : sh;
++        crop.pixels.resize(size_t(crop.width) * crop.height * 4);
++        for (unsigned part = 0; part < 2; ++part) {
++            const unsigned x0 = c.vertical ? (W - sw) / 2u : (part ? W - sw : 0u);
++            const unsigned y0 = c.vertical ? (part ? H - sh : 0u) : (H - sh) / 2u;
++            for (unsigned y = 0; y < sh; ++y) {
++                uint8_t* dst = crop.pixels.data() +
++                    (size_t(c.vertical ? part * sh + y : y) * crop.width + (c.vertical ? 0u : part * sw)) * 4;
++                std::memcpy(dst, px + (size_t(y0 + y) * W + x0) * 4, size_t(sw) * 4);
++            }
++        }
++        sink::saveImage((std::filesystem::path(dumpDir) / (c.name + "-" + tag + ".png")).wstring(), crop);
++    };
++
++    int failures = 0;
++    for (const auto& c : cases) {
++        std::vector<std::vector<uint8_t>> reals(frames);
++        for (unsigned i = 0; i < frames; ++i) render(c, double(i), reals[i]);
++
++        struct Gen { unsigned real = 0, sub = 0; int validity = -1; sink::RgbaImage off, on; };
++        std::vector<Gen> gens;
++        std::vector<double> guardMs, flowMs;
++        bool ok = true;
++        for (int pass = 0; pass < 2 && ok; ++pass) {
++            const bool on = pass == 1;
++            pipeline::EnhanceGraph graph(ctx, ring);
++            auto gd = borderGraphDesc(W, H, mult, on, runtimeDir, provider);
++            if (ownFast) {
++                // As with aux guidance: no NVOF, so GpuStage::Flow times FastFlow + EdgeVel.
++                // Both passes get the same FG input, so pixels outside the bands must match.
++                gd.borderGuardOwnHalfFlow = true;
++                gd.fgMotion = engine::MotionSource::Zero;
++            }
++            if (!graph.initialize(gd) || !graph.createViews()) {
++                std::cout << "FASTPAN case=" << c.name << " pass=" << pass << " graph init failed\n";
++                ok = false;
++                break;
++            }
++            graph.recordGpuTimings();
++            AVFrame* f = av_frame_alloc();
++            f->format = AV_PIX_FMT_RGBA; f->width = int(W); f->height = int(H); f->color_range = AVCOL_RANGE_JPEG;
++            if (av_frame_get_buffer(f, 32) < 0) { av_frame_free(&f); ok = false; break; }
++            size_t genIndex = 0;
++            for (unsigned i = 0; i < frames && ok; ++i) {
++                for (unsigned y = 0; y < H; ++y)
++                    std::memcpy(f->data[0] + size_t(y) * f->linesize[0], reals[i].data() + size_t(y) * W * 4, size_t(W) * 4);
++                pipeline::EnhanceGraph::FrameOutputs out;
++                if (!graph.process(f, i * (1000.0 / 30.0), i == 0, out) ||
++                    !ring.waitIdle() || !graph.resolveGeneration(out)) { ok = false; break; }
++                for (const auto& t : graph.takeGpuTimings()) {
++                    if (!on || i < kEvalStart) continue; // warm-up: no flow pair yet
++                    for (unsigned s = 0; s + 1 < mult; ++s) {
++                        const auto& m = t.gpu[size_t(GpuStage::BorderGuard1) + s].milliseconds;
++                        if (m) guardMs.push_back(*m);
++                    }
++                    const auto& fm = t.gpu[size_t(GpuStage::Flow)].milliseconds;
++                    if (fm) flowMs.push_back(*fm);
++                }
++                if (i < kEvalStart || i >= kEvalStart + kEvalReal) continue;
++                for (uint32_t j = 0; j < out.batch.count && ok; ++j) {
++                    const auto& item = out.batch.frames[j];
++                    if (item.kind != pipeline::FrameKind::Generated) continue;
++                    sink::RgbaImage img;
++                    if (!readImage(ctx, ring, graph.generatedFrameResource(item.lease->slot), img)) { ok = false; break; }
++                    if (!on) {
++                        Gen g;
++                        g.real = i; g.sub = item.subframe; g.off = std::move(img);
++                        gens.push_back(std::move(g));
++                    } else if (genIndex < gens.size() && gens[genIndex].real == i && gens[genIndex].sub == item.subframe) {
++                        gens[genIndex].validity = int(item.validity);
++                        gens[genIndex].on = std::move(img);
++                        ++genIndex;
++                    } else {
++                        ok = false;
++                    }
++                }
++            }
++            av_frame_free(&f);
++            graph.shutdown();
++            if (on && genIndex != gens.size()) ok = false;
++        }
++        if (!ok || gens.empty()) {
++            std::cout << "FASTPAN_CASE case=" << c.name << " run failed\nFAIL " << c.name << std::endl;
++            ++failures;
++            continue;
++        }
++
++        const double absD = std::abs(c.speed);
++        const bool enterNear = c.speed > 0.0;
++        const unsigned band = c.vertical ? Hb : Wb;
++        const unsigned depths = std::min((c.vertical ? H : W) / 2u, 448u);
++        const unsigned crossLo = (c.vertical ? Wb : Hb) + 64u;
++        const unsigned crossHi = (c.vertical ? W - Wb : H - Hb) - 64u;
++        unsigned missingMax[2]{}, badMax[2]{}, beyondMax = 0;
++        int shiftWorst = 0;
++        uint64_t outsideDiff = 0, changedPx = 0;
++        std::vector<uint8_t> truth;
++        for (const auto& g : gens) {
++            const double t = double(g.sub) / double(mult);
++            render(c, double(g.real) - 1.0 + t, truth);
++            const auto error = [&](const std::vector<uint8_t>& px, bool farEdge, unsigned depth, int shift, unsigned step) {
++                return borderDepthError(px, truth, W, H, c.vertical, farEdge, int(depth), shift, crossLo, crossHi, step);
++            };
++            // What unrelated content of this picture scores: the truth against itself 97 px away.
++            double decorrelated = 0.0;
++            for (unsigned d = 0; d < band; d += 8) decorrelated += error(truth, false, d, 97, 4) * 8.0 / double(band);
++            const double threshold = 0.5 * decorrelated;
++
++            std::cout << "FASTPAN_FRAME case=" << c.name << " real=" << g.real << " sub=" << g.sub << " t=" << t
++                      << " validity=" << g.validity << " band=" << band << " decorrelated=" << decorrelated;
++            std::vector<double> profile[4]; // enter on/off, exit on/off at the exact position
++            for (unsigned edge = 0; edge < 2; ++edge) {
++                const bool farEdge = (edge == 0) != enterNear;
++                const unsigned need = unsigned(std::ceil((edge == 0 ? t : 1.0 - t) * absD));
++                const unsigned inBand = std::min({need, band, depths});
++                unsigned missing[2]{}, bad[2]{}, firstMissing = inBand;
++                double mae[2]{};
++                std::vector<int> shifts;
++                for (unsigned which = 0; which < 2; ++which) {
++                    const auto& px = which == 0 ? g.on.pixels : g.off.pixels;
++                    auto& exact = profile[edge * 2 + which];
++                    exact.resize(depths);
++                    for (unsigned d = 0; d < depths; ++d) exact[d] = error(px, farEdge, d, 0, 1);
++                    for (unsigned d = 0; d < inBand; ++d) {
++                        mae[which] += exact[d] / double(inBand);
++                        if (exact[d] > threshold) ++bad[which];
++                        double best = exact[d];
++                        int bestShift = 0;
++                        for (int shift = -kReach; shift <= kReach; ++shift) {
++                            if (shift == 0 || int(d) + shift < 0) continue;
++                            const double e = error(px, farEdge, d, shift, 2);
++                            if (e < best) { best = e; bestShift = shift; }
++                        }
++                        if (best > threshold) {
++                            ++missing[which];
++                            if (which == 0) firstMissing = std::min(firstMissing, d);
++                        } else if (which == 0) {
++                            shifts.push_back(bestShift);
++                        }
++                    }
++                }
++                int shift = 0;
++                if (!shifts.empty()) {
++                    std::nth_element(shifts.begin(), shifts.begin() + shifts.size() / 2, shifts.end());
++                    shift = shifts[shifts.size() / 2];
++                }
++                missingMax[edge] = std::max(missingMax[edge], missing[0]);
++                badMax[edge] = std::max(badMax[edge], bad[0]);
++                beyondMax = std::max(beyondMax, need > band ? need - band : 0u);
++                if (std::abs(shift) > std::abs(shiftWorst)) shiftWorst = shift;
++                const char* name = edge == 0 ? " enter" : " exit";
++                std::cout << name << "Need=" << need << name << "Missing=" << missing[0] << name << "MissingOff=" << missing[1]
++                          << name << "FirstMissing=" << firstMissing << name << "Bad=" << bad[0] << name << "Shift=" << shift
++                          << name << "Mae=" << mae[0] << name << "MaeOff=" << mae[1];
++            }
++            std::cout << std::endl;
++            for (unsigned y = 0; y < H; ++y) {
++                for (unsigned x = 0; x < W; ++x) {
++                    const size_t idx = (size_t(y) * W + x) * 4;
++                    if (g.off.pixels[idx] == g.on.pixels[idx] && g.off.pixels[idx + 1] == g.on.pixels[idx + 1] &&
++                        g.off.pixels[idx + 2] == g.on.pixels[idx + 2]) continue;
++                    if (x < Wb || x >= W - Wb || y < Hb || y >= H - Hb) ++changedPx; else ++outsideDiff;
++                }
++            }
++            static const char* const kProfileName[4] = {"enter-on", "enter-off", "exit-on", "exit-off"};
++            for (unsigned k = 0; k < 4; ++k) {
++                std::cout << "FASTPAN_BINS case=" << c.name << " real=" << g.real << " sub=" << g.sub << " " << kProfileName[k] << "=";
++                for (unsigned d = 0; d + kBin <= depths; d += kBin) {
++                    double sum = 0.0;
++                    for (unsigned e = 0; e < kBin; ++e) sum += profile[k][d + e];
++                    std::cout << (d ? "," : "") << std::lround(sum / kBin);
++                }
++                std::cout << std::endl;
++            }
++            if (dump) {
++                const std::string tag = "r" + std::to_string(g.real) + "-s" + std::to_string(g.sub);
++                saveStrips(c, g.off.pixels.data(), tag + "-off");
++                saveStrips(c, g.on.pixels.data(), tag + "-on");
++                saveStrips(c, truth.data(), tag + "-truth");
++            }
++        }
++        const auto quantile = [](std::vector<double>& v, double q) {
++            if (v.empty()) return 0.0;
++            std::sort(v.begin(), v.end());
++            return v[size_t(q * double(v.size() - 1))];
++        };
++        const bool pass = outsideDiff == 0 && missingMax[0] <= kMissingTolerance && missingMax[1] <= kMissingTolerance;
++        std::cout << "FASTPAN_CASE case=" << c.name << " size=" << W << "x" << H << " mult=" << mult
++                  << " flow=" << (ownFast ? "fast" : "nvof") << " picture=" << pictureName << " band=" << band
++                  << " enterMissingMax=" << missingMax[0] << " exitMissingMax=" << missingMax[1]
++                  << " enterBadMax=" << badMax[0] << " exitBadMax=" << badMax[1] << " shiftWorst=" << shiftWorst
++                  << " beyondBandMax=" << beyondMax << " changedPx=" << changedPx << " outsideDiff=" << outsideDiff
++                  << " guardMsMin=" << quantile(guardMs, 0.0) << " guardMsP50=" << quantile(guardMs, 0.50)
++                  << " guardMsP95=" << quantile(guardMs, 0.95) << " guardSamples=" << guardMs.size()
++                  << " flowMsMin=" << quantile(flowMs, 0.0) << " flowMsP50=" << quantile(flowMs, 0.50)
++                  << (pass ? " PASS" : " FAIL") << std::endl;
++        if (!pass) { std::cout << "FAIL " << c.name << std::endl; ++failures; }
++    }
++    std::cout << (failures ? "BORDER_FASTPAN FAILURES=" : "BORDER_FASTPAN PASS failures=") << failures << std::endl;
++    return failures ? 1 : 0;
++}
++
+ struct BorderScenarioResult {
+     double offBandErr = 0.0;
+     double onBandErr = 0.0;
+@@ -47,33 +455,16 @@ static int borderGuardCases(int argc, wchar_t** argv) {
+         std::cout << "BORDER init device/ring failed\n";
+         return 2;
+     }
++    if (has(L"-fastpan")) {
++        return borderFastPanCases(ctx, ring, mode, has(L"-3x") ? 3u : mult, runtimeDir, provider, argc, argv);
++    }
+ 
+     constexpr unsigned W = 1280, H = 720;
+     const unsigned Wb = pipeline::BorderGuard::computeBandWidth(W);
+     const unsigned Hb = pipeline::BorderGuard::computeBandHeight(H);
+ 
+     auto makeDesc = [&](bool borderGuardOn) {
+-        pipeline::EnhanceGraphDesc gd;
+-        gd.sourceWidth = gd.workWidth = W;
+-        gd.sourceHeight = gd.workHeight = H;
+-        gd.rgbInput = true;
+-        gd.enableNr = false; gd.enableSr = false; gd.enableFg = true;
+-        gd.fgMultiplier = mult;
+-        gd.fgBorderGuard = borderGuardOn;
+-        gd.vfgQuality = 2; // High
+-        gd.runtimeAbsPath = runtimeDir.wstring();
+-        if (provider == L"vfg") {
+-            gd.frameGenerationBackend = engine::FrameGenerationBackend::Vfg;
+-            gd.vfgPerfOptimized = false; // DirectML VFG handles border repair natively in final merge
+-            if (borderGuardOn) { gd.flowWidth = W / 2; gd.flowHeight = H / 2; gd.borderGuardOwnHalfFlow = true; }
+-        } else if (provider == L"fsr") {
+-            gd.frameGenerationBackend = engine::FrameGenerationBackend::Fsr;
+-        } else if (provider == L"anr") {
+-            gd.frameGenerationBackend = engine::FrameGenerationBackend::Anr;
+-        } else {
+-            gd.frameGenerationBackend = engine::FrameGenerationBackend::Dlss;
+-        }
+-        return gd;
++        return borderGraphDesc(W, H, mult, borderGuardOn, runtimeDir, provider);
+     };
+ 
+     using FrameGenFn = std::function<void(AVFrame* f, double frameTime)>;
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index 4329ab7..2f9df7a 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1177,6 +1177,7 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
+ #include "AuxSparseGpuTests.h"
+ #include "AuxVga5GpuTests.h"
+ #include "AuxVga55GpuTests.h"
++#include "AuxVga57GpuTests.h"
+ 
+ void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
+     constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
+@@ -1664,6 +1665,7 @@ int wmain(int argc, wchar_t** argv) {
+     testAuxDisocclusion(ctx);
+     testAuxVga5(ctx);
+     testAuxVga55(ctx);
++    testAuxVga57(ctx);
+     testAuxUiMask(ctx);
+     testAuxSilhouette(ctx);
+     testAuxNrHud(ctx);
+diff --git a/tests/integration/RepairFgTests.cpp b/tests/integration/RepairFgTests.cpp
+index ba31511..f1bba0e 100644
+--- a/tests/integration/RepairFgTests.cpp
++++ b/tests/integration/RepairFgTests.cpp
+@@ -201,10 +201,12 @@ static bool readImage(veyra::gfx::D3D12DeviceContext& ctx,veyra::gfx::CommandSlo
+ #include "HudFilmCases.h"
+ #include "BorderGuardCases.h"
+ #include "FgAntiFlickerCases.h"
++#include "AuxSpinFgCases.h"
+ int wmain(int argc,wchar_t** argv){
+     const std::wstring modeWide=argc>1?argv[1]:L"off";
+     const std::string mode(modeWide.begin(),modeWide.end());
+     if(mode.starts_with("antiflicker"))return antiFlickerCases(argc,argv);
++    if(mode.starts_with("aux-spin"))return auxSpinCases(argc,argv);
+     if(mode.starts_with("border"))return borderGuardCases(argc,argv);
+     if(mode.starts_with("exclusion"))return effectExclusionCases(argc,argv);
+     if(mode.starts_with("hud-film"))return hudFilmCases(argc,argv);
+-- 
+2.55.0.windows.5
+

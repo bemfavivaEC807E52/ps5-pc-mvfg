@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1175,6 +1176,8 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
 
 #include "AuxSparseGpuTests.h"
 #include "AuxVga5GpuTests.h"
+#include "AuxVga55GpuTests.h"
+#include "AuxVga57GpuTests.h"
 
 void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
     constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
@@ -1537,14 +1540,19 @@ void testAuxFuse(gfx::D3D12DeviceContext& ctx, const wchar_t* name, aux::Mode ex
 
 int wmain(int argc, wchar_t** argv) {
     const std::wstring_view option = argc == 2 ? argv[1] : L"";
-    const bool orbitAligned = option == L"--aux-orbit-vga54" || option == L"--aux-orbit-live54";
-    const bool orbitLive = option == L"--aux-orbit-live" || option == L"--aux-orbit-live54";
-    const bool orbitV5 = option == L"--aux-orbit-vga5" || orbitAligned || orbitLive;
-    const bool orbit = orbitV5 || option == L"--aux-orbit";
-    if (argc != 1 && !orbit) {
+    static constexpr std::pair<std::wstring_view,Orbit> orbits[] = {
+        {L"--aux-orbit",Orbit::Vga4}, {L"--aux-orbit-vga5",Orbit::Vga5}, {L"--aux-orbit-vga54",Orbit::Vga54},
+        {L"--aux-orbit-live",Orbit::Live}, {L"--aux-orbit-live54",Orbit::Live54},
+        {L"--aux-orbit-live55",Orbit::Live55}, {L"--aux-orbit-cut54",Orbit::Cut54}, {L"--aux-orbit-cut55",Orbit::Cut55},
+        {L"--aux-orbit-dense54",Orbit::Dense54}, {L"--aux-orbit-dense55",Orbit::Dense55},
+        {L"--aux-orbit-over55",Orbit::Over55}, {L"--aux-orbit-live56",Orbit::Live56},
+        {L"--aux-orbit-cut56",Orbit::Cut56}, {L"--aux-orbit-over56",Orbit::Over56},
+        {L"--aux-orbit-dense56",Orbit::Dense56}};
+    const auto orbit = std::ranges::find(orbits,option,&std::pair<std::wstring_view,Orbit>::first);
+    if (argc != 1 && orbit == std::end(orbits)) {
         aux::SyncReplayStats replay;
         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
-            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54]\n",stderr);
+            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54|-live55|-cut54|-cut55|-dense54|-dense55|-over55|-live56|-cut56|-over56|-dense56]\n",stderr);
             return 2;
         }
         const auto& s = replay.sync;
@@ -1572,8 +1580,8 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    if (orbit) {
-        const bool ok = benchmarkAuxOrbit(ctx,orbitV5,orbitLive,orbitAligned);
+    if (orbit != std::end(orbits)) {
+        const bool ok = benchmarkAuxOrbit(ctx,orbit->second);
         ctx.shutdown();
         return ok ? 0 : 1;
     }
@@ -1656,6 +1664,8 @@ int wmain(int argc, wchar_t** argv) {
     testAuxSparseBackground(ctx);
     testAuxDisocclusion(ctx);
     testAuxVga5(ctx);
+    testAuxVga55(ctx);
+    testAuxVga57(ctx);
     testAuxUiMask(ctx);
     testAuxSilhouette(ctx);
     testAuxNrHud(ctx);

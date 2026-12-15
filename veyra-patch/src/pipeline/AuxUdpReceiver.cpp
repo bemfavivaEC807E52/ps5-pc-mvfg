@@ -25,7 +25,7 @@ namespace {
 
 constexpr unsigned metaBytes = 52, headerBytes = 60;
 constexpr unsigned chunkBytesLegacy = 1140, chunkBytesV5 = 1400;
-constexpr unsigned maxWireBytes = 1660000, maxFragments = 1200;
+constexpr unsigned maxWireBytes = 1890000, maxFragments = 1350;
 constexpr unsigned allLayers = FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK;
 static_assert(Vga2Decoder::maxVga5Bytes(maxGridW, maxGridH, allLayers | FLAG_SPARSE_MASK16 | FLAG_HAS_FRAME_EXT) <=
               maxWireBytes);
@@ -161,6 +161,7 @@ struct RingSlot {
     std::atomic<bool> hasUiMask{false};
     std::atomic<uint64_t> jitter{0}; // float bits, x low and y high
     std::atomic<uint8_t> jitterSource{0};
+    std::atomic<uint16_t> sparseFloor{0};
     uint32_t stream = 0, frame = 0; // only the producer checks publish order
 
     bool unchanged(uint64_t before) const {
@@ -347,7 +348,9 @@ struct AuxUdpReceiver::Impl {
         slot.hasUiMask.store(hasUiMask, std::memory_order_relaxed);
         // The extension ends here. Entry keeps its pre-5.4 flag set, so the
         // mailbox validation and layout see no new bit.
-        const TaaJitter jitter = (entry.flags & FLAG_HAS_FRAME_EXT) ? decoder.jitter() : TaaJitter{};
+        const bool hasFrameExt = (entry.flags & FLAG_HAS_FRAME_EXT) != 0;
+        const TaaJitter jitter = hasFrameExt ? decoder.jitter() : TaaJitter{};
+        slot.sparseFloor.store(hasFrameExt ? decoder.sparseFloor() : uint16_t{0}, std::memory_order_relaxed);
         entry.flags &= ~FLAG_HAS_FRAME_EXT;
         slot.jitter.store(uint64_t(std::bit_cast<uint32_t>(jitter.x)) |
                           (uint64_t(std::bit_cast<uint32_t>(jitter.y)) << 32), std::memory_order_relaxed);
@@ -614,6 +617,7 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
     const auto jitter = slot.jitter.load(std::memory_order_relaxed);
     result.jitter = {std::bit_cast<float>(uint32_t(jitter)), std::bit_cast<float>(uint32_t(jitter >> 32)),
                      slot.jitterSource.load(std::memory_order_relaxed)};
+    result.sparseFloor = slot.sparseFloor.load(std::memory_order_relaxed);
     return slot.unchanged(sequence) ? result : Snapshot{};
 }
 

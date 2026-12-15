@@ -25,6 +25,7 @@ public:
         unsigned sparseCount = 0;
         bool hasUiMask = false;
         TaaJitter jitter{};
+        uint16_t sparseFloor = 0; // VGA5.5, see frameExt55Bytes
         explicit operator bool() const { return sequence != 0; }
     };
 

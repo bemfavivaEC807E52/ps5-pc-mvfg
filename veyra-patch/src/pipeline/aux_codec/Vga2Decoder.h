@@ -29,6 +29,8 @@ public:
     uint16_t uiFlags() const { return uiFlags_; }
     // Set by prepareVga4 for a frame with FLAG_HAS_FRAME_EXT, cleared otherwise.
     const TaaJitter& jitter() const { return jitter_; }
+    // The VGA5.5 floor from the same block, or zero.
+    uint16_t sparseFloor() const { return sparseFloor_; }
 
     static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
         return w * h * 6 + ((h + stripRows - 1) / stripRows) * stripHeader;
@@ -43,8 +45,10 @@ public:
         return maxVga3Bytes(w, h, flags) +
             ((flags & FLAG_HAS_UI_MASK) ? uiHeaderBytes + stripHeader + uiRawBytes : 0u);
     }
+    // No outer flag states a plane of hints, so the bound holds one for any map.
     static constexpr unsigned maxVga5Bytes(unsigned w, unsigned h, unsigned flags) {
-        const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytesV5;
+        const unsigned cells = std::min(w * h, maxSparse);
+        const unsigned sparseBytes = cells * sparseWireCellBytesV5 + sparseHintBytes(cells);
         return maxVga4Bytes(w, h, flags & ~FLAG_HAS_SPARSE_BG) +
             ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0u) +
             ((flags & FLAG_HAS_FRAME_EXT) ? maxFrameExtBytes : 0u);
@@ -90,10 +94,11 @@ private:
     std::array<uint8_t, maxPayload> planes_;
     LumaFingerprint fingerprint_{};
     std::array<SparseBgCell, maxSparse> sparse_;
-    std::array<uint8_t, maxSparse * sparseWireCellBytesV5> sparsePlanes_;
+    std::array<uint8_t, maxSparse * sparseWireCellBytesV5 + sparseHintBytes(maxSparse)> sparsePlanes_;
     std::array<uint8_t, uiRawBytes> uiMask_;
     uint16_t uiFlags_ = 0;
     TaaJitter jitter_{};
+    uint16_t sparseFloor_ = 0;
     unsigned sparseCount_ = 0;
     unsigned count_ = 0, width_ = 0;
 };

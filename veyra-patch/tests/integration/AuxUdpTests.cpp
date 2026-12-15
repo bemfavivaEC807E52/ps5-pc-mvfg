@@ -108,23 +108,27 @@ Bytes packPrimary(const Bytes& cells, uint16_t width, uint16_t height, bool comp
     return wire;
 }
 
+// hints adds the VGA5.6 plane of what each cell holds above its index.
 Bytes makeLayers(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFingerprint* fp,
-                 std::span<const aux::SparseBgCell> sparse, bool compress = true, unsigned version = 3) {
+                 std::span<const aux::SparseBgCell> sparse, bool compress = true, unsigned version = 3,
+                 bool hints = false) {
     const auto primary = packPrimary(cells, w, h, compress, true);
     const bool v5 = version == 5;
     Bytes wire(8);
-    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4) | (v5 ? 16 : 0)));
+    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4) | (v5 ? 16 : 0) | (hints ? 0x80 : 0)));
     putBe(wire, 2, uint16_t(sparse.size()));
     putBe(wire, 4, uint32_t(primary.size()));
     if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
     wire.insert(wire.end(), primary.begin(), primary.end());
     if (!sparse.empty()) {
         const size_t count = sparse.size();
-        Bytes planes(count * (v5 ? 11 : 9));
+        Bytes planes(count * (v5 ? 11 : 9) + (hints ? (count + 3) / 4 : 0));
         unsigned previous = 0;
         for (size_t i = 0; i < count; ++i) {
             const auto& cell = sparse[i];
-            const unsigned delta = cell.index - previous;
+            const unsigned index = cell.index & aux::sparseIndexMask;
+            const unsigned delta = index - previous;
+            if (hints) planes[count * 11 + i / 4] |= uint8_t((cell.index >> aux::sparseHintShift) << (2 * (i % 4)));
             size_t cursor = i;
             const auto put = [&](unsigned value) {
                 planes[cursor] = uint8_t(value);
@@ -139,7 +143,7 @@ Bytes makeLayers(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFing
             }
             put(cell.mask);
             if (v5) put(cell.mask >> 8);
-            previous = cell.index;
+            previous = index;
         }
         appendBlock(wire, planes, compress);
     }
@@ -615,7 +619,7 @@ void vga4Protocol() {
 void vga5Protocol() {
     static_assert(aux::legacyMaxGridW == 320 && aux::legacyMaxGridH == 180 && aux::legacyMaxSparse == 4096 &&
                   aux::legacyMaxPayload == 345600 && aux::slotBytes == 345664);
-    static_assert(aux::maxGridW == 640 && aux::maxGridH == 360 && aux::maxSparse == 12288 &&
+    static_assert(aux::maxGridW == 640 && aux::maxGridH == 360 && aux::maxSparse == 32768 &&
                   aux::FLAG_SPARSE_MASK16 == 0x20 && aux::FLAG_SPARSE_TRUNCATED == 0x40);
     auto receiver = listen();
     Sender sender(receiver->port());
@@ -631,14 +635,14 @@ void vga5Protocol() {
     // Test a legal zero first delta, followed by a delta needing all three
     // bytes. Every depth bit is exercised independently, including bit 15.
     for (unsigned i = 1; i < sparse.size(); ++i)
-        sparse[i] = {199999 + i, int16_t(-int(i)), int16_t(i), uint16_t(i * 11), uint16_t(1u << (i % 16))};
+        sparse[i] = {189999 + i, int16_t(-int(i)), int16_t(i), uint16_t(i * 11), uint16_t(1u << (i % 16))};
     sparse.back().index = w*h - 1;
     sparse.back().mask = 0xa55a;
     auto full = makeLayers(primary, w, h, &fp, sparse, false, 5);
     appendUiMask(full, mask, false);
     auto parts = makePackets(full, 1, w, h, 5, 11, flags);
-    require(full.size() == 1647440 && parts.size() == 1177 &&
-            parts.front().size() == headerSize + 1400 && parts.back().size() == headerSize + 1040,
+    require(full.size() == 1872720 && parts.size() == 1338 &&
+            parts.front().size() == headerSize + 1400 && parts.back().size() == headerSize + 920,
             "VGA5 maximum raw layout, 12 strips and 1400-byte chunks");
     std::reverse(parts.begin(), parts.end());
     sender.send(parts);
@@ -649,7 +653,7 @@ void vga5Protocol() {
     verifyLayers(*receiver, 1, primary, &fp, sparse);
     verifyUiMask(*receiver, first, mask);
     std::cout << "PASS VGA5 640x360 raw bytes=" << full.size() << " reverse fragments=" << parts.size()
-              << " chunk=1400 delta=200000 maskBits=16 sparse=" << sparse.size() << " UI words=" << aux::uiWords << '\n';
+              << " chunk=1400 delta=190000 maskBits=16 sparse=" << sparse.size() << " UI words=" << aux::uiWords << '\n';
 
     // Exercise all three compressed layer types and the truncation flag on
     // the same slot. Neither old sparse entries nor the UI may survive reuse.
@@ -697,9 +701,9 @@ void vga5Rejections() {
     sender.send(makePackets(good, frame, w, h, 5, 11, flags));
     verifyLayers(*receiver, frame, cells, nullptr, sparse);
 
-    // Each single-packet replacement targets the same slot and carries a
-    // correct outer CRC. A failed decode must preserve the last valid frame.
-    const auto rejectPacket = [&](const Bytes& packet, const char* reason) {
+    // Each replacement targets the same slot and carries a correct outer
+    // CRC. A failed decode must preserve the last valid frame.
+    const auto rejectPacket = [&](const auto& packet, const char* reason) {
         const auto before = receiver->stats();
         sender.send(packet);
         require(await([&] {
@@ -772,14 +776,19 @@ void vga5Rejections() {
                version, wide, 1, mode, "grid width limit");
         reject(makeLayers(Bytes(tall*6), 1, tall, nullptr, {}, true, version),
                version, 1, tall, mode, "grid height limit");
-        std::vector<aux::SparseBgCell> extra(v5 ? 12289 : 4097);
+        // One cell more than the map holds, in a grid with room for it.
+        // That many VGA5 cells need more than one datagram.
+        std::vector<aux::SparseBgCell> extra((v5 ? aux::maxSparse : aux::legacyMaxSparse) + 1);
         for (unsigned i = 0; i < extra.size(); ++i) extra[i].index = i;
-        reject(makeLayers(Bytes(128*128*6), 128, 128, nullptr, extra, true, version),
-               version, 128, 128, uint8_t(mode | aux::FLAG_HAS_SPARSE_BG), "sparse count limit");
+        const uint16_t columns = uint16_t(v5 ? 256 : 128), lines = uint16_t(v5 ? 129 : 128);
+        frame += aux::slots;
+        rejectPacket(makePackets(makeLayers(Bytes(columns*lines*6), columns, lines, nullptr, extra, true, version),
+                                 frame, columns, lines, version, 11, uint8_t(mode | aux::FLAG_HAS_SPARSE_BG)),
+                     "sparse count limit");
     }
     verifyLayers(*receiver, 1, cells, nullptr, sparse);
     std::cout << "PASS VGA5 malformed and VGA4/VGA5 cap rejections=" << (frame-1)/aux::slots
-              << " legacy=320x180/4096 VGA5=640x360/12288 prior slot intact\n";
+              << " legacy=320x180/4096 VGA5=640x360/32768 prior slot intact\n";
 }
 
 Bytes loadFixture(const std::filesystem::path& file) {
@@ -917,6 +926,221 @@ void vga54Protocol() {
     require(stats.completedFrames == completed && stats.frameExt == 4 && !stats.badCrc, "VGA5.4 counters");
     std::cout << "PASS VGA5.4 frame extension accepted=" << completed << " frameExt=" << stats.frameExt
               << " rejected=16 entryFlagsUnchanged=1\n";
+}
+
+// VGA5.5: version 2 of the block adds the floor of a truncated sparse map
+// after the six bytes of VGA5.4.
+void vga55Protocol() {
+    static_assert(aux::frameExt55Bytes == 10 && aux::sparseFloorUnbounded == 0xffff && aux::maxSparse == 32768);
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = 16, h = 4;
+    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
+    constexpr uint8_t cut = base | aux::FLAG_SPARSE_TRUNCATED;
+    const Bytes cells(w*h*6, 7);
+    const std::array<aux::SparseBgCell,2> sparse{{{0,-7,9,1234,0x8001},{w*h-1,9,-7,4321,0x0070}}};
+    const auto layers = [&](bool truncated) {
+        auto wire = makeLayers(cells, w, h, nullptr, sparse, false, 5);
+        if (truncated) wire[1] |= 0x20;
+        return wire;
+    };
+    const auto extended = [&](bool truncated, uint16_t floor, uint8_t bytes = aux::frameExt55Bytes,
+                              uint8_t version = 2) {
+        auto wire = layers(truncated);
+        appendFrameExt(wire, 1234, -4321, 2, bytes, version);
+        if (bytes >= aux::frameExt55Bytes) putBe(wire, wire.size() - bytes + 6, floor);
+        return wire;
+    };
+    // Every frame lands in the same slot, so nothing may survive from the last.
+    uint32_t frame = 1;
+    uint64_t completed = 0;
+    const auto accept = [&](const Bytes& wire, uint8_t entryFlags, bool block = true) {
+        sender.send(makePackets(wire, frame, w, h, 5, 11,
+                                uint8_t(entryFlags | (block ? aux::FLAG_HAS_FRAME_EXT : 0))));
+        const auto s = received(*receiver, frame);
+        require(s.entry.flags == entryFlags && s.sparseCount == sparse.size() && bool(s.jitter) == block,
+                "VGA5.5 entry flags, sparse count and jitter");
+        ++completed;
+        frame += aux::slots;
+        return s;
+    };
+    auto s = accept(extended(true, 17), cut);
+    require(s.sparseFloor == 17 && s.jitter.source == 2 && s.jitter.x == 1234.f/16384.f &&
+            s.jitter.y == -4321.f/16384.f, "VGA5.5 floor of a truncated map");
+    require(accept(extended(true, 0, aux::frameExtBytes, 1), cut).sparseFloor == 0, "VGA5.4 block states no floor");
+    require(accept(extended(true, aux::sparseFloorUnbounded), cut).sparseFloor == aux::sparseFloorUnbounded,
+            "VGA5.5 map that promises nothing");
+    require(accept(layers(true), cut, false).sparseFloor == 0, "VGA5.3 frame states no floor");
+    require(accept(extended(false, 0), base).sparseFloor == 0, "VGA5.5 complete map");
+    // A later version keeps the first eight bytes.
+    require(accept(extended(true, 4660, 16, 3), cut).sparseFloor == 4660, "VGA5.5 longer block keeps its floor");
+
+    const auto reject = [&](const Bytes& wire, const char* reason) {
+        const auto packets = makePackets(wire, frame, w, h, 5, 11, uint8_t(cut | aux::FLAG_HAS_FRAME_EXT));
+        frame += aux::slots;
+        require(packets.size() == 1, "single-packet rejection fixture");
+        const auto before = receiver->stats();
+        sender.send(packets.front());
+        require(await([&] {
+            const auto after = receiver->stats();
+            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
+        }) && receiver->stats().completedFrames == completed, reason);
+    };
+    reject(extended(true, 0, 8, 2), "VGA5.5 version without its floor");
+    reject(extended(true, 0, 9, 2), "VGA5.5 block one byte short");
+    reject(extended(true, 0, 9, 3), "later version one byte short of the floor");
+    const auto stats = receiver->stats();
+    require(stats.completedFrames == completed && stats.frameExt == 5 && !stats.badCrc, "VGA5.5 counters");
+    std::cout << "PASS VGA5.5 sparse floor accepted=" << completed << " frameExt=" << stats.frameExt
+              << " rejected=3 floors=17,0,65535,0,0,4660\n";
+}
+
+// VGA5.6: bit 7 of the section mask ends the sparse block with two bits for
+// each cell, and the receiver keeps them above the cell's index.
+void vga56Protocol() {
+    static_assert(aux::sectionSparseHints == 0x80 && aux::sparseHintShift == 30 && aux::sparseHintBytes(5) == 2 &&
+                  aux::sparseIndexMask == 0x3fffffffu && sizeof(aux::SparseBgCell) == 12 && sizeof(aux::Entry) == 64);
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = 16, h = 4;
+    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
+    const Bytes cells(w*h*6, 7);
+    // Every hint, and a last byte that holds one cell.
+    const auto at = [](uint32_t index, uint32_t hint) { return index | (hint << aux::sparseHintShift); };
+    const std::array<aux::SparseBgCell,5> sparse{{{at(0,3),-7,9,1234,0x8001},{at(9,2),1,-2,77,0x0001},
+        {at(17,1),-3,4,88,0x7ffe},{at(30,0),5,-6,99,0x0000},{at(w*h-1,3),9,-7,4321,0x0070}}};
+    auto bare = sparse;
+    for (auto& cell : bare) cell.index &= aux::sparseIndexMask;
+    uint32_t frame = 1;
+    uint64_t completed = 0;
+    const auto accept = [&](const Bytes& wire, uint8_t bits, std::span<const aux::SparseBgCell> expected) {
+        sender.send(makePackets(wire, frame, w, h, 5, 11, bits));
+        verifyLayers(*receiver, frame, cells, nullptr, expected);
+        const auto s = received(*receiver, frame);
+        require(s.entry.flags == (bits & ~aux::FLAG_HAS_FRAME_EXT) && !s.entry.reserved, "VGA5.6 entry flags");
+        ++completed;
+        frame += aux::slots;
+        return s;
+    };
+    for (const bool compress : {false, true}) {
+        const auto wire = makeLayers(cells, w, h, nullptr, sparse, compress, 5, true);
+        require(wire[1] == 0x95 && wire[0] == 0, "VGA5.6 section mask");
+        accept(wire, base, sparse);
+    }
+    // Every frame lands in the same slot: a frame without the plane has no hints.
+    accept(makeLayers(cells, w, h, nullptr, sparse, false, 5), base, bare);
+    // A plane of zeros states nothing.
+    accept(makeLayers(cells, w, h, nullptr, bare, false, 5, true), base, bare);
+    // A truncated map with the VGA5.5 block, and the same behind a UI mask.
+    constexpr uint8_t cut = base | aux::FLAG_SPARSE_TRUNCATED | aux::FLAG_HAS_FRAME_EXT;
+    auto truncated = makeLayers(cells, w, h, nullptr, sparse, true, 5, true);
+    truncated[1] |= 0x20;
+    auto withUi = truncated;
+    appendFrameExt(truncated, 1234, -4321, 2, aux::frameExt55Bytes, 2);
+    putBe(truncated, truncated.size() - aux::frameExt55Bytes + 6, uint16_t(37));
+    auto s = accept(truncated, cut, sparse);
+    require(truncated[1] == 0xf5 && s.sparseFloor == 37 && s.jitter.source == 2 && s.jitter.x == 1234.f/16384.f &&
+            s.jitter.y == -4321.f/16384.f, "VGA5.6 floor and jitter behind the hints");
+    Bytes mask(aux::uiRawBytes);
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(i * 29 + 3);
+    appendUiMask(withUi, mask, true);
+    appendFrameExt(withUi, -1, 1, 1, aux::frameExt55Bytes, 2);
+    putBe(withUi, withUi.size() - aux::frameExt55Bytes + 6, uint16_t(aux::sparseFloorUnbounded));
+    s = accept(withUi, uint8_t(cut | aux::FLAG_HAS_UI_MASK), sparse);
+    require(s.hasUiMask && s.sparseFloor == aux::sparseFloorUnbounded && s.jitter.source == 1, "VGA5.6 hints before a UI mask");
+    verifyUiMask(*receiver, s, mask);
+
+    const auto reject = [&](const Bytes& wire, unsigned version, uint8_t bits, const char* reason) {
+        const auto packets = makePackets(wire, frame, w, h, version, 11, bits);
+        frame += aux::slots;
+        require(packets.size() == 1, "single-packet rejection fixture");
+        const auto before = receiver->stats();
+        sender.send(packets.front());
+        require(await([&] {
+            const auto after = receiver->stats();
+            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
+        }) && receiver->stats().completedFrames == completed, reason);
+    };
+    const auto hinted = makeLayers(cells, w, h, nullptr, sparse, false, 5, true);
+    auto wire = makeLayers(cells, w, h, nullptr, sparse, false, 5);
+    wire[1] |= 0x80;
+    reject(wire, 5, base, "VGA5.6 section bit without the plane");
+    wire = hinted;
+    wire[1] &= uint8_t(~0x80);
+    reject(wire, 5, base, "VGA5.6 plane without the section bit");
+    wire = hinted;
+    wire.back() |= 0x04;
+    reject(wire, 5, base, "VGA5.6 bits after the last cell");
+    wire = hinted;
+    wire.push_back(0);
+    putBe(wire, wire.size() - 58 - 8, uint32_t(58));
+    reject(wire, 5, base, "VGA5.6 plane one byte long");
+    wire = makeLayers(cells, w, h, nullptr, {}, false, 5);
+    wire[1] |= 0x80;
+    reject(wire, 5, uint8_t(aux::FLAG_SPARSE_MASK16), "VGA5.6 hints without a sparse block");
+    const std::array<aux::SparseBgCell,2> legacy{{{0,-7,9,1234,5},{w*h-1,9,-7,4321,10}}};
+    for (const unsigned version : {4u, 3u}) {
+        wire = makeLayers(cells, w, h, nullptr, legacy, false, version);
+        wire[1] |= 0x80;
+        reject(wire, version, uint8_t(aux::FLAG_HAS_SPARSE_BG), "hints on a legacy version");
+    }
+    require(receiver->stats().completedFrames == completed && !receiver->stats().badCrc, "VGA5.6 counters");
+    std::cout << "PASS VGA5.6 sparse hints accepted=" << completed << " rejected=7 hints=3,2,1,0,3 floor=37\n";
+}
+
+// The PS5 encoder's VGA5.6 frame: 16384 of 48320 mixed cells, the floor of
+// the rest, the block's jitter, and each cell's hint above its index.
+void ps5Vga56Fixture(const std::filesystem::path& dir) {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    const auto wire = loadFixture(dir / "vga56-payload.bin");
+    const auto sparseBytes = loadFixture(dir / "vga56-sparse.bin");
+    constexpr unsigned count = 16384;
+    require(sparseBytes.size() == count * sizeof(aux::SparseBgCell) && wire[1] == 0xf7, "PS5 VGA5.6 fixture extents");
+    std::vector<aux::SparseBgCell> sparse(count), copied(count);
+    std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
+    constexpr uint8_t flags = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_SPARSE_MASK16 |
+                              aux::FLAG_SPARSE_TRUNCATED;
+    sender.send(makePackets(wire, 1, 480, 270, 5, 11, uint8_t(flags | aux::FLAG_HAS_FRAME_EXT)));
+    const auto s = received(*receiver, 1);
+    require(s.entry.flags == flags && s.sparseCount == count && s.sparseFloor == 37 && s.jitter.source == 2 &&
+            s.jitter.x == -2222.f/16384.f && s.jitter.y == 3333.f/16384.f, "PS5 VGA5.6 floor and jitter");
+    require(receiver->copySparse(1, s, copied) && !std::memcmp(copied.data(), sparse.data(), sparseBytes.size()),
+            "PS5 VGA5.6 ranked cells and their hints");
+    std::array<unsigned,4> hints{};
+    bool ordered = true;
+    for (unsigned i = 0; i < count; ++i) {
+        ++hints[copied[i].index >> aux::sparseHintShift];
+        ordered = ordered && (!i || (copied[i].index & aux::sparseIndexMask) > (copied[i-1].index & aux::sparseIndexMask));
+    }
+    require(ordered && hints[0] && hints[1] && hints[2] && hints[3], "PS5 VGA5.6 every hint in wire order");
+    std::cout << "PASS exact PS5 encoder -> loopback PC decoder VGA5.6 bytes=" << wire.size() << " sparse=" << count
+              << " floor=" << s.sparseFloor << " hints=" << hints[0] << '/' << hints[1] << '/' << hints[2] << '/'
+              << hints[3] << '\n';
+}
+
+// The PS5 encoder's ranked map: 480x270, more mixed cells than the limit, and
+// a ten-byte block that states the floor.
+void ps5Vga55Fixture(const std::filesystem::path& dir) {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    const auto wire = loadFixture(dir / "vga55-payload.bin");
+    const auto sparseBytes = loadFixture(dir / "vga55-sparse.bin");
+    require(sparseBytes.size() == aux::maxSparse * sizeof(aux::SparseBgCell) && (wire[1] & 0x60) == 0x60,
+            "PS5 VGA5.5 fixture extents");
+    std::vector<aux::SparseBgCell> sparse(aux::maxSparse), copied(aux::maxSparse);
+    std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
+    constexpr uint8_t flags = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_SPARSE_MASK16 |
+                              aux::FLAG_SPARSE_TRUNCATED;
+    sender.send(makePackets(wire, 1, 480, 270, 5, 11, uint8_t(flags | aux::FLAG_HAS_FRAME_EXT)));
+    const auto s = received(*receiver, 1);
+    require(s.entry.flags == flags && s.sparseCount == aux::maxSparse && s.sparseFloor == 17 &&
+            s.jitter.source == 1 && s.jitter.x == 1234.f/16384.f && s.jitter.y == -4321.f/16384.f,
+            "PS5 VGA5.5 floor and jitter");
+    require(receiver->copySparse(1, s, copied) && !std::memcmp(copied.data(), sparse.data(), sparseBytes.size()),
+            "PS5 VGA5.5 ranked cells");
+    std::cout << "PASS exact PS5 encoder -> loopback PC decoder VGA5.5 bytes=" << wire.size()
+              << " sparse=" << sparse.size() << " floor=" << s.sparseFloor << '\n';
 }
 
 void ps5Fixture(const std::filesystem::path& dir, unsigned version) {
@@ -1204,6 +1428,14 @@ void gpuIntegration() {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 3) {
+            if (argv[1] == std::wstring_view(L"--ps5-vga55-fixture")) {
+                ps5Vga55Fixture(argv[2]);
+                return 0;
+            }
+            if (argv[1] == std::wstring_view(L"--ps5-vga56-fixture")) {
+                ps5Vga56Fixture(argv[2]);
+                return 0;
+            }
             for (unsigned version : {3u,4u,5u}) {
                 if (argv[1] == L"--ps5-vga" + std::to_wstring(version) + L"-fixture") {
                     ps5Fixture(argv[2], version);
@@ -1218,6 +1450,8 @@ int wmain(int argc, wchar_t** argv) {
         vga5Protocol();
         vga5Rejections();
         vga54Protocol();
+        vga55Protocol();
+        vga56Protocol();
         assemblyLimits();
         seqlockStress();
         registryOverlap();

@@ -1,0 +1,1145 @@
+From 15d1ec4e4cf7ffa890b60a2a8a1406cba8e78e83 Mon Sep 17 00:00:00 2001
+From: bemfavivaEC807E52 <bemfavivaEC807E52@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:50:56 +0800
+Subject: [PATCH 39/40] VGA5.6: read a colour hint per sparse cell and let it
+ keep a pixel on its mask's layer
+
+A VGA5.6 frame ends its sparse block with two bits for each cell, announced
+by bit 7 of the section mask: how the exporter's linear colours of the
+cell's near samples lie against those of its far samples. The decoder
+accepts the plane on any VGA5 map of up to 32768 cells and keeps each hint
+above the cell's index, in the 12-byte entry the GPU already reads. No
+buffer grows and no binding is added.
+
+Only the aligned fuse permutation reads a hint, and only to keep a pixel on
+the layer the hardware mask gives its texel. At a two-texel depth edge a
+pixel of a cell whose layers colour does not tell apart leaves only on a
+near-exact match, and a pixel of a cell with a darker and a brighter layer
+leaves only from the other layer's side of the gap that the cell's own
+mask samples show in the picture. In the vote without a warp, a cell whose
+layers colour does not tell apart hears no candidate on the layer its mask
+rules out.
+
+A frame without hints is fused bit for bit as before, and every shader
+compiled with AUX_ALIGNED=0 has the bytecode it had.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ include/veyra/pipeline/AuxGuidance.h        |  14 +-
+ src/pipeline/AuxFuse.h                      | 110 ++++++++-
+ src/pipeline/AuxGuidance.cpp                |   3 +-
+ src/pipeline/AuxUdpReceiver.cpp             |   2 +-
+ src/pipeline/aux_codec/Vga2Decoder.cpp      |  16 +-
+ src/pipeline/aux_codec/Vga2Decoder.h        |   6 +-
+ tests/integration/AuxSparseGpuTests.h       |  30 ++-
+ tests/integration/AuxUdpTests.cpp           | 143 ++++++++++-
+ tests/integration/AuxVga3Fixture.h          |  32 ++-
+ tests/integration/AuxVga55GpuTests.h        | 256 ++++++++++++++++++--
+ tests/integration/GuidanceProviderTests.cpp |   6 +-
+ 11 files changed, 558 insertions(+), 60 deletions(-)
+
+diff --git a/include/veyra/pipeline/AuxGuidance.h b/include/veyra/pipeline/AuxGuidance.h
+index 33e9166..8f083c5 100644
+--- a/include/veyra/pipeline/AuxGuidance.h
++++ b/include/veyra/pipeline/AuxGuidance.h
+@@ -38,6 +38,18 @@ constexpr unsigned frameExtBytes = 8, maxFrameExtBytes = 64;
+ // present. Zero states nothing and 0xffff promises nothing.
+ constexpr unsigned frameExt55Bytes = 10;
+ constexpr uint16_t sparseFloorUnbounded = 0xffff;
++// VGA5.6 ends the sparse block with two bits for each cell it sends, four
++// cells to a byte from bit 0, and sets bit 7 of the section mask. They state
++// how the exporter's linear colours of the cell's near samples lie against
++// those of its far samples: 0 nothing, 1 every near sample is darker than
++// every far one by half a stop, 2 brighter by as much, 3 neither side lies an
++// eighth of a stop above the other in R, G, B or luma. A SparseBgCell holds
++// them above its index.
++constexpr unsigned sectionSparseHints = 0x80;
++constexpr unsigned sparseHintShift = 30;
++constexpr uint32_t sparseIndexMask = (1u << sparseHintShift) - 1u;
++constexpr unsigned sparseHintBytes(unsigned count) { return (count + 3) / 4; }
++static_assert(maxGridW * maxGridH <= sparseIndexMask);
+ 
+ // Sub-pixel offset of the source frame's render texels: the centre of texel
+ // (i, j) samples the unjittered image at (i + 0.5 + x, j + 0.5 + y), in render
+@@ -56,7 +68,7 @@ constexpr unsigned lumaFpW = 16, lumaFpH = 9;
+ using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
+ 
+ struct SparseBgCell {
+-    uint32_t index;
++    uint32_t index; // and a VGA5.6 colour hint in bits 30 and 31
+     int16_t x, y;
+     uint16_t depth;
+     uint16_t mask = 0; // VGA3/4 use the low nibble. VGA5 uses all 16 bits.
+diff --git a/src/pipeline/AuxFuse.h b/src/pipeline/AuxFuse.h
+index 8c24fff..a7db6b9 100644
+--- a/src/pipeline/AuxFuse.h
++++ b/src/pipeline/AuxFuse.h
+@@ -271,10 +271,10 @@ bool texelHome(int2 t, float2 texelPos, out int2 home, out int2 sub, out uint sl
+     return mixed;
+ }
+ 
+-// The depth layer the hardware saw at one texel.
+-float3 texelPair(int2 t, float2 texelPos, out int2 home, out int2 source) {
++// The depth layer the hardware saw at one texel, and the slot of the sparse
++// cell that labels it, or zero for a plain cell.
++float3 texelPair(int2 t, float2 texelPos, out int2 home, out int2 source, out uint slot) {
+     int2 sub;
+-    uint slot;
+     const bool mixed = texelHome(t, texelPos, home, sub, slot, source);
+     float3 pair = cell(home);
+     [branch] if (mixed) {
+@@ -284,7 +284,7 @@ float3 texelPair(int2 t, float2 texelPos, out int2 home, out int2 source) {
+             pair = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
+                           (words.y & 65535u) / 65535.0);
+         }
+-    }
++    } else slot = 0u;
+     return pair;
+ }
+ 
+@@ -375,12 +375,64 @@ float2 lineGradient(float3 before, float3 mid, float3 after, bool2 own) {
+         (own.y ? after.xy - mid.xy : (own.x ? mid.xy - before.xy : float2(0.0, 0.0)));
+ }
+ 
++)hlsl"
++R"hlsl(
+ // The displayed colour at the centre of texel t.
+ float3 texelColor(int2 t) {
+     const float2 position = ALIGNED((float2(t) + 0.5) * float2(workW, workH) / float2(renderW, renderH));
+     return currentColor.Load(int3(clamp(int2(position), int2(0, 0), int2(workW, workH) - 1), 0)).rgb;
+ }
+ 
++// VGA5.6. The sparse cell in slot, at cellAt, lies on a depth edge and states
++// what the exporter saw of its two layers' colours before the upscaler. A
++// pixel is about to leave its own texel's layer for the other one, by
++// evidence: how much closer its colour is to the other layer's reference
++// than to its own. The result is whether the statement lets it.
++// It speaks of the cell's own two layers, upper and lower, and of no third.
++// Where colour does not tell them apart, two samples of one texture differ as
++// one of each does, and the evidence must exceed two thirds of the distance
++// between the two references.
++// Where one layer is the darker, the order of two lumas survives any tone
++// curve. The cell's mask labels sixteen texels. Those with no texel of the
++// other layer beside them show a layer's own range: all of a layer's, when
++// it has none such. If the darker layer's brightest lies below the brighter
++// layer's darkest in the picture as well, the pixel leaves only from the
++// other layer's half of that gap, where a texture on its own layer does not
++// reach. If it does not, blur has mixed the two, and the two references must
++// at least show the order the exporter saw.
++bool hintAllows(uint slot, int2 cellAt, float upper, float lower, bool otherNear, float3 color, float3 own,
++                float3 other, float evidence) {
++    const uint3 entry = sparseBg.Load3((slot - 1u) * 12u);
++    const uint hint = entry.x >> 30u;
++    bool allowed = true;
++    [branch] if (hint != 0u && oneBand(float3(0.0, 0.0, upper), float3(0.0, 0.0, cell(cellAt).z)) &&
++                 oneBand(float3(0.0, 0.0, lower), float3(0.0, 0.0, (entry.z & 65535u) / 65535.0))) {
++        [branch] if (hint == 3u) {
++            allowed = evidence > (2.0 / 3.0) * dot(abs(own - other), rgbWeights);
++        } else {
++            // Every luma takes the sign that makes the other layer the darker.
++            const float towards = (hint == 1u) == otherNear ? 1.0 : -1.0;
++            const uint m = entry.z >> 16u;
++            const uint l = ((m << 1u) & 0xeeeeu) | (m & 0x1111u), r = ((m >> 1u) & 0x7777u) | (m & 0x8888u);
++            const uint u = ((m << 4u) & 0xfff0u) | (m & 0x000fu), d = ((m >> 4u) & 0x0fffu) | (m & 0xf000u);
++            const uint innerNear = m & l & r & u & d, innerFar = ~(m | l | r | u | d) & 0xffffu;
++            const uint used = (innerNear != 0u ? innerNear : m) | (innerFar != 0u ? innerFar : (~m & 0xffffu));
++            float otherHigh = -1e9, ownLow = 1e9;
++            [unroll] for (int k = 0; k < 16; ++k) {
++                const float y = towards * dot(texelColor(maskTexel(4 * cellAt + int2(k & 3, k >> 2))), lumaWeights);
++                const bool isOther = (((m >> uint(k)) & 1u) != 0u) == otherNear;
++                const bool counted = ((used >> uint(k)) & 1u) != 0u;
++                if (counted && isOther) otherHigh = max(otherHigh, y);
++                if (counted && !isOther) ownLow = min(ownLow, y);
++            }
++            allowed = otherHigh > -1e8 && ownLow < 1e8 && ownLow - otherHigh > 0.012 ?
++                towards * dot(color, lumaWeights) < 0.5 * (otherHigh + ownLow) :
++                towards * dot(own - other, lumaWeights) > 0.012;
++        }
++    }
++    return allowed;
++}
++
+ // t0 and t1 are the texels whose centres lie around the pixel centre in the
+ // aligned lattice, and nearest is the one that holds it. The pixel takes the
+ // hardware layer of one of them, so no choice moves a silhouette further than
+@@ -392,22 +444,26 @@ float3 texelColor(int2 t) {
+ // within the tolerance of the line through the two.
+ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, float2 gridPos, out float3 pair) {
+     int2 home, source;
+-    pair = texelPair(nearest, texelPos, home, source);
++    uint ownSlot;
++    pair = texelPair(nearest, texelPos, home, source, ownSlot);
+     // The first of the other three texels that lies on another depth: beside
+     // the pixel's own, then above or below it, then diagonal.
+     const int2 across = t0 + t1 - nearest;
+     float3 otherPair = pair;
+     int2 otherHome = home, otherSource = source;
++    uint otherSlot = ownSlot;
+     bool edge = false;
+     [unroll] for (int i = 1; i < 4; ++i) {
+         int2 h, s;
++        uint slotAt;
+         const float3 value = texelPair(int2((i & 1) ? across.x : nearest.x, (i & 2) ? across.y : nearest.y),
+-                                       texelPos, h, s);
++                                       texelPos, h, s, slotAt);
+         if (!edge && abs(value.z - pair.z) > max(3.0 / 65535.0, 0.08 * max(value.z, pair.z))) {
+             edge = true;
+             otherPair = value;
+             otherHome = h;
+             otherSource = s;
++            otherSlot = slotAt;
+         }
+     }
+     [branch] if (edge) {
+@@ -415,8 +471,19 @@ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, flo
+         // centres. The pixel leaves its own texel's layer only for the
+         // colour at the texel the other layer was read from.
+         const float3 color = currentColor.Load(int3(p, 0)).rgb;
+-        if (dot(abs(color - texelColor(otherSource)), rgbWeights) + 0.012 <
+-            dot(abs(color - texelColor(source)), rgbWeights)) {
++        const float3 own = texelColor(source), other = texelColor(otherSource);
++        const float costOwn = dot(abs(color - own), rgbWeights), costOther = dot(abs(color - other), rgbWeights);
++        bool leaves = costOther + 0.012 < costOwn;
++        // VGA5.6: the pixel's own cell speaks for the edge if it is sparse,
++        // and the other texel's if only that one is. A hint only ever keeps
++        // the pixel where the hardware put it.
++        const uint hintSlot = ownSlot != 0u ? ownSlot : otherSlot;
++        [branch] if (leaves && hintSlot != 0u) {
++            const bool otherNear = otherPair.z > pair.z;
++            leaves = hintAllows(hintSlot, ownSlot != 0u ? home : otherHome, otherNear ? otherPair.z : pair.z,
++                                otherNear ? pair.z : otherPair.z, otherNear, color, own, other, costOwn - costOther);
++        }
++        if (leaves) {
+             pair = otherPair;
+             home = otherHome;
+         }
+@@ -609,8 +676,17 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         uint quadrant = 0, mask = 0;
+         uint2 sub = 0;
+         bool foregroundSubcell = false;
++#if AUX_ALIGNED
++        uint hint = 0;
++#endif
+         [branch] if (haveSparse) {
++#if AUX_ALIGNED
++            const uint3 entry = sparseBg.Load3((sparseSlot - 1u) * 12u);
++            const uint2 words = entry.yz;
++            hint = entry.x >> 30u;
++#else
+             const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
++#endif
+             const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
+             sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
+                             (words.y & 65535u) / 65535.0);
+@@ -636,7 +712,17 @@ void main(uint3 thread : SV_DispatchThreadID) {
+         // to keep smooth silhouettes stable. When the warp is unreliable,
+         // pick the current surface with only a capped temporal contribution.
+         bool visible = bestT < 0.05;
++#if AUX_ALIGNED
++        // VGA5.6: where the exporter saw no colour that tells the cell's two
++        // layers apart and no warp matches, only the mask does. A candidate on
++        // the depth of the layer the mask rules out is not heard.
++        const bool flat = mask16Mode && haveSparse && hint == 3u && !visible;
++        const float3 unheard = foregroundSubcell ? sparse : cells9[4];
++        const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025) &&
++                                    !(flat && foregroundSubcell);
++#else
+         const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025);
++#endif
+         // At an exposed rim a cross can include the moving limb. Give the
+         // centre more weight for all candidates but retain all five taps.
+         const float3 localColor = mask16Mode && haveSparse && !visible ?
+@@ -679,6 +765,9 @@ R"hlsl(
+         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
+             float tCost = temporal[candidate];
+             if (visible && tCost > bestT + 0.025) continue;
++#if AUX_ALIGNED
++            if (flat && oneBand(cells9[candidate], unheard)) continue;
++#endif
+             int2 offset = cellOffsets[candidate];
+             int2 gridCell = center + offset;
+             float dist = abs(offset.x) + abs(offset.y);
+@@ -709,7 +798,12 @@ R"hlsl(
+         }
+         selected = cells9[selectedIndex];
+         bool selectedCamera = false;
++#if AUX_ALIGNED
++        // The camera candidate carries the far depth.
++        if (haveCamera && (!visible || cameraT <= bestT + 0.025) && !(flat && foregroundSubcell)) {
++#else
+         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
++#endif
+             // Match the current colour against the cell supplying the far
+             // depth. The analytic vector and that depth win or lose together.
+             const float score = bilateralScore(visible, spatialColorCost(localColor, farCell), cameraT, distanceToFar);
+diff --git a/src/pipeline/AuxGuidance.cpp b/src/pipeline/AuxGuidance.cpp
+index 9ad50ae..d49e94e 100644
+--- a/src/pipeline/AuxGuidance.cpp
++++ b/src/pipeline/AuxGuidance.cpp
+@@ -1096,8 +1096,9 @@ struct Input::Impl {
+         auto* entries = mapped[parity] + sparseEntryOffset;
+         const auto roundedCells = (unsigned(meta.gridW) * meta.gridH + 1u) & ~1u;
+         std::fill_n(indices, roundedCells, uint16_t{0});
++        // The aligned shader reads a cell's colour hint from above its index.
+         for (unsigned i = 0; i < sparse.size(); ++i)
+-            indices[sparse[i].index] = uint16_t(i + 1);
++            indices[sparse[i].index & sparseIndexMask] = uint16_t(i + 1);
+         std::memcpy(entries, sparse.data(), sparse.size_bytes());
+         sparseCounts[parity] = unsigned(sparse.size());
+     }
+diff --git a/src/pipeline/AuxUdpReceiver.cpp b/src/pipeline/AuxUdpReceiver.cpp
+index 188a5d2..3b7635c 100644
+--- a/src/pipeline/AuxUdpReceiver.cpp
++++ b/src/pipeline/AuxUdpReceiver.cpp
+@@ -25,7 +25,7 @@ namespace {
+ 
+ constexpr unsigned metaBytes = 52, headerBytes = 60;
+ constexpr unsigned chunkBytesLegacy = 1140, chunkBytesV5 = 1400;
+-constexpr unsigned maxWireBytes = 1880000, maxFragments = 1344;
++constexpr unsigned maxWireBytes = 1890000, maxFragments = 1350;
+ constexpr unsigned allLayers = FLAG_HAS_LUMA_FP | FLAG_HAS_SPARSE_BG | FLAG_HAS_UI_MASK;
+ static_assert(Vga2Decoder::maxVga5Bytes(maxGridW, maxGridH, allLayers | FLAG_SPARSE_MASK16 | FLAG_HAS_FRAME_EXT) <=
+               maxWireBytes);
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.cpp b/src/pipeline/aux_codec/Vga2Decoder.cpp
+index fdcb6ca..57ea9e2 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.cpp
++++ b/src/pipeline/aux_codec/Vga2Decoder.cpp
+@@ -154,7 +154,11 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width,
+     const unsigned expected = 1u | (hasLuma ? 2u : 0u) | (hasSparse ? 4u : 0u) | (hasUi ? 8u : 0u) |
+                               (mask16 ? 16u : 0u) | (truncated ? 32u : 0u) |
+                               ((flags & FLAG_HAS_FRAME_EXT) ? 64u : 0u);
+-    if (subFlags != expected || count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
++    // The outer flags are full: only the section mask states a VGA5.6 plane
++    // of hints, which belongs to the sparse block of a VGA5 map.
++    const bool hinted = (subFlags & sectionSparseHints) != 0;
++    if ((subFlags & ~sectionSparseHints) != expected || (hinted && !(mask16 && hasSparse)) ||
++        count > std::min(mask16 ? maxSparse : legacyMaxSparse, width * height) ||
+         hasSparse != (count != 0)) return false;
+ 
+     wire = wire.subspan(vga3HeaderBytes);
+@@ -172,7 +176,8 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width,
+     const unsigned raw = readBe32(wire.data()), comp = readBe32(wire.data() + 4);
+     wire = wire.subspan(stripHeader);
+     const unsigned stored = comp ? comp : raw;
+-    if (raw != count * (mask16 ? sparseWireCellBytesV5 : sparseWireCellBytes) ||
++    const unsigned cellBytes = count * (mask16 ? sparseWireCellBytesV5 : sparseWireCellBytes);
++    if (raw != cellBytes + (hinted ? sparseHintBytes(count) : 0u) ||
+         comp > lz4Bound(raw) || stored > wire.size()) return false;
+     const auto* planes = wire.data();
+     wire = wire.subspan(stored);
+@@ -194,9 +199,12 @@ bool Vga2Decoder::prepareLayers(std::span<const uint8_t>& wire, unsigned width,
+         const uint16_t mask = mask16 ? field(9) : uint16_t(planes[8 * count + i]);
+         index += delta;
+         if ((i && !delta) || index >= width * height || (mask16 ? mask == 0xffffu : mask > 15u)) return false;
+-        sparse_[i] = {index, std::bit_cast<int16_t>(field(mv)), std::bit_cast<int16_t>(field(mv+2)),
+-                      field(mv+4), mask};
++        const unsigned hint = hinted ? (unsigned(planes[cellBytes + i / 4]) >> (2 * (i % 4))) & 3u : 0u;
++        sparse_[i] = {index | (hint << sparseHintShift), std::bit_cast<int16_t>(field(mv)),
++                      std::bit_cast<int16_t>(field(mv+2)), field(mv+4), mask};
+     }
++    // The last byte holds no more cells than the map has.
++    if (hinted && (count & 3u) && (planes[raw - 1] >> (2 * (count & 3u)))) return false;
+     sparseCount_ = count;
+     return true;
+ }
+diff --git a/src/pipeline/aux_codec/Vga2Decoder.h b/src/pipeline/aux_codec/Vga2Decoder.h
+index 29f97a1..ed8ed52 100644
+--- a/src/pipeline/aux_codec/Vga2Decoder.h
++++ b/src/pipeline/aux_codec/Vga2Decoder.h
+@@ -45,8 +45,10 @@ public:
+         return maxVga3Bytes(w, h, flags) +
+             ((flags & FLAG_HAS_UI_MASK) ? uiHeaderBytes + stripHeader + uiRawBytes : 0u);
+     }
++    // No outer flag states a plane of hints, so the bound holds one for any map.
+     static constexpr unsigned maxVga5Bytes(unsigned w, unsigned h, unsigned flags) {
+-        const unsigned sparseBytes = std::min(w * h, maxSparse) * sparseWireCellBytesV5;
++        const unsigned cells = std::min(w * h, maxSparse);
++        const unsigned sparseBytes = cells * sparseWireCellBytesV5 + sparseHintBytes(cells);
+         return maxVga4Bytes(w, h, flags & ~FLAG_HAS_SPARSE_BG) +
+             ((flags & FLAG_HAS_SPARSE_BG) ? stripHeader + lz4Bound(sparseBytes) : 0u) +
+             ((flags & FLAG_HAS_FRAME_EXT) ? maxFrameExtBytes : 0u);
+@@ -92,7 +94,7 @@ private:
+     std::array<uint8_t, maxPayload> planes_;
+     LumaFingerprint fingerprint_{};
+     std::array<SparseBgCell, maxSparse> sparse_;
+-    std::array<uint8_t, maxSparse * sparseWireCellBytesV5> sparsePlanes_;
++    std::array<uint8_t, maxSparse * sparseWireCellBytesV5 + sparseHintBytes(maxSparse)> sparsePlanes_;
+     std::array<uint8_t, uiRawBytes> uiMask_;
+     uint16_t uiFlags_ = 0;
+     TaaJitter jitter_{};
+diff --git a/tests/integration/AuxSparseGpuTests.h b/tests/integration/AuxSparseGpuTests.h
+index 0ed0122..0eebcdb 100644
+--- a/tests/integration/AuxSparseGpuTests.h
++++ b/tests/integration/AuxSparseGpuTests.h
+@@ -256,20 +256,28 @@ void testAuxDisocclusion(gfx::D3D12DeviceContext& ctx) {
+ // Over55 has slats at a 48 px pitch for 43200 mixed cells, more than any map
+ // holds. It sends 32768 of them with the same floor of 4097: a map as the
+ // VGA5.5 exporter truncates one, with a floor that certifies only its own cells.
++// Live56, Cut56 and Over56 are VGA5.6 frames, whose cells state that the slats
++// are the brighter layer. Live56 is Live55 with that. A VGA5.6 exporter keeps
++// 16384 cells: Cut56 sends that many of the 17280, Dense56 that many of the
++// 32400 and Over56 that many of the 43200, all with the floor of 4097.
+ // The live cells lie on the 8 px display grid. At 1984 wide the exporter's
+ // cells are whole texels, up to one texel from that grid, and the vote
+ // resolves the difference: a truncated live frame costs more than a map the
+ // exporter would send. The 120 px pitch is 15 cells and exactly 62 texels, so
+ // every slat meets the texel lattice in the same phase. 64 px is not such a pitch.
+-enum class Orbit { Vga4, Vga5, Vga54, Live, Live54, Live55, Cut54, Cut55, Dense54, Dense55, Over55 };
++enum class Orbit { Vga4, Vga5, Vga54, Live, Live54, Live55, Cut54, Cut55, Dense54, Dense55, Over55,
++                   Live56, Cut56, Over56, Dense56 };
+ 
+ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+     const bool v5 = kind != Orbit::Vga4, live = kind >= Orbit::Live;
+-    const bool over = kind == Orbit::Over55;
+-    const bool v55 = kind == Orbit::Live55 || kind == Orbit::Cut55 || kind == Orbit::Dense55 || over;
+-    const bool cut = kind == Orbit::Cut54 || kind == Orbit::Cut55 || kind == Orbit::Dense54 || over;
+-    const unsigned pitch = over ? 48 : kind == Orbit::Dense54 || kind == Orbit::Dense55 ? 64 : 120;
+-    const bool aligned = v55 || cut || kind == Orbit::Vga54 || kind == Orbit::Live54;
++    const bool over = kind == Orbit::Over55 || kind == Orbit::Over56;
++    const bool v56 = kind >= Orbit::Live56;
++    const bool v55 = kind == Orbit::Live55 || kind == Orbit::Cut55 || kind == Orbit::Dense55 || kind == Orbit::Over55;
++    const bool dense = kind == Orbit::Dense54 || kind == Orbit::Dense55 || kind == Orbit::Dense56;
++    const bool cut = kind == Orbit::Cut54 || kind == Orbit::Cut55 || kind == Orbit::Dense54 || over ||
++                     kind == Orbit::Cut56 || kind == Orbit::Dense56;
++    const unsigned pitch = over ? 48 : dense ? 64 : 120;
++    const bool aligned = v55 || v56 || cut || kind == Orbit::Vga54 || kind == Orbit::Live54;
+     constexpr unsigned w = 3840, h = 2160;
+     const uint16_t gw = live ? 480 : v5 ? 640 : 320, gh = live ? 270 : v5 ? 360 : 180;
+     const auto rw = uint16_t(live ? 1984 : w), rh = uint16_t(live ? 1116 : h);
+@@ -284,7 +292,10 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+     };
+     const unsigned step = w/gw;
+     const unsigned hits = (w/pitch)*gh*(v5 && !live ? 1u : 2u);
+-    const unsigned limit = std::min(hits,!v5 ? aux::legacyMaxSparse : over || (v55 && !cut) ? aux::maxSparse : 12288u);
++    const unsigned limit = std::min(hits,!v5 ? aux::legacyMaxSparse : v56 && cut ? 16384u :
++                                         over || ((v55 || v56) && !cut) ? aux::maxSparse : 12288u);
++    // The slats are 0xe0 and the wall is 104 at its brightest.
++    const uint32_t hint = v56 ? 2u << aux::sparseHintShift : 0u;
+     unsigned accumulator = 0;
+     for (unsigned i = 0; i < cells.size(); ++i) {
+         const unsigned x = (i%gw)*step;
+@@ -294,7 +305,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+         accumulator += limit;
+         if (accumulator < hits) continue;
+         accumulator -= hits;
+-        entries.push_back({i,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
++        entries.push_back({i | hint,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
+     }
+     if (entries.size() != limit) return false;
+     std::vector<uint32_t> now(w*h), previous(w*h);
+@@ -320,6 +331,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+     (void)input.select({90,1},rw,rh,true,1,nullptr,false);
+     const uint32_t flags = cut ? aux::FLAG_SPARSE_TRUNCATED : 0u;
+     const auto sent = v55 ? wire.publishVga55(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,cut ? 4097 : 0,mask.get()) :
++                      v56 ? wire.publishVga56(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,cut ? 4097 : 0,mask.get()) :
+                       aligned ? wire.publishVga54(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,mask.get()) :
+                       v5 ? wire.publishVga5(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) :
+                            wire.publishVga4(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get());
+@@ -363,7 +375,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+     std::sort(ms.begin(),ms.end());
+     std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu/%u%s VGA%s render=%ux%u "
+                 "grid=%ux%u warmup=30 n=%zu median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),hits,
+-                cut ? " truncated" : "",v55 ? "5.5" : aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),
++                cut ? " truncated" : "",v56 ? "5.6" : v55 ? "5.5" : aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),
+                 unsigned(gw),unsigned(gh),ms.size(),(ms[59]+ms[60])*0.5,ms[113]);
+     return true;
+ }
+diff --git a/tests/integration/AuxUdpTests.cpp b/tests/integration/AuxUdpTests.cpp
+index 4f63a6c..5bd99a3 100644
+--- a/tests/integration/AuxUdpTests.cpp
++++ b/tests/integration/AuxUdpTests.cpp
+@@ -108,23 +108,27 @@ Bytes packPrimary(const Bytes& cells, uint16_t width, uint16_t height, bool comp
+     return wire;
+ }
+ 
++// hints adds the VGA5.6 plane of what each cell holds above its index.
+ Bytes makeLayers(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFingerprint* fp,
+-                 std::span<const aux::SparseBgCell> sparse, bool compress = true, unsigned version = 3) {
++                 std::span<const aux::SparseBgCell> sparse, bool compress = true, unsigned version = 3,
++                 bool hints = false) {
+     const auto primary = packPrimary(cells, w, h, compress, true);
+     const bool v5 = version == 5;
+     Bytes wire(8);
+-    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4) | (v5 ? 16 : 0)));
++    putBe(wire, 0, uint16_t(1 | (fp ? 2 : 0) | (sparse.empty() ? 0 : 4) | (v5 ? 16 : 0) | (hints ? 0x80 : 0)));
+     putBe(wire, 2, uint16_t(sparse.size()));
+     putBe(wire, 4, uint32_t(primary.size()));
+     if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
+     wire.insert(wire.end(), primary.begin(), primary.end());
+     if (!sparse.empty()) {
+         const size_t count = sparse.size();
+-        Bytes planes(count * (v5 ? 11 : 9));
++        Bytes planes(count * (v5 ? 11 : 9) + (hints ? (count + 3) / 4 : 0));
+         unsigned previous = 0;
+         for (size_t i = 0; i < count; ++i) {
+             const auto& cell = sparse[i];
+-            const unsigned delta = cell.index - previous;
++            const unsigned index = cell.index & aux::sparseIndexMask;
++            const unsigned delta = index - previous;
++            if (hints) planes[count * 11 + i / 4] |= uint8_t((cell.index >> aux::sparseHintShift) << (2 * (i % 4)));
+             size_t cursor = i;
+             const auto put = [&](unsigned value) {
+                 planes[cursor] = uint8_t(value);
+@@ -139,7 +143,7 @@ Bytes makeLayers(const Bytes& cells, uint16_t w, uint16_t h, const aux::LumaFing
+             }
+             put(cell.mask);
+             if (v5) put(cell.mask >> 8);
+-            previous = cell.index;
++            previous = index;
+         }
+         appendBlock(wire, planes, compress);
+     }
+@@ -991,6 +995,130 @@ void vga55Protocol() {
+               << " rejected=3 floors=17,0,65535,0,0,4660\n";
+ }
+ 
++// VGA5.6: bit 7 of the section mask ends the sparse block with two bits for
++// each cell, and the receiver keeps them above the cell's index.
++void vga56Protocol() {
++    static_assert(aux::sectionSparseHints == 0x80 && aux::sparseHintShift == 30 && aux::sparseHintBytes(5) == 2 &&
++                  aux::sparseIndexMask == 0x3fffffffu && sizeof(aux::SparseBgCell) == 12 && sizeof(aux::Entry) == 64);
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    constexpr uint16_t w = 16, h = 4;
++    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG;
++    const Bytes cells(w*h*6, 7);
++    // Every hint, and a last byte that holds one cell.
++    const auto at = [](uint32_t index, uint32_t hint) { return index | (hint << aux::sparseHintShift); };
++    const std::array<aux::SparseBgCell,5> sparse{{{at(0,3),-7,9,1234,0x8001},{at(9,2),1,-2,77,0x0001},
++        {at(17,1),-3,4,88,0x7ffe},{at(30,0),5,-6,99,0x0000},{at(w*h-1,3),9,-7,4321,0x0070}}};
++    auto bare = sparse;
++    for (auto& cell : bare) cell.index &= aux::sparseIndexMask;
++    uint32_t frame = 1;
++    uint64_t completed = 0;
++    const auto accept = [&](const Bytes& wire, uint8_t bits, std::span<const aux::SparseBgCell> expected) {
++        sender.send(makePackets(wire, frame, w, h, 5, 11, bits));
++        verifyLayers(*receiver, frame, cells, nullptr, expected);
++        const auto s = received(*receiver, frame);
++        require(s.entry.flags == (bits & ~aux::FLAG_HAS_FRAME_EXT) && !s.entry.reserved, "VGA5.6 entry flags");
++        ++completed;
++        frame += aux::slots;
++        return s;
++    };
++    for (const bool compress : {false, true}) {
++        const auto wire = makeLayers(cells, w, h, nullptr, sparse, compress, 5, true);
++        require(wire[1] == 0x95 && wire[0] == 0, "VGA5.6 section mask");
++        accept(wire, base, sparse);
++    }
++    // Every frame lands in the same slot: a frame without the plane has no hints.
++    accept(makeLayers(cells, w, h, nullptr, sparse, false, 5), base, bare);
++    // A plane of zeros states nothing.
++    accept(makeLayers(cells, w, h, nullptr, bare, false, 5, true), base, bare);
++    // A truncated map with the VGA5.5 block, and the same behind a UI mask.
++    constexpr uint8_t cut = base | aux::FLAG_SPARSE_TRUNCATED | aux::FLAG_HAS_FRAME_EXT;
++    auto truncated = makeLayers(cells, w, h, nullptr, sparse, true, 5, true);
++    truncated[1] |= 0x20;
++    auto withUi = truncated;
++    appendFrameExt(truncated, 1234, -4321, 2, aux::frameExt55Bytes, 2);
++    putBe(truncated, truncated.size() - aux::frameExt55Bytes + 6, uint16_t(37));
++    auto s = accept(truncated, cut, sparse);
++    require(truncated[1] == 0xf5 && s.sparseFloor == 37 && s.jitter.source == 2 && s.jitter.x == 1234.f/16384.f &&
++            s.jitter.y == -4321.f/16384.f, "VGA5.6 floor and jitter behind the hints");
++    Bytes mask(aux::uiRawBytes);
++    for (size_t i = 0; i < mask.size(); ++i) mask[i] = uint8_t(i * 29 + 3);
++    appendUiMask(withUi, mask, true);
++    appendFrameExt(withUi, -1, 1, 1, aux::frameExt55Bytes, 2);
++    putBe(withUi, withUi.size() - aux::frameExt55Bytes + 6, uint16_t(aux::sparseFloorUnbounded));
++    s = accept(withUi, uint8_t(cut | aux::FLAG_HAS_UI_MASK), sparse);
++    require(s.hasUiMask && s.sparseFloor == aux::sparseFloorUnbounded && s.jitter.source == 1, "VGA5.6 hints before a UI mask");
++    verifyUiMask(*receiver, s, mask);
++
++    const auto reject = [&](const Bytes& wire, unsigned version, uint8_t bits, const char* reason) {
++        const auto packets = makePackets(wire, frame, w, h, version, 11, bits);
++        frame += aux::slots;
++        require(packets.size() == 1, "single-packet rejection fixture");
++        const auto before = receiver->stats();
++        sender.send(packets.front());
++        require(await([&] {
++            const auto after = receiver->stats();
++            return after.decodeErrors > before.decodeErrors || after.droppedFragments > before.droppedFragments;
++        }) && receiver->stats().completedFrames == completed, reason);
++    };
++    const auto hinted = makeLayers(cells, w, h, nullptr, sparse, false, 5, true);
++    auto wire = makeLayers(cells, w, h, nullptr, sparse, false, 5);
++    wire[1] |= 0x80;
++    reject(wire, 5, base, "VGA5.6 section bit without the plane");
++    wire = hinted;
++    wire[1] &= uint8_t(~0x80);
++    reject(wire, 5, base, "VGA5.6 plane without the section bit");
++    wire = hinted;
++    wire.back() |= 0x04;
++    reject(wire, 5, base, "VGA5.6 bits after the last cell");
++    wire = hinted;
++    wire.push_back(0);
++    putBe(wire, wire.size() - 58 - 8, uint32_t(58));
++    reject(wire, 5, base, "VGA5.6 plane one byte long");
++    wire = makeLayers(cells, w, h, nullptr, {}, false, 5);
++    wire[1] |= 0x80;
++    reject(wire, 5, uint8_t(aux::FLAG_SPARSE_MASK16), "VGA5.6 hints without a sparse block");
++    const std::array<aux::SparseBgCell,2> legacy{{{0,-7,9,1234,5},{w*h-1,9,-7,4321,10}}};
++    for (const unsigned version : {4u, 3u}) {
++        wire = makeLayers(cells, w, h, nullptr, legacy, false, version);
++        wire[1] |= 0x80;
++        reject(wire, version, uint8_t(aux::FLAG_HAS_SPARSE_BG), "hints on a legacy version");
++    }
++    require(receiver->stats().completedFrames == completed && !receiver->stats().badCrc, "VGA5.6 counters");
++    std::cout << "PASS VGA5.6 sparse hints accepted=" << completed << " rejected=7 hints=3,2,1,0,3 floor=37\n";
++}
++
++// The PS5 encoder's VGA5.6 frame: 16384 of 48320 mixed cells, the floor of
++// the rest, the block's jitter, and each cell's hint above its index.
++void ps5Vga56Fixture(const std::filesystem::path& dir) {
++    auto receiver = listen();
++    Sender sender(receiver->port());
++    const auto wire = loadFixture(dir / "vga56-payload.bin");
++    const auto sparseBytes = loadFixture(dir / "vga56-sparse.bin");
++    constexpr unsigned count = 16384;
++    require(sparseBytes.size() == count * sizeof(aux::SparseBgCell) && wire[1] == 0xf7, "PS5 VGA5.6 fixture extents");
++    std::vector<aux::SparseBgCell> sparse(count), copied(count);
++    std::memcpy(sparse.data(), sparseBytes.data(), sparseBytes.size());
++    constexpr uint8_t flags = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_SPARSE_MASK16 |
++                              aux::FLAG_SPARSE_TRUNCATED;
++    sender.send(makePackets(wire, 1, 480, 270, 5, 11, uint8_t(flags | aux::FLAG_HAS_FRAME_EXT)));
++    const auto s = received(*receiver, 1);
++    require(s.entry.flags == flags && s.sparseCount == count && s.sparseFloor == 37 && s.jitter.source == 2 &&
++            s.jitter.x == -2222.f/16384.f && s.jitter.y == 3333.f/16384.f, "PS5 VGA5.6 floor and jitter");
++    require(receiver->copySparse(1, s, copied) && !std::memcmp(copied.data(), sparse.data(), sparseBytes.size()),
++            "PS5 VGA5.6 ranked cells and their hints");
++    std::array<unsigned,4> hints{};
++    bool ordered = true;
++    for (unsigned i = 0; i < count; ++i) {
++        ++hints[copied[i].index >> aux::sparseHintShift];
++        ordered = ordered && (!i || (copied[i].index & aux::sparseIndexMask) > (copied[i-1].index & aux::sparseIndexMask));
++    }
++    require(ordered && hints[0] && hints[1] && hints[2] && hints[3], "PS5 VGA5.6 every hint in wire order");
++    std::cout << "PASS exact PS5 encoder -> loopback PC decoder VGA5.6 bytes=" << wire.size() << " sparse=" << count
++              << " floor=" << s.sparseFloor << " hints=" << hints[0] << '/' << hints[1] << '/' << hints[2] << '/'
++              << hints[3] << '\n';
++}
++
+ // The PS5 encoder's ranked map: 480x270, more mixed cells than the limit, and
+ // a ten-byte block that states the floor.
+ void ps5Vga55Fixture(const std::filesystem::path& dir) {
+@@ -1304,6 +1432,10 @@ int wmain(int argc, wchar_t** argv) {
+                 ps5Vga55Fixture(argv[2]);
+                 return 0;
+             }
++            if (argv[1] == std::wstring_view(L"--ps5-vga56-fixture")) {
++                ps5Vga56Fixture(argv[2]);
++                return 0;
++            }
+             for (unsigned version : {3u,4u,5u}) {
+                 if (argv[1] == L"--ps5-vga" + std::to_wstring(version) + L"-fixture") {
+                     ps5Fixture(argv[2], version);
+@@ -1319,6 +1451,7 @@ int wmain(int argc, wchar_t** argv) {
+         vga5Rejections();
+         vga54Protocol();
+         vga55Protocol();
++        vga56Protocol();
+         assemblyLimits();
+         seqlockStress();
+         registryOverlap();
+diff --git a/tests/integration/AuxVga3Fixture.h b/tests/integration/AuxVga3Fixture.h
+index d9b4382..fd712dc 100644
+--- a/tests/integration/AuxVga3Fixture.h
++++ b/tests/integration/AuxVga3Fixture.h
+@@ -108,6 +108,18 @@ public:
+                             cells,nullptr,sparse,ui,5,&ext);
+     }
+ 
++    // VGA5.6: the VGA5.5 frame, and the plane of the colour hints that the
++    // cells hold above their indices.
++    uint64_t publishVga56(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
++                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
++                          std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
++                          uint16_t sparseFloor, const UiMask* ui = nullptr) {
++        const FrameExt ext{jitterX,jitterY,1,2,sparseFloor};
++        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
++                            flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
++                            cells,nullptr,sparse,ui,5,&ext,true);
++    }
++
+     struct FrameExt {
+         int16_t jitterX, jitterY;
+         uint8_t source;
+@@ -119,12 +131,12 @@ private:
+     uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                           uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                           const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
+-                          unsigned version, const FrameExt* ext = nullptr) {
++                          unsigned version, const FrameExt* ext = nullptr, bool hints = false) {
+         if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
+         if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
+         if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
+         if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
+-        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags);
++        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags, hints);
+         if (ext) appendFrameExt(wire, *ext);
+         const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
+         for (const auto& packet : packets) {
+@@ -145,12 +157,15 @@ private:
+ public:
+     static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
+                             const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {},
+-                            const UiMask* ui = nullptr, uint32_t flags = 0) {
++                            const UiMask* ui = nullptr, uint32_t flags = 0, bool hints = false) {
+         const bool v5 = (flags & pipeline::aux::FLAG_SPARSE_MASK16) != 0;
+         const bool truncated = (flags & pipeline::aux::FLAG_SPARSE_TRUNCATED) != 0;
++        // Only a frame with hints sends what a cell holds above its index.
++        hints = hints && v5 && !sparse.empty();
+         Bytes wire(8);
+         putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u) |
+-                                (v5 ? 16u : 0u) | (truncated ? 32u : 0u)));
++                                (v5 ? 16u : 0u) | (truncated ? 32u : 0u) |
++                                (hints ? pipeline::aux::sectionSparseHints : 0u)));
+         putBe(wire, 2, uint16_t(sparse.size()));
+         if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
+         const auto primary = wire.size();
+@@ -179,14 +194,17 @@ public:
+         if (!sparse.empty()) {
+             const auto start = wire.size();
+             const auto count = sparse.size();
+-            const auto size = count * (v5 ? 11u : 9u);
++            const auto size = count * (v5 ? 11u : 9u) + (hints ? (count + 3) / 4 : 0u);
+             wire.resize(start + 8 + size);
+             putBe(wire, start, uint32_t(size));
+             auto* planes = wire.data() + start + 8;
+             uint32_t previous = 0;
+             for (size_t i = 0; i < count; ++i) {
+                 const auto& c = sparse[i];
+-                const auto delta = c.index - previous;
++                const auto index = c.index & pipeline::aux::sparseIndexMask;
++                const auto delta = index - previous;
++                if (hints)
++                    planes[11 * count + i / 4] |= uint8_t((c.index >> pipeline::aux::sparseHintShift) << (2 * (i % 4)));
+                 putPlanes(planes, count, i, 0, uint16_t(delta));
+                 if (v5) planes[2 * count + i] = uint8_t(delta >> 16);
+                 auto* fields = planes + (v5 ? 3u : 2u)*count;
+@@ -195,7 +213,7 @@ public:
+                 putPlanes(fields, count, i, 2, c.depth);
+                 fields[6 * count + i] = uint8_t(c.mask);
+                 if (v5) fields[7 * count + i] = uint8_t(c.mask >> 8);
+-                previous = c.index;
++                previous = index;
+             }
+         }
+         if (ui) {
+diff --git a/tests/integration/AuxVga55GpuTests.h b/tests/integration/AuxVga55GpuTests.h
+index eea8a1b..6626d23 100644
+--- a/tests/integration/AuxVga55GpuTests.h
++++ b/tests/integration/AuxVga55GpuTests.h
+@@ -37,6 +37,12 @@ struct Scene {
+     float priorShade = 1.f;
+     // A net sleeve: dark mesh over skin, as contrasty as the ground is not.
+     bool netted = false;
++    // The ground's 8-bit level and its grain from one displayed pixel to the
++    // next, and the forearm's colour.
++    float tone = 171.f, grain = 12.f;
++    float skinTone[3]{76.f,60.f,52.f};
++    // A sleeve of the ground's own texture: only depth tells the two apart.
++    bool camouflage = false;
+ 
+     enum Layer : int { Ground, Torso, Limb, Bush };
+     struct Sample {
+@@ -60,16 +66,17 @@ struct Scene {
+         return (a+(b-a)*fx)*(1.f-fy) + (c+(d-c)*fx)*fy;
+     }
+     // Concrete: 8-bit grey with grain down to one displayed pixel.
+-    static void ground(Vec p, float rgb[3]) {
+-        const float grain = hash(int(std::floor(p.x*workPerRender)),int(std::floor(p.y*workPerRender)),1u);
+-        const float v = 171.f + 12.f*(grain-.5f) + 22.f*(valueNoise(p,3.f,2u)-.5f) + 26.f*(valueNoise(p,12.f,3u)-.5f);
++    void ground(Vec p, float rgb[3]) const {
++        const float fine = hash(int(std::floor(p.x*workPerRender)),int(std::floor(p.y*workPerRender)),1u);
++        const float v = tone + grain*(fine-.5f) + 22.f*(valueNoise(p,3.f,2u)-.5f) + 26.f*(valueNoise(p,12.f,3u)-.5f);
+         rgb[0] = v+4.f; rgb[1] = v; rgb[2] = v-8.f;
+     }
+     // l is relative to the elbow in the current pose.
+     void skin(Vec l, float across, float rgb[3]) const {
+         if (netted) return fishnet(l,rgb);
++        if (camouflage) return ground(l+Vec{37.f,-19.f},rgb);
+         const float shade = 1.f + 0.22f*std::clamp(across,-1.f,1.f) + 6.f*(hash(int(std::floor(l.x*2.f)),int(std::floor(l.y*2.f)),4u)-.5f)/64.f;
+-        rgb[0] = 76.f*shade; rgb[1] = 60.f*shade; rgb[2] = 52.f*shade;
++        rgb[0] = skinTone[0]*shade; rgb[1] = skinTone[1]*shade; rgb[2] = skinTone[2]*shade;
+     }
+     static void fishnet(Vec p, float rgb[3]) {
+         const float fx = p.x/6.f-std::floor(p.x/6.f)-.5f, fy = p.y/6.f-std::floor(p.y/6.f)-.5f;
+@@ -200,11 +207,29 @@ inline void paint(const Scene& scene, unsigned windowW, unsigned windowH, std::v
+     }
+ }
+ 
++// The VGA5.6 hint of mvexport.comp from the linear colours on the two sides of
++// a mask: lo and hi hold R, G, B and luma, [0] for the near side.
++inline unsigned colourHint(const float lo[2][4], const float hi[2][4]) {
++    constexpr float offset = 1.f/256.f, halfStop = 1.41421356f, eighthStop = 1.09050773f;
++    if (lo[1][3]+offset >= halfStop*(hi[0][3]+offset)) return 1;
++    if (lo[0][3]+offset >= halfStop*(hi[1][3]+offset)) return 2;
++    for (unsigned c = 0; c < 4; ++c)
++        if (lo[1][c]+offset >= eighthStop*(hi[0][c]+offset) || lo[0][c]+offset >= eighthStop*(hi[1][c]+offset)) return 0;
++    return 3;
++}
++
+ // mvexport.comp for a 480x270 grid over 1984x1116: every texel of the cell,
+ // the closest and the farthest sample, and the 4x4 mask from their midpoint.
+-inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::vector<aux::SparseBgCell>& sparse) {
++// hints receives each mixed cell's colour hint by cell index. The exporter
++// reads it from the picture before motion blur and upscaling, here the 8-bit
++// scene without blur under a 2.2 gamma.
++inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::vector<aux::SparseBgCell>& sparse,
++                        std::vector<uint8_t>* hints = nullptr) {
+     cells.resize(gw*gh);
+     sparse.clear();
++    if (hints) hints->assign(gw*gh,uint8_t{0});
++    Scene crisp = scene;
++    crisp.blur = 0.f;
+     const auto at = [&](unsigned tx, unsigned ty) {
+         return scene.current({float(tx)+.5f+scene.jitter.x,float(ty)+.5f+scene.jitter.y});
+     };
+@@ -229,14 +254,27 @@ inline void exportCells(const Scene& scene, std::vector<AuxCell>& cells, std::ve
+             if (!(bestD-farD > std::max(bestD*.08f,.0005f) && dot(span,span) > 2.25f)) continue;
+             const float midpoint = .5f*(bestD+farD);
+             unsigned mask = 0;
++            float lo[2][4], hi[2][4];
++            for (unsigned side = 0; side < 2; ++side)
++                for (unsigned c = 0; c < 4; ++c) { lo[side][c] = 3e38f; hi[side][c] = 0.f; }
+             for (unsigned by = 0; by < 4; ++by) {
+                 for (unsigned bx = 0; bx < 4; ++bx) {
+                     const unsigned tx = std::min(unsigned((float(gx)+(float(bx)+.5f)*.25f)*float(rw)/float(gw)),rw-1);
+                     const unsigned ty = std::min(unsigned((float(gy)+(float(by)+.5f)*.25f)*float(rh)/float(gh)),rh-1);
+-                    if (std::round(at(tx,ty).z)/65535.f >= midpoint) mask |= 1u << (by*4+bx);
++                    const bool front = std::round(at(tx,ty).z)/65535.f >= midpoint;
++                    if (front) mask |= 1u << (by*4+bx);
++                    const auto colour = crisp.current({float(tx)+.5f+scene.jitter.x,float(ty)+.5f+scene.jitter.y});
++                    float linear[4];
++                    for (unsigned c = 0; c < 3; ++c) linear[c] = std::pow(std::clamp(colour.rgb[c],0.f,255.f)/255.f,2.2f);
++                    linear[3] = .2126f*linear[0]+.7152f*linear[1]+.0722f*linear[2];
++                    for (unsigned c = 0; c < 4; ++c) {
++                        lo[!front][c] = std::min(lo[!front][c],linear[c]);
++                        hi[!front][c] = std::max(hi[!front][c],linear[c]);
++                    }
+                 }
+             }
+             if (mask == 0xffffu) continue;
++            if (hints && mask) (*hints)[gy*gw+gx] = uint8_t(colourHint(lo,hi));
+             sparse.push_back({gy*gw+gx,q4(back.mv.x),q4(back.mv.y),uint16_t(std::lround(back.z)),uint16_t(mask)});
+         }
+     }
+@@ -268,6 +306,12 @@ struct Tally {
+     // Mixed cells sent, those a truncated map left out, and the cells of the
+     // leaves it kept.
+     unsigned sparse = 0, dropped = 0, kept = 0;
++    // The cells of a VGA5.6 map by their colour hint.
++    unsigned hints[4]{};
++    // Forearm and ground pixels against the layer of the texel that holds
++    // them: those the fusion moved off a right label, and those it moved off
++    // a wrong one.
++    unsigned made = 0, saved = 0;
+     bool operator==(const Tally&) const = default;
+ };
+ 
+@@ -287,9 +331,11 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+     std::vector<uint32_t> now, prior;
+     std::vector<AuxCell> cells;
+     std::vector<aux::SparseBgCell> sparse;
+-    std::vector<uint8_t> mv, z;
++    std::vector<uint8_t> mv, z, hints;
++    // A VGA5.6 frame that states nothing: every hint is zero.
++    bool mute = false;
+     unsigned stream = 700;
+-    enum class Wire { Vga53, Vga54, Vga55 };
++    enum class Wire { Vga53, Vga54, Vga55, Vga56 };
+     const auto depthFor = [](float raw) { return std::min(1.f,(1000.f/999.9f)*(1.f-2.f*raw/65535.f)); };
+     // A mixed cell of rank 64: half of it lies 4 render pixels behind.
+     const auto pad = [&](unsigned index) {
+@@ -305,7 +351,8 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+         (void)input.select({stream,1},rw,rh,true,1,nullptr,false);
+         TestCommands commands;
+         const auto jx = int16_t(std::lround(jitter.x*16384.f)), jy = int16_t(std::lround(jitter.y*16384.f));
+-        const bool sent = kind == Wire::Vga55 ? wire.publishVga55(rw,rh,gw,gh,stream,2,flags,cells,sparse,jx,jy,floor) :
++        const bool sent = kind == Wire::Vga56 ? wire.publishVga56(rw,rh,gw,gh,stream,2,flags,cells,sparse,jx,jy,floor) :
++                          kind == Wire::Vga55 ? wire.publishVga55(rw,rh,gw,gh,stream,2,flags,cells,sparse,jx,jy,floor) :
+                           kind == Wire::Vga54 ? wire.publishVga54(rw,rh,gw,gh,stream,2,flags,cells,sparse,jx,jy) :
+                                                 wire.publishVga5(rw,rh,gw,gh,stream,2,flags,cells,nullptr,sparse,nullptr);
+         if (!current || !previous || !sent ||
+@@ -339,7 +386,7 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+     const auto run = [&](const char* name, const Scene& scene, Wire kind, unsigned drop = 0, uint16_t floor = 0,
+                          unsigned fill = 0) -> std::optional<Tally> {
+         paint(scene,windowW,windowH,now,prior);
+-        exportCells(scene,cells,sparse);
++        exportCells(scene,cells,sparse,&hints);
+         Tally tally;
+         std::erase_if(sparse,[&](const aux::SparseBgCell& cell) {
+             const bool gone = sparseRank(cells[cell.index],cell) < drop;
+@@ -348,16 +395,25 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+             tally.dropped += gone;
+             return gone;
+         });
+-        constexpr unsigned tail = 16, beside = gw-windowW/8;
++        constexpr unsigned tail = 16, beside = gw-windowW/8, tailRow = boxH/8-2;
+         if (fill >= sparse.size()+tail) {
+-            const unsigned count = fill-unsigned(sparse.size())-tail, rows = (count+beside-1)/beside;
++            const unsigned count = fill-unsigned(sparse.size())-tail;
++            if ((count+beside-1)/beside > tailRow) return std::nullopt;
+             for (unsigned i = 0; i < count; ++i) pad(i/beside*gw+windowW/8+i%beside);
+-            for (unsigned i = 0; i < tail; ++i) pad(rows*gw+8+i);
++            for (unsigned i = 0; i < tail; ++i) pad(tailRow*gw+8+i);
+             std::sort(sparse.begin(),sparse.end(),[](const aux::SparseBgCell& a, const aux::SparseBgCell& b) {
+                 return a.index < b.index;
+             });
+         }
+         tally.sparse = unsigned(sparse.size());
++        // Only a VGA5.6 frame sends the hints. A padding cell has none.
++        if (kind == Wire::Vga56 && !mute) {
++            for (auto& cell : sparse) {
++                const unsigned hint = hints[cell.index];
++                ++tally.hints[hint];
++                cell.index |= hint << aux::sparseHintShift;
++            }
++        }
+         const uint32_t flags = drop ? aux::FLAG_SPARSE_TRUNCATED : 0u;
+         if (!fuse(kind,flags,floor,scene.jitter)) return std::nullopt;
+         for (unsigned y = 64; y < windowH-64; ++y) {
+@@ -384,6 +440,15 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+                 const float edge = std::abs(truth.edge)*workPerRender;
+                 const bool torsoRim = scene.torsoEdge >= 0.f && std::abs(p.x-scene.torsoEdge)*workPerRender < 2.5f;
+                 const Vec apart = scene.limbMotion(p)-scene.groundMotion(p);
++                if (!leaves && scene.torsoEdge < 0.f && dot(apart,apart) >= 6.25f) {
++                    const Vec texel{std::floor(p.x-scene.jitter.x)+.5f+scene.jitter.x,
++                                    std::floor(p.y-scene.jitter.y)+.5f+scene.jitter.y};
++                    const bool limb = truth.layer == Scene::Limb;
++                    const bool labelled = (scene.current(texel).layer == Scene::Limb) == limb;
++                    const bool right = (miss(scene.limbMotion(p),limbZ) < miss(scene.groundMotion(p),scene.groundDepth(p))) == limb;
++                    tally.made += labelled && !right;
++                    tally.saved += right && !labelled;
++                }
+                 if (truth.layer == Scene::Limb && edge >= 2.5f && x+1 < windowW-64) {
+                     const Vec next{halfMotion(mv,i+1)-halfMotion(mv,i),halfMotion(mv,i+1,1)-halfMotion(mv,i,1)};
+                     const Vec below{halfMotion(mv,i+windowW)-halfMotion(mv,i),halfMotion(mv,i+windowW,1)-halfMotion(mv,i,1)};
+@@ -421,11 +486,19 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+         }
+         std::printf("aux-vga55: %-18s %s sparse=%u dropped=%u floor=%u limb wrong=%u loose=%u steps=%u/%u "
+                     "ground wrong=%u loose=%u/%u band wrong=%u/%u joined wrong=%u/%u torso wrong=%u/%u "
+-                    "leaves wrong=%u/%u off=%.3f\n",
+-                    name,kind == Wire::Vga55 ? "VGA5.5" : kind == Wire::Vga54 ? "VGA5.4" : "VGA5.3",tally.sparse,
++                    "leaves wrong=%u/%u off=%.3f",
++                    name,kind == Wire::Vga56 ? "VGA5.6" : kind == Wire::Vga55 ? "VGA5.5" :
++                         kind == Wire::Vga54 ? "VGA5.4" : "VGA5.3",tally.sparse,
+                     tally.dropped,unsigned(floor),tally.limbWrong,tally.limbLoose,tally.steps,tally.limb,
+                     tally.groundWrong,tally.groundLoose,tally.ground,tally.bandWrong,tally.band,tally.joinedWrong,
+                     tally.joined,tally.torsoWrong,tally.torso,tally.bushWrong,tally.bush,tally.bushOff);
++        if (kind == Wire::Vga56)
++            std::printf(" hints=%u/%u/%u/%u",tally.hints[0],tally.hints[1],tally.hints[2],tally.hints[3]);
++        // FNV-1a of the box, to compare one build's output with another's.
++        uint64_t digest = 1469598103934665603ull;
++        for (const auto* bytes : {&mv,&z})
++            for (const uint8_t byte : *bytes) digest = (digest^byte)*1099511628211ull;
++        std::printf(" made=%u saved=%u out=%016llx\n",tally.made,tally.saved,static_cast<unsigned long long>(digest));
+         return tally;
+     };
+     // a of b is at most percent.
+@@ -677,7 +750,8 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+     // cells of rank 64 leaves them out and states a floor of 17. Their far
+     // texels then move with their own cell, 2 pixels from where they belong,
+     // and not with the ramp through it.
+-    const auto behindRamp = [&](const char* name, bool cut, int16_t rise = 32) -> std::optional<float> {
++    // across is the far layer's motion to the side, in sixteenths of a pixel.
++    const auto behindRamp = [&](const char* name, bool cut, int16_t rise = 32, int16_t across = 0) -> std::optional<float> {
+         now.assign(w*h,pack(tone[0]));
+         prior = now;
+         cells.assign(gw*gh,AuxCell{0,0,24576});
+@@ -687,21 +761,30 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+             cells[16*gw+gx] = {0,rise,24576};
+         }
+         if (cut) for (unsigned i = 0; i < aux::maxSparse; ++i) pad(100*gw+i);
+-        else for (unsigned gx = 24; gx < 28; ++gx) sparse.push_back({15*gw+gx,0,-32,8192,0x000f});
++        else for (unsigned gx = 24; gx < 28; ++gx) sparse.push_back({15*gw+gx,across,-32,8192,0x000f});
+         if (!fuse(Wire::Vga55,cut ? aux::FLAG_SPARSE_TRUNCATED : 0u,uint16_t(cut ? 17 : 0),{0.f,0.f})) return std::nullopt;
+         // Render pixels from the far layer's motion, over its texels.
++        const auto off = [&](unsigned i) {
++            return std::hypot(halfMotion(mv,i)/workPerRender-float(across)/16.f,halfMotion(mv,i,1)/workPerRender+2.f);
++        };
+         float worst = 0.f;
+         for (unsigned y = 122; y < 128; ++y)
+-            for (unsigned x = 194; x < 220; ++x)
+-                worst = std::max(worst,std::abs(halfMotion(mv,y*windowW+x,1)/workPerRender+2.f));
++            for (unsigned x = 194; x < 220; ++x) worst = std::max(worst,off(y*windowW+x));
+         std::printf("aux-vga55: %-18s VGA5.5 sparse=%zu far texels off=%.3f at 202,127=%.3f\n",name,sparse.size(),worst,
+-                    std::abs(halfMotion(mv,127*windowW+202,1)/workPerRender+2.f));
++                    off(127*windowW+202));
+         return worst;
+     };
+     const auto labelled = behindRamp("ramp-far",false), left = behindRamp("ramp-far-floor",true);
+     check("aux-vga55: a far layer under a ramp is exact on a complete map",labelled && *labelled < .01f);
+     check("aux-vga55: a dropped far layer under a ramp moves no further than its rank",
+           left && *left <= 2.f+.001f && *left < std::sqrt(17.f)/2.f);
++    // The same far layer 7/16 of a pixel to the side as well. 4 * (2^2 +
++    // (7/16)^2) is 16.8: rank 16 still, and 2.047 pixels from the cell's own
++    // motion. A floor of 17 bounds a dropped cell by sqrt(64 * 17 - 1) / 16.
++    const auto slanted = behindRamp("ramp-far-q4",false,32,7), slantedLeft = behindRamp("ramp-far-q4-floor",true,32,7);
++    check("aux-vga55: a dropped far layer a fraction of a pixel aside stays inside the exact bound of its rank",
++          slanted && *slanted < .01f && slantedLeft && *slantedLeft > 2.04f &&
++          *slantedLeft <= std::sqrt(64.f*17.f-1.f)/16.f && std::sqrt(64.f*17.f-1.f)/16.f < std::sqrt(17.f)/2.f);
+     // Rows a quarter of a render pixel apart are no ramp. They agree within
+     // the interior tolerance and are blended on every map, as in VGA5.4, and
+     // the dropped texels follow the blend. That is the one thing a truncated
+@@ -745,4 +828,137 @@ void testAuxVga55(gfx::D3D12DeviceContext& ctx) {
+     }
+     check("aux-vga55: the first column and row keep the layer of texel 0",
+           bordered && borderWrong == 0 && borderNear == 288 && borderFar == 288);
++
++    // VGA5.6. The exporter states for each mixed cell how the linear colours of
++    // its two layers lie, before blur and the upscaler. Each frame is sent as
++    // VGA5.5, which states nothing, and as VGA5.6.
++    const auto both = [&](const char* name, const Scene& view, unsigned drop = 0, uint16_t floor = 0) {
++        const auto before = run(name,view,Wire::Vga55,drop,floor);
++        return std::pair{before,run(name,view,Wire::Vga56,drop,floor)};
++    };
++    // after is at least percent less than before.
++    const auto fewer = [](unsigned after, unsigned before, unsigned percent) {
++        return after*100u <= before*(100u-percent);
++    };
++    // Nine cells in ten carry this hint.
++    const auto mostly = [](const Tally& tally, unsigned hint) { return tally.hints[hint]*10u >= tally.sparse*9u; };
++    Scene view;
++    view.jitter = {0.3f,-0.2f};
++
++    // A frame whose hints are all zero is the VGA5.5 frame, bit for bit.
++    const auto stated = both("hint-concrete",view);
++    const Output statedOutput{mv,z};
++    mute = true;
++    const auto unstated = run("hint-none",view,Wire::Vga56);
++    mute = false;
++    check("aux-vga56: a frame that states nothing is fused as VGA5.5",
++          unstated && plain && unstated->hints[0] == 0 && unstated->bandWrong == plain->bandWrong &&
++          Output{mv,z}.same(plainOutput) && !statedOutput.same(plainOutput));
++    // Skin over concrete: the forearm is the darker layer by more than a stop.
++    check("aux-vga56: a darker forearm over plain concrete loses no layer to its hints",
++          stated.first && stated.second && mostly(*stated.second,1) && stated.second->limbWrong == 0 &&
++          stated.second->groundWrong <= stated.first->groundWrong && stated.second->bandWrong <= stated.first->bandWrong &&
++          stated.second->saved*100u >= stated.first->saved*95u);
++    view.blur = 6.f;
++    const auto statedBlur = both("hint-concrete-blur",view);
++    view.blur = 0.f;
++    check("aux-vga56: nor under motion blur",
++          statedBlur.first && statedBlur.second && statedBlur.second->limbWrong == 0 &&
++          statedBlur.second->groundWrong <= statedBlur.first->groundWrong &&
++          statedBlur.second->bandWrong <= statedBlur.first->bandWrong);
++
++    // Asphalt: grain of 110 levels from one displayed pixel to the next under
++    // a dark sleeve. A dark grain beside the sleeve is nearer in colour to
++    // the sleeve's texel than to a bright grain at its own texel's centre,
++    // and VGA5.5 gives it to the sleeve. The cell states that the sleeve is
++    // darker than all of the ground, and the ground's own texels in the cell
++    // show how dark the ground gets.
++    view.grain = 110.f;
++    view.skinTone[0] = 50.f; view.skinTone[1] = 40.f; view.skinTone[2] = 35.f;
++    const auto asphalt = both("hint-asphalt",view);
++    view.blur = 6.f;
++    const auto asphaltBlur = both("hint-asphalt-blur",view);
++    view.blur = 0.f;
++    view.radiusElbow = 3.f; view.radiusWrist = 2.f;
++    const auto asphaltFinger = both("hint-asphalt-finger",view);
++    view.radiusElbow = 9.5f; view.radiusWrist = 6.f;
++    check("aux-vga56: a darker sleeve over asphalt takes fewer of the ground's dark grains",
++          asphalt.first && asphalt.second && mostly(*asphalt.second,1) && asphalt.second->limbWrong == 0 &&
++          asphalt.second->groundWrong <= asphalt.first->groundWrong &&
++          fewer(asphalt.second->made,asphalt.first->made,25) && fewer(asphalt.second->bandWrong,asphalt.first->bandWrong,12) &&
++          asphalt.second->saved*100u >= asphalt.first->saved*90u);
++    check("aux-vga56: nor a blurred sleeve, nor a finger",
++          asphaltBlur.first && asphaltBlur.second && asphaltFinger.first && asphaltFinger.second &&
++          asphaltBlur.second->limbWrong == 0 && asphaltFinger.second->limbWrong == 0 &&
++          asphaltBlur.second->groundWrong <= asphaltBlur.first->groundWrong &&
++          fewer(asphaltBlur.second->bandWrong,asphaltBlur.first->bandWrong,8) &&
++          fewer(asphaltFinger.second->made,asphaltFinger.first->made,25) &&
++          fewer(asphaltFinger.second->bandWrong,asphaltFinger.first->bandWrong,12));
++    // A pale sleeve over dark asphalt: the forearm is the brighter layer.
++    view.tone = 80.f; view.grain = 70.f;
++    view.skinTone[0] = 235.f; view.skinTone[1] = 225.f; view.skinTone[2] = 215.f;
++    const auto pale = both("hint-pale",view);
++    check("aux-vga56: a brighter sleeve over dark asphalt takes fewer of its bright grains",
++          pale.first && pale.second && mostly(*pale.second,2) && pale.second->limbWrong == 0 &&
++          pale.second->groundWrong <= pale.first->groundWrong && fewer(pale.second->made,pale.first->made,15) &&
++          fewer(pale.second->bandWrong,pale.first->bandWrong,8));
++
++    // A sleeve of the ground's own texture. Colour does not tell the layers
++    // apart, and the cells say so. With a grain of 60 levels a pixel is often
++    // nearer to the other layer's texel by chance. With the plain grain of
++    // 12 the texture's continuity is evidence, and it is kept.
++    view = Scene{};
++    view.jitter = {0.3f,-0.2f};
++    view.camouflage = true;
++    const auto camouflaged = both("hint-camouflage",view);
++    view.grain = 60.f;
++    const auto grained = both("hint-camo-grain",view);
++    view.grain = 12.f;
++    check("aux-vga56: a grained sleeve of the ground's texture loses fewer pixels to chance",
++          grained.first && grained.second && grained.second->hints[3]*10u >= grained.second->sparse*8u &&
++          grained.second->limbWrong <= grained.first->limbWrong && grained.second->groundWrong <= grained.first->groundWrong &&
++          fewer(grained.second->made,grained.first->made,8) && fewer(grained.second->bandWrong,grained.first->bandWrong,5));
++    check("aux-vga56: and a smooth one keeps what its texture tells",
++          camouflaged.first && camouflaged.second && camouflaged.second->hints[3]*10u >= camouflaged.second->sparse*8u &&
++          camouflaged.second->bandWrong*100u <= camouflaged.first->bandWrong*102u &&
++          camouflaged.second->saved*100u >= camouflaged.first->saved*90u);
++    // The previous picture shows that sleeve under another light, so no warp
++    // matches on it, and a truncated map without a floor leaves the whole
++    // frame to the vote. There the mask alone tells the cell's layers apart.
++    view.priorShade = .6f;
++    const auto voted = both("hint-camo-vote",view,1,aux::sparseFloorUnbounded);
++    view.priorShade = 1.f;
++    view.camouflage = false;
++    check("aux-vga56: a vote with no warp keeps the mask's layer where colour tells nothing",
++          voted.first && voted.second && voted.second->limbWrong <= voted.first->limbWrong &&
++          voted.second->groundWrong <= voted.first->groundWrong && voted.second->bandWrong <= voted.first->bandWrong &&
++          voted.second->limbWrong+voted.second->bandWrong < voted.first->limbWrong+voted.first->bandWrong);
++    // A net sleeve is darker than the ground even in its holes, and as
++    // contrasty inside as against it. Its cells have no texel of the sleeve
++    // that is not beside the ground, and the hint must not cost it its rim.
++    view.netted = true;
++    const auto netted = both("hint-net",view);
++    view.netted = false;
++    check("aux-vga56: a patterned sleeve keeps its silhouette with hints",
++          netted.first && netted.second && netted.second->limbWrong <= netted.first->limbWrong &&
++          netted.second->groundWrong <= netted.first->groundWrong &&
++          netted.second->bandWrong*100u <= netted.first->bandWrong*105u);
++
++    // A map of 32768 cells with hints is as large as a frame gets, and the
++    // scene's own cells are fused as without the padding.
++    const auto statedFull = run("hint-full-map",view,Wire::Vga56,0,0,aux::maxSparse);
++    check("aux-vga56: a complete map of 32768 cells carries its hints",
++          statedFull && stated.second && statedFull->sparse == aux::maxSparse &&
++          statedFull->bandWrong == stated.second->bandWrong && statedFull->made == stated.second->made &&
++          Output{mv,z}.same(statedOutput,64,64,windowW-64,windowH-64));
++    // What a VGA5.6 exporter sends of a larger map: 16384 cells, the floor of
++    // the rest, and the hints of those it kept.
++    view.bushMin = {40.f,40.f};
++    view.bushMax = {110.f,100.f};
++    const auto kept = run("hint-leaves-16384",view,Wire::Vga56,17,17,16384);
++    check("aux-vga56: a truncated map of 16384 cells keeps the forearm's layers and its hints",
++          kept && bounded && kept->sparse == 16384 && kept->dropped == bounded->dropped && kept->kept == 0 &&
++          kept->limbWrong == 0 && kept->groundWrong <= bounded->groundWrong && kept->bandWrong <= bounded->bandWrong &&
++          kept->made <= bounded->made && kept->saved*100u >= bounded->saved*95u &&
++          !within(kept->steps,kept->limb,10) && kept->bushOff < std::sqrt(17.f)/2.f);
+ }
+diff --git a/tests/integration/GuidanceProviderTests.cpp b/tests/integration/GuidanceProviderTests.cpp
+index fdd8eff..4329ab7 100644
+--- a/tests/integration/GuidanceProviderTests.cpp
++++ b/tests/integration/GuidanceProviderTests.cpp
+@@ -1544,12 +1544,14 @@ int wmain(int argc, wchar_t** argv) {
+         {L"--aux-orbit-live",Orbit::Live}, {L"--aux-orbit-live54",Orbit::Live54},
+         {L"--aux-orbit-live55",Orbit::Live55}, {L"--aux-orbit-cut54",Orbit::Cut54}, {L"--aux-orbit-cut55",Orbit::Cut55},
+         {L"--aux-orbit-dense54",Orbit::Dense54}, {L"--aux-orbit-dense55",Orbit::Dense55},
+-        {L"--aux-orbit-over55",Orbit::Over55}};
++        {L"--aux-orbit-over55",Orbit::Over55}, {L"--aux-orbit-live56",Orbit::Live56},
++        {L"--aux-orbit-cut56",Orbit::Cut56}, {L"--aux-orbit-over56",Orbit::Over56},
++        {L"--aux-orbit-dense56",Orbit::Dense56}};
+     const auto orbit = std::ranges::find(orbits,option,&std::pair<std::wstring_view,Orbit>::first);
+     if (argc != 1 && orbit == std::end(orbits)) {
+         aux::SyncReplayStats replay;
+         if (argc != 3 || std::wstring_view(argv[1]) != L"--replay" || !aux::replaySyncDump(argv[2],replay)) {
+-            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54|-live55|-cut54|-cut55|-dense54|-dense55|-over55]\n",stderr);
++            std::fputs("Expected --replay <valid paired dump> or --aux-orbit[-vga5|-vga54|-live|-live54|-live55|-cut54|-cut55|-dense54|-dense55|-over55|-live56|-cut56|-over56|-dense56]\n",stderr);
+             return 2;
+         }
+         const auto& s = replay.sync;
+-- 
+2.55.0.windows.5
+

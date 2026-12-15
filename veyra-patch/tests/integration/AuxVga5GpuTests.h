@@ -139,14 +139,16 @@ void testAuxVga5At4K(gfx::D3D12DeviceContext& ctx) {
     check("aux-run: fast-orbit disocclusion restores the exact sparse-only wall pair",band(354,6,orbit));
     check("aux-run: repeating wall texture cannot extend a stationary pole",band(418,6,orbit));
     // The same frame as VGA5.4 with zero jitter. A mask half a texel short of
-    // the colour edge is inside the band a known lattice still votes on. A
-    // mask a full texel short contradicts the stated lattice: the half texel
-    // next to the edge is voted, the certified half follows the hardware.
+    // the colour edge is inside the texel between two samples, where the
+    // nearer sample names the layer. A mask a full texel short contradicts
+    // the stated lattice. The previous picture finds neither layer and both
+    // samples show the foot's colour, so that texel follows the hardware.
     aligned = true;
     ran = render(runStride,lastY);
     check("aux-vga54: aligned stream keeps the foot, the heel and a mask half a texel short",
-          band(96,8,foot) && band(160,2,foot) && band(288,3,foot) && band(224,3,foot));
-    check("aux-vga54: a mask one texel short is trusted only in its certified half texel",band(227,1,ground));
+          band(96,8,foot) && band(160,2,foot) && band(288,3,foot) && band(224,2,foot));
+    check("aux-vga55: a mask one texel short is followed when neither picture tells its layers apart",
+          band(226,2,ground));
     check("aux-vga54: aligned stream leaves exposed pavement on the ground",
           band(162,6,ground) && band(228,4,ground) && band(291,5,ground));
     check("aux-vga54: aligned stream restores the disoccluded wall and stops at the pole",
@@ -322,6 +324,15 @@ void testAuxVga54At4K(gfx::D3D12DeviceContext& ctx) {
     std::printf("aux-vga54: 1984 lattice aligned=%d nominalColumn=%u\n",lattice,nominalColumn);
     check("aux-vga54: 1984x1116 uses the exporter's own sample lattice",lattice);
     check("aux-vga54: the nominal quarter-cell grid is one column off at 1984x1116",nominal && nominalColumn == 147);
+
+    // Cell 3 scans texels 12 to 15, yet its last mask sample reads texel 16,
+    // the first of cell 4. A silhouette on that border leaves both cells
+    // plain, and working x = 31 belongs to cell 4.
+    silhouette(1984,16.f,0.f);
+    unsigned borderColumn = 0;
+    const unsigned borderWrong = sparse.empty() && render(1984,1116,still) ? wrongPixels(1984,16.f,8,56,&borderColumn) : ~0u;
+    std::printf("aux-vga55: 1984 cell border wrong=%u column=%u\n",borderWrong,borderColumn);
+    check("aux-vga55: a plain cell's mask sample belongs to the cell that scanned its texel",borderWrong == 0);
 
     // A truncated map can hide a mixed cell: nothing is certified and a zero
     // jitter leaves every pixel as VGA5.3 computes it.
@@ -630,12 +641,12 @@ void testAuxVga5(gfx::D3D12DeviceContext& ctx) {
     check("aux-vga5: depth edges without sparse entries use colour refinement",
           render(input,gw,0) && matches(319,person));
 
-    // Keep one actual entry in the readback window. The remaining 12,287
-    // mixed cells are outside it. A truncated map must still honor its hits.
+    // Keep one actual entry in the readback window. The rest of a full map
+    // lies outside it. A truncated map must still honor its hits.
     sparse.push_back({20*gw+35,wall.mx,wall.my,wall.z,0x3333});
     for (unsigned i = 0; i < aux::maxSparse-1; ++i) {
-        cells[200000+i] = person;
-        sparse.push_back({200000+i,wall.mx,wall.my,wall.z,0x3333});
+        cells[190000+i] = person;
+        sparse.push_back({190000+i,wall.mx,wall.my,wall.z,0x3333});
     }
     check("aux-vga5: truncated map votes on missing cells while retaining hardware hits",
           render(input,gw,aux::FLAG_SPARSE_TRUNCATED) && matches(319,person) && paired(142,81,wall));

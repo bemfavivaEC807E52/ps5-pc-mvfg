@@ -21,6 +21,9 @@ cbuffer Params : register(b0) {
     // The centre of render texel (i, j) samples the unjittered image at
     // (i + 0.5, j + 0.5) + jitterPx.
     float2 jitterPx;
+    // Squared render-pixel motion difference beyond which the exporter is
+    // known to have split a cell: 2.5^2 for a complete map.
+    float splitSq;
 #endif
 };
 ByteAddressBuffer uiMask : register(t6);
@@ -233,66 +236,331 @@ int2 maskSampleAtOrBefore(int2 m) {
     return int2(uint2(max(numerator, 0)) / (2u * uint2(renderW, renderH)));
 }
 
-// The depth layer the hardware saw at one mask sample: a sparse cell labels
-// each of its texels, a plain cell holds one surface.
-float3 samplePair(int2 k) {
-    const int2 gridCell = k >> 2;
-    float3 pair = cell(gridCell);
-    uint slot = 0;
+// The cell whose closest and farthest samples the exporter took from texel t.
+int2 texelCell(int2 t) {
+    return int2((uint2(t + 1) * uint2(gridW, gridH) - 1u) / uint2(renderW, renderH));
+}
+
+bool sparseAt(int2 gridCell, out uint slot) {
+    slot = 0;
     [branch] if (sparseCount != 0) slot = sparseSlotAt(gridCell);
-    [branch] if (slot != 0 && slot <= sparseCount) {
+    return slot != 0 && slot <= sparseCount;
+}
+
+// The cell that labels texel t for a pixel at texelPos, the place of the
+// label in that cell's mask, and the texel the label was read from. A plain
+// cell holds one surface across the texels it scanned. In a sparse cell the
+// label is the bit of the sample that read t, or of the nearer sample beside
+// a texel none read: the earlier one before the texel's centre. At 1984 wide
+// the last sample of almost every second cell reads the next cell's first
+// texel: that bit labels the texel when both cells are sparse, and the
+// texel's own cell labels it with its nearest sample when only it is.
+bool texelHome(int2 t, float2 texelPos, out int2 home, out int2 sub, out uint slot, out int2 source) {
+    home = texelCell(t);
+    const int2 before = maskSampleAtOrBefore(t);
+    const int2 k = min(before + int2((maskTexel(before) < t) & (texelPos >= float2(t) + 0.5)),
+                       4 * int2(gridW, gridH) - 1);
+    const int2 reader = k >> 2;
+    [branch] if (any(reader != home)) {
+        uint homeSlot, readerSlot;
+        if (sparseAt(home, homeSlot) && sparseAt(reader, readerSlot)) home = reader;
+    }
+    const bool mixed = sparseAt(home, slot);
+    sub = mixed ? clamp(k - 4 * home, 0, 3) : 0;
+    source = mixed ? maskTexel(4 * home + sub) : t;
+    return mixed;
+}
+
+// The depth layer the hardware saw at one texel, and the slot of the sparse
+// cell that labels it, or zero for a plain cell.
+float3 texelPair(int2 t, float2 texelPos, out int2 home, out int2 source, out uint slot) {
+    int2 sub;
+    const bool mixed = texelHome(t, texelPos, home, sub, slot, source);
+    float3 pair = cell(home);
+    [branch] if (mixed) {
         const uint2 words = sparseBg.Load2((slot - 1u) * 12u + 4u);
-        const uint bit = uint(k.y & 3) * 4u + uint(k.x & 3);
-        if (((words.y >> (16u + bit)) & 1u) == 0u) {
+        if (((words.y >> (16u + uint(sub.y * 4 + sub.x))) & 1u) == 0u) {
             const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
             pair = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
                           (words.y & 65535u) / 65535.0);
         }
-    }
+    } else slot = 0u;
     return pair;
+}
+
+// Two depths the exporter does not tell apart.
+bool oneBand(float3 a, float3 b) {
+    return abs(a.z - b.z) <= max(3.0 / 65535.0, 0.08 * max(a.z, b.z));
 }
 
 bool sameSurface(float3 a, float3 b, float tolSq) {
     const float2 delta = a.xy - b.xy;
-    return abs(a.z - b.z) <= max(3.0 / 65535.0, 0.08 * max(a.z, b.z)) && dot(delta, delta) < tolSq;
+    return oneBand(a, b) && dot(delta, delta) < tolSq;
 }
 
 // The exporter makes a cell sparse when its closest and farthest samples
 // differ by more than max(8%, 0.0005) in depth and 1.5 render pixels in
-// motion. A plain cell therefore holds no texel of a surface this far from
-// its own. The limits are 1.5x wider to cover slope and motion gradient
-// across one cell.
+// motion and, since VGA5.7, that much depth lies empty between the two sides
+// of its mask. A plain cell therefore holds no second layer this far from its
+// own; since VGA5.7 it may hold one surface that runs this far, which no mask
+// could label. The limits are 1.5x wider to cover slope and motion gradient
+// across one cell. A truncated map keeps the cells with the largest motion
+// difference and states the smallest it kept in full, which splitSq carries.
 bool splitByExporter(float3 a, float3 b) {
     const float2 delta = (a.xy - b.xy) * float2(renderW, renderH) / float2(workW, workH);
-    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && dot(delta, delta) > 2.5 * 2.5;
+    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && dot(delta, delta) > splitSq;
 }
 
-// k0 and k1 are the mask samples around the pixel centre in the aligned
-// lattice. When all four carry one surface, and each neighbouring cell is
-// either that surface or split from it by the exporter, no plain cell can hide
-// a second layer and the pixel takes the hardware pair without a colour vote.
-// Sky is never split by the exporter, so a sky neighbour leaves it to the vote.
-bool certifiedLayer(int2 k0, int2 k1, float2 weight, int2 center, out float3 pair) {
-    const float3 p00 = samplePair(k0), p10 = samplePair(int2(k1.x, k0.y));
-    const float3 p01 = samplePair(int2(k0.x, k1.y)), p11 = samplePair(k1);
-    pair = lerp(lerp(p00, p10, weight.x), lerp(p01, p11, weight.x), weight.y);
+// Two steps of one line are alike when they differ by no more than half
+// their mean: an edge beside a flat differs by all of it, and quantisation by
+// 0.25 px. The result is the squared tolerance for either, 1.5x their mean,
+// or zero.
+float alikeSq(float2 step, float2 other) {
+    const float2 sum = step + other, difference = step - other;
+    return dot(difference, difference) <= 0.25 * dot(sum, sum) + 0.0625 ? 0.5625 * dot(sum, sum) : 0.0;
+}
+
+// A limb turning about a joint keeps one depth while its motion changes by
+// a steady step from cell to cell. Each cell holds the motion of its closest
+// texel, wherever in the cell that is, so the step from one cell to the next
+// varies and is shortest across the limb's axis.
+// first and second lie side by side on one line, with two cells before and
+// two after them. Their difference is a step of a ramp on one surface, and
+// not an edge between two, when it is no larger than the step beside it, or
+// like the step beside it or the one after that. Only cells of this line
+// and on this depth are heard: a ramp along another line says nothing here.
+// The result is the squared tolerance for the pair.
+float pairToleranceSq(float3 before2, float3 before, float3 first, float3 second, float3 after, float3 after2,
+                      float tolSq) {
+    const float2 step = second.xy - first.xy, back = first.xy - before.xy, on = after.xy - second.xy;
+    const bool hasBack = oneBand(before, first), hasOn = oneBand(second, after);
+    float widest = 0.0;
+    if (hasBack) widest = max(dot(back, back), alikeSq(step, back));
+    if (hasBack && oneBand(before2, before)) widest = max(widest, alikeSq(step, before.xy - before2.xy));
+    if (hasOn) widest = max(widest, max(dot(on, on), alikeSq(step, on)));
+    if (hasOn && oneBand(after, after2)) widest = max(widest, alikeSq(step, after2.xy - after.xy));
+    const float cap = 16.0 * float(workW) / 3840.0;
+    return max(tolSq, min(widest, cap * cap));
+}
+
+// Whether the cells at first and first + along, which hold a and b on one
+// depth, are one step of a ramp or less. The rest of the line is loaded only
+// for a pair that moves further apart than tolSq.
+bool rampStep(int2 first, int2 along, float3 a, float3 b, float tolSq) {
+    const float2 step = b.xy - a.xy;
+    bool within = dot(step, step) < tolSq;
+    [branch] if (!within)
+        within = dot(step, step) < pairToleranceSq(cell(first - 2 * along), cell(first - along), a, b,
+                                                   cell(first + 2 * along), cell(first + 3 * along), tolSq);
+    return within;
+}
+
+// Whether the neighbours of the cell at centre on one line are its own
+// surface: x for the one before it and y for the one after.
+bool2 ownSurface(int2 centre, int2 along, float3 mid, float tolSq, out float3 before, out float3 after) {
+    before = cell(centre - along);
+    after = cell(centre + along);
+    bool2 own = bool2(sameSurface(before, mid, tolSq), sameSurface(after, mid, tolSq));
+    [branch] if ((!own.x && oneBand(before, mid)) || (!own.y && oneBand(after, mid))) {
+        const float3 before2 = cell(centre - 2 * along), before3 = cell(centre - 3 * along);
+        const float3 after2 = cell(centre + 2 * along), after3 = cell(centre + 3 * along);
+        own = bool2(sameSurface(before, mid, pairToleranceSq(after2, after, mid, before, before2, before3, tolSq)),
+                    sameSurface(after, mid, pairToleranceSq(before2, before, mid, after, after2, after3, tolSq)));
+    }
+    return own;
+}
+
+// The step from cell to cell on one line through mid, given which of its two
+// neighbours are its own surface.
+float2 lineGradient(float3 before, float3 mid, float3 after, bool2 own) {
+    return own.x && own.y ? 0.5 * (after.xy - before.xy) :
+        (own.y ? after.xy - mid.xy : (own.x ? mid.xy - before.xy : float2(0.0, 0.0)));
+}
+
+)hlsl"
+R"hlsl(
+// The displayed colour at the centre of texel t.
+float3 texelColor(int2 t) {
+    const float2 position = ALIGNED((float2(t) + 0.5) * float2(workW, workH) / float2(renderW, renderH));
+    return currentColor.Load(int3(clamp(int2(position), int2(0, 0), int2(workW, workH) - 1), 0)).rgb;
+}
+
+// VGA5.6. The sparse cell in slot, at cellAt, lies on a depth edge and states
+// what the exporter saw of its two layers' colours before the upscaler. A
+// pixel is about to leave its own texel's layer for the other one, by
+// evidence: how much closer its colour is to the other layer's reference
+// than to its own. The result is whether the statement lets it.
+// It speaks of the cell's own two layers, upper and lower, and of no third.
+// Where colour does not tell them apart, two samples of one texture differ as
+// one of each does, and the evidence must exceed two thirds of the distance
+// between the two references.
+// Where one layer is the darker, the order of two lumas survives any tone
+// curve. The cell's mask labels sixteen texels. Those with no texel of the
+// other layer beside them show a layer's own range: all of a layer's, when
+// it has none such. If the darker layer's brightest lies below the brighter
+// layer's darkest in the picture as well, the pixel leaves only from the
+// other layer's half of that gap, where a texture on its own layer does not
+// reach. If it does not, blur has mixed the two, and the two references must
+// at least show the order the exporter saw.
+bool hintAllows(uint slot, int2 cellAt, float upper, float lower, bool otherNear, float3 color, float3 own,
+                float3 other, float evidence) {
+    const uint3 entry = sparseBg.Load3((slot - 1u) * 12u);
+    const uint hint = entry.x >> 30u;
+    bool allowed = true;
+    [branch] if (hint != 0u && oneBand(float3(0.0, 0.0, upper), float3(0.0, 0.0, cell(cellAt).z)) &&
+                 oneBand(float3(0.0, 0.0, lower), float3(0.0, 0.0, (entry.z & 65535u) / 65535.0))) {
+        [branch] if (hint == 3u) {
+            allowed = evidence > (2.0 / 3.0) * dot(abs(own - other), rgbWeights);
+        } else {
+            // Every luma takes the sign that makes the other layer the darker.
+            const float towards = (hint == 1u) == otherNear ? 1.0 : -1.0;
+            const uint m = entry.z >> 16u;
+            const uint l = ((m << 1u) & 0xeeeeu) | (m & 0x1111u), r = ((m >> 1u) & 0x7777u) | (m & 0x8888u);
+            const uint u = ((m << 4u) & 0xfff0u) | (m & 0x000fu), d = ((m >> 4u) & 0x0fffu) | (m & 0xf000u);
+            const uint innerNear = m & l & r & u & d, innerFar = ~(m | l | r | u | d) & 0xffffu;
+            const uint used = (innerNear != 0u ? innerNear : m) | (innerFar != 0u ? innerFar : (~m & 0xffffu));
+            float otherHigh = -1e9, ownLow = 1e9;
+            [unroll] for (int k = 0; k < 16; ++k) {
+                const float y = towards * dot(texelColor(maskTexel(4 * cellAt + int2(k & 3, k >> 2))), lumaWeights);
+                const bool isOther = (((m >> uint(k)) & 1u) != 0u) == otherNear;
+                const bool counted = ((used >> uint(k)) & 1u) != 0u;
+                if (counted && isOther) otherHigh = max(otherHigh, y);
+                if (counted && !isOther) ownLow = min(ownLow, y);
+            }
+            allowed = otherHigh > -1e8 && ownLow < 1e8 && ownLow - otherHigh > 0.012 ?
+                towards * dot(color, lumaWeights) < 0.5 * (otherHigh + ownLow) :
+                towards * dot(own - other, lumaWeights) > 0.012;
+        }
+    }
+    return allowed;
+}
+
+// t0 and t1 are the texels whose centres lie around the pixel centre in the
+// aligned lattice, and nearest is the one that holds it. The pixel takes the
+// hardware layer of one of them, so no choice moves a silhouette further than
+// the next texel. That layer is exact in a sparse cell, where the mask labels
+// the texels. In a plain cell it is exact when each neighbouring cell is
+// either the cell's own surface or split from it by the exporter, so that no
+// second layer can hide. Sky is never split by the exporter, so a sky
+// neighbour leaves it to the vote. A neighbour is the cell's own surface
+// within the tolerance of the line through the two.
+bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, float2 gridPos, out float3 pair) {
+    int2 home, source;
+    uint ownSlot;
+    pair = texelPair(nearest, texelPos, home, source, ownSlot);
+    // The first of the other three texels that lies on another depth: beside
+    // the pixel's own, then above or below it, then diagonal.
+    const int2 across = t0 + t1 - nearest;
+    float3 otherPair = pair;
+    int2 otherHome = home, otherSource = source;
+    uint otherSlot = ownSlot;
+    bool edge = false;
+    [unroll] for (int i = 1; i < 4; ++i) {
+        int2 h, s;
+        uint slotAt;
+        const float3 value = texelPair(int2((i & 1) ? across.x : nearest.x, (i & 2) ? across.y : nearest.y),
+                                       texelPos, h, s, slotAt);
+        if (!edge && abs(value.z - pair.z) > max(3.0 / 65535.0, 0.08 * max(value.z, pair.z))) {
+            edge = true;
+            otherPair = value;
+            otherHome = h;
+            otherSource = s;
+            otherSlot = slotAt;
+        }
+    }
+    [branch] if (edge) {
+        // Across a depth edge the silhouette passes between two texel
+        // centres. The pixel leaves its own texel's layer only for the
+        // colour at the texel the other layer was read from.
+        const float3 color = currentColor.Load(int3(p, 0)).rgb;
+        const float3 own = texelColor(source), other = texelColor(otherSource);
+        const float costOwn = dot(abs(color - own), rgbWeights), costOther = dot(abs(color - other), rgbWeights);
+        bool leaves = costOther + 0.012 < costOwn;
+        // VGA5.6: the pixel's own cell speaks for the edge if it is sparse,
+        // and the other texel's if only that one is. A hint only ever keeps
+        // the pixel where the hardware put it.
+        const uint hintSlot = ownSlot != 0u ? ownSlot : otherSlot;
+        [branch] if (leaves && hintSlot != 0u) {
+            const bool otherNear = otherPair.z > pair.z;
+            leaves = hintAllows(hintSlot, ownSlot != 0u ? home : otherHome, otherNear ? otherPair.z : pair.z,
+                                otherNear ? pair.z : otherPair.z, otherNear, color, own, other, costOwn - costOther);
+        }
+        if (leaves) {
+            pair = otherPair;
+            home = otherHome;
+        }
+    }
+    const float3 mid = cell(home);
     float speedSq = 0.0;
     bool sky = false;
-    [loop] for (int i = 0; i < 9; ++i) {
-        const float3 value = cell(center + cellOffsets[i]);
+    [unroll] for (int n = 0; n < 9; ++n) {
+        const float3 value = cell(home + cellOffsets[n]);
         speedSq = max(speedSq, dot(value.xy, value.xy));
         sky = sky || value.z <= 0.0;
     }
     // The interior path's allowance for a perspective ramp on one surface.
     const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
     const float tolSq = clamp(0.05 * 0.05 * speedSq, 0.75 * 0.75, cap * cap);
-    bool certified = !sky && sameSurface(p00, p10, tolSq) && sameSurface(p00, p01, tolSq) &&
-                     sameSurface(p00, p11, tolSq);
-    [loop] for (int n = 0; n < 9 && certified; ++n) {
-        const float3 value = cell(center + cellOffsets[n]);
-        certified = sameSurface(value, p00, tolSq) || splitByExporter(value, p00);
+    // A texel that is not on the far layer follows the primary's ramp, each
+    // axis by the cells of its own row or column. On a truncated map the cell
+    // may be one whose far layer was dropped, and the floor bounds what its
+    // far texels lose only while they keep the cell's own motion.
+    const bool carried = (sparseMaskMode & 4u) == 0u && all(pair == mid);
+    uint slot;
+    const bool plain = !sparseAt(home, slot);
+    bool certified = !sky;
+    [branch] if (carried || (certified && plain)) {
+        float3 l, r, u, d;
+        const bool2 row = ownSurface(home, int2(1, 0), mid, tolSq, l, r);
+        const bool2 column = ownSurface(home, int2(0, 1), mid, tolSq, u, d);
+        if (carried) {
+            const float2 offset = gridPos - (float2(home) + 0.5);
+            pair.xy = mid.xy + lineGradient(l, mid, r, row) * offset.x + lineGradient(u, mid, d, column) * offset.y;
+        }
+        certified = certified && (!plain ||
+            ((row.x || splitByExporter(l, mid)) && (row.y || splitByExporter(r, mid)) &&
+             (column.x || splitByExporter(u, mid)) && (column.y || splitByExporter(d, mid))));
+        [branch] if (certified && plain) {
+            float3 a, b, c, e;
+            const bool2 falling = ownSurface(home, int2(1, 1), mid, tolSq, a, b);
+            const bool2 rising = ownSurface(home, int2(1, -1), mid, tolSq, c, e);
+            certified = (falling.x || splitByExporter(a, mid)) && (falling.y || splitByExporter(b, mid)) &&
+                        (rising.x || splitByExporter(c, mid)) && (rising.y || splitByExporter(e, mid));
+        }
     }
     return certified;
+}
+
+// VGA5.7. Whether the previous picture can show the surface that the pixel
+// at p is on, where the surface's motion says it was. It cannot outside the
+// picture. It cannot behind a nearer surface either: one that lies on the way
+// there now and that, moved back by its own motion, covered the place. Beside
+// a subject that holds its screen position the same strip is uncovered frame
+// after frame, and so is the strip at the edge where the picture enters. A
+// warp that fails there says nothing about a HUD.
+bool shownBefore(int2 p, float2 gridPos, float3 own) {
+    const float2 before = float2(p) + own.xy;
+    bool shown = all(before >= 0.0) && all(before <= float2(workW, workH) - 1.0);
+    [branch] if (shown) {
+        const float2 toGrid = float2(gridW, gridH) / float2(workW, workH);
+        float3 nearest = own;
+        [unroll] for (int k = 1; k <= 8; ++k) {
+            const float3 value = cell(int2(floor(gridPos + own.xy * toGrid * (k / 8.0))));
+            if (value.z > nearest.z) nearest = value;
+        }
+        [branch] if (nearest.z - own.z > max(3.0 / 65535.0, 0.08 * nearest.z)) {
+            // The lattice holds a silhouette within half a cell of where the picture shows it.
+            const float2 at = gridPos + (own.xy - nearest.xy) * toGrid;
+            const float2 slack = 0.5 * normalize(own.xy * toGrid);
+            shown = !(oneBand(cell(int2(floor(at))), nearest) || oneBand(cell(int2(floor(at - slack))), nearest) ||
+                      oneBand(cell(int2(floor(at + slack))), nearest));
+        }
+    }
+    return shown;
+}
+
+float currentLuma(float2 pixel) {
+    return dot(currentColor.SampleLevel(linearClamp, (pixel + 0.5) / float2(workW, workH), 0).rgb, lumaWeights);
 }
 #endif
 
@@ -317,20 +585,22 @@ void main(uint3 thread : SV_DispatchThreadID) {
         (float2(p) + 0.5) * float2(gridW, gridH) / float2(workW, workH);
 #if AUX_ALIGNED
     // A VGA5.4 frame states where its texels sampled the displayed image.
-    // Place the pixel in that lattice, between the mask samples k0 and k1.
+    // Place the pixel in that lattice, between the centres of texels t0 and t1.
     const float2 texelPos = (float2(p) + 0.5) * float2(renderW, renderH) / float2(workW, workH) - jitterPx;
-    const int2 lastSample = 4 * int2(gridW, gridH) - 1;
-    const int2 k0 = min(maskSampleAtOrBefore(int2(floor(texelPos - 0.5))), lastSample);
-    const int2 k1 = min(k0 + 1, lastSample);
-    const float2 firstTexel = float2(maskTexel(k0)) + 0.5;
-    const float2 bracket = saturate((texelPos - firstTexel) / max(float2(maskTexel(k1)) + 0.5 - firstTexel, 1.0));
-    const int2 nearest = int2(bracket.x < 0.5 ? k0.x : k1.x, bracket.y < 0.5 ? k0.y : k1.y);
+    const int2 lastTexel = int2(renderW, renderH) - 1;
+    // Each end is clamped by itself: at the first row and column both are texel 0.
+    const int2 below = int2(floor(texelPos - 0.5));
+    const int2 t0 = clamp(below, int2(0, 0), lastTexel);
+    const int2 t1 = clamp(below + 1, int2(0, 0), lastTexel);
+    const int2 nearest = clamp(int2(floor(texelPos)), int2(0, 0), lastTexel);
     gridPos -= jitterPx * float2(gridW, gridH) / float2(renderW, renderH);
 #endif
     float2 g = gridPos - 0.5;
     int2 lo = int2(floor(g));
 #if AUX_ALIGNED
-    int2 center = nearest >> 2;
+    int2 center, nearestSub, nearestSource;
+    uint nearestSlot;
+    texelHome(nearest, texelPos, center, nearestSub, nearestSlot, nearestSource);
 #else
     int2 center = int2(floor(g + 0.5));
 #endif
@@ -351,23 +621,42 @@ void main(uint3 thread : SV_DispatchThreadID) {
         const float cap = max(0.75, 2.5 * float(workW) / 3840.0);
         motionTolSq = clamp(0.05 * 0.05 * speedSq, motionTolSq, cap * cap);
     }
+#if AUX_ALIGNED
+    // One depth with a wider spread is either a ramp or an edge in contact.
+    // It is a ramp where each pair of the four cells is a step of one along
+    // its own row or column. Only a complete map takes a value from a ramp:
+    // a truncated one may have dropped the far layer of any of these cells.
+    bool ramp = false;
+    [branch] if (mask16Mode && (sparseMaskMode & 6u) == 0u && depthInterior &&
+                 dot(spread.xy, spread.xy) >= motionTolSq) {
+        const int2 x = int2(1, 0), y = int2(0, 1);
+        ramp = rampStep(lo, x, a, b, motionTolSq) && rampStep(lo + y, x, c, d, motionTolSq) &&
+               rampStep(lo, y, a, c, motionTolSq) && rampStep(lo + x, y, b, d, motionTolSq);
+    }
+    bool interior = (dot(spread.xy, spread.xy) < motionTolSq || ramp) && depthInterior;
+#else
     bool interior = dot(spread.xy, spread.xy) < motionTolSq && depthInterior;
+#endif
     float3 geometric = interior ? lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y) : cell(center);
     float3 selected = geometric;
+#if AUX_ALIGNED
+    const uint sparseSlot = nearestSlot;
+#else
     uint sparseSlot = 0;
     [branch] if (sparseCount != 0) sparseSlot = sparseSlotAt(center);
+#endif
     const bool haveSparse = sparseSlot != 0 && sparseSlot <= sparseCount;
     // The render mask can jitter relative to HDMI, and a sky edge may
     // have no sparse entry. Verify both against the displayed colours.
     const bool needsVote = !interior || haveSparse;
     bool selectedSparse = false;
 #if AUX_ALIGNED
-    // With a known lattice and a complete map the hardware layer is exact
-    // away from a silhouette. Only the band it cannot resolve is voted on.
+    // With a known lattice the hardware layer is exact wherever the map can
+    // rule out a second one. Only what it cannot rule out is voted on.
     bool certified = false;
     [branch] if (!sparseTruncated && needsVote && hasColor != 0) {
         float3 hardware;
-        certified = certifiedLayer(k0, k1, bracket, center, hardware);
+        certified = certifiedLayer(p, texelPos, t0, t1, nearest, gridPos, hardware);
         if (certified) selected = hardware;
     }
     [branch] if (needsVote && !certified && hasColor != 0) {
@@ -421,15 +710,24 @@ void main(uint3 thread : SV_DispatchThreadID) {
         uint quadrant = 0, mask = 0;
         uint2 sub = 0;
         bool foregroundSubcell = false;
+#if AUX_ALIGNED
+        uint hint = 0;
+#endif
         [branch] if (haveSparse) {
+#if AUX_ALIGNED
+            const uint3 entry = sparseBg.Load3((sparseSlot - 1u) * 12u);
+            const uint2 words = entry.yz;
+            hint = entry.x >> 30u;
+#else
             const uint2 words = sparseBg.Load2((sparseSlot - 1u) * 12u + 4u);
+#endif
             const int2 mv = int2(asint(words.x << 16u) >> 16, asint(words.x) >> 16);
             sparse = float3(float2(mv) * (float2(workW, workH) / (16.0 * float2(renderW, renderH))),
                             (words.y & 65535u) / 65535.0);
             mask = words.y >> 16u;
             if (mask16Mode) {
 #if AUX_ALIGNED
-                sub = uint2(nearest & 3);
+                sub = uint2(nearestSub);
 #else
                 const float2 cellFrac = gridPos - float2(center);
                 sub = uint2(clamp(floor(cellFrac * 4.0), 0.0, 3.0));
@@ -448,13 +746,31 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // to keep smooth silhouettes stable. When the warp is unreliable,
         // pick the current surface with only a capped temporal contribution.
         bool visible = bestT < 0.05;
+#if AUX_ALIGNED
+        // VGA5.6: where the exporter saw no colour that tells the cell's two
+        // layers apart and no warp matches, only the mask does. A candidate on
+        // the depth of the layer the mask rules out is not heard.
+        const bool flat = mask16Mode && haveSparse && hint == 3u && !visible;
+        const float3 unheard = foregroundSubcell ? sparse : cells9[4];
+        const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025) &&
+                                    !(flat && foregroundSubcell);
+#else
         const bool sparseEligible = haveSparse && (!visible || sparseT <= bestT + 0.025);
+#endif
         // At an exposed rim a cross can include the moving limb. Give the
         // centre more weight for all candidates but retain all five taps.
         const float3 localColor = mask16Mode && haveSparse && !visible ?
             lerp(crossColor, colors[0], 0.5) : crossColor;
         float backgroundCost = 0.0, foregroundCost = 0.0;
+#if AUX_ALIGNED
+        // A truncated map that states what it kept is complete for layers
+        // that move further apart than that.
+        const float2 jump = (nearMv - farMv) * float2(renderW, renderH) / float2(workW, workH);
+        const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0 &&
+                              ((sparseMaskMode & 4u) == 0u || dot(jump, jump) > splitSq);
+#else
         const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0;
+#endif
         bool confirmedNear = pureGrid && !haveSparse && cells9[4].z > farDepth + depthBand;
         [branch] if (mask16Mode && sparseEligible) {
             // Never score the background against the pixel's own 2x2 box.
@@ -483,6 +799,9 @@ R"hlsl(
         [loop] for (int candidate = 0; candidate < 9; ++candidate) {
             float tCost = temporal[candidate];
             if (visible && tCost > bestT + 0.025) continue;
+#if AUX_ALIGNED
+            if (flat && oneBand(cells9[candidate], unheard)) continue;
+#endif
             int2 offset = cellOffsets[candidate];
             int2 gridCell = center + offset;
             float dist = abs(offset.x) + abs(offset.y);
@@ -513,7 +832,12 @@ R"hlsl(
         }
         selected = cells9[selectedIndex];
         bool selectedCamera = false;
+#if AUX_ALIGNED
+        // The camera candidate carries the far depth.
+        if (haveCamera && (!visible || cameraT <= bestT + 0.025) && !(flat && foregroundSubcell)) {
+#else
         if (haveCamera && (!visible || cameraT <= bestT + 0.025)) {
+#endif
             // Match the current colour against the cell supplying the far
             // depth. The analytic vector and that depth win or lose together.
             const float score = bilateralScore(visible, spatialColorCost(localColor, farCell), cameraT, distanceToFar);
@@ -605,6 +929,17 @@ R"hlsl(
                 contradiction = abs(yCur - previousLuma(float2(p) + selected.xy)) > threshold;
                 [branch] if (contradiction && any(selected.xy != geometric.xy))
                     contradiction = abs(yCur - previousLuma(float2(p) + geometric.xy)) > threshold;
+#if AUX_ALIGNED
+                // VGA5.7. An overlay contradicts the motion both ways: what the motion brings
+                // here did not arrive, and what lay here did not move on. A mismatch one way
+                // only says that the other place looked different: an overlay or a shadow
+                // one step upstream, a trail, a surface that was hidden.
+                [branch] if (contradiction) {
+                    const float yPrev = dot(previousColor.Load(int3(p, 0)).rgb, lumaWeights);
+                    contradiction = abs(yPrev - currentLuma(float2(p) - selected.xy)) > threshold &&
+                                    shownBefore(p, gridPos, selected);
+                }
+#endif
             }
         }
         // Hold a real HUD while both estimates are stationary.

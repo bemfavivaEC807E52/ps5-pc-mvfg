@@ -242,11 +242,42 @@ void testAuxDisocclusion(gfx::D3D12DeviceContext& ctx) {
 // slats while a textured wall moves 32 px/frame. Every leading edge exposes
 // a strip where both the static and moving warps fail. Time the GPU dispatches
 // and their barriers only, excluding UDP, CPU selection, uploads and readback.
-// live uses the console's own 1984x1116 render size and 480x270 grid. aligned
-// sends the same frame as VGA5.4. Its jitter is zero because the picture is
-// not jittered: the lattice arithmetic costs the same for any value, and a
-// jitter the picture does not have would add failed warps to the vote.
-bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false, bool aligned = false) {
+// Live and what follows it use the console's own 1984x1116 render size and
+// 480x270 grid. An aligned frame's jitter is zero because the picture is not
+// jittered: the lattice arithmetic costs the same for any value, and a jitter
+// the picture does not have would add failed warps to the vote.
+// Live54 sends 12288 of the 17280 mixed cells as a complete map and Live55
+// sends them all. Cut54 sends the 12288 as a truncated map, which gives every
+// edge pixel to the vote. Cut55 adds the floor of a VGA5.5 map. Every mixed
+// cell of the scene has rank 4096, so the floor is 4097: its own cells stay
+// certified and every other edge pixel is tried and then voted on.
+// Dense has slats at a 64 px pitch for 32400 mixed cells. Dense55 sends them
+// all, and Dense54 sends 12288 as a truncated map without a floor.
+// Over55 has slats at a 48 px pitch for 43200 mixed cells, more than any map
+// holds. It sends 32768 of them with the same floor of 4097: a map as the
+// VGA5.5 exporter truncates one, with a floor that certifies only its own cells.
+// Live56, Cut56 and Over56 are VGA5.6 frames, whose cells state that the slats
+// are the brighter layer. Live56 is Live55 with that. A VGA5.6 exporter keeps
+// 16384 cells: Cut56 sends that many of the 17280, Dense56 that many of the
+// 32400 and Over56 that many of the 43200, all with the floor of 4097.
+// The live cells lie on the 8 px display grid. At 1984 wide the exporter's
+// cells are whole texels, up to one texel from that grid, and the vote
+// resolves the difference: a truncated live frame costs more than a map the
+// exporter would send. The 120 px pitch is 15 cells and exactly 62 texels, so
+// every slat meets the texel lattice in the same phase. 64 px is not such a pitch.
+enum class Orbit { Vga4, Vga5, Vga54, Live, Live54, Live55, Cut54, Cut55, Dense54, Dense55, Over55,
+                   Live56, Cut56, Over56, Dense56 };
+
+bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, Orbit kind) {
+    const bool v5 = kind != Orbit::Vga4, live = kind >= Orbit::Live;
+    const bool over = kind == Orbit::Over55 || kind == Orbit::Over56;
+    const bool v56 = kind >= Orbit::Live56;
+    const bool v55 = kind == Orbit::Live55 || kind == Orbit::Cut55 || kind == Orbit::Dense55 || kind == Orbit::Over55;
+    const bool dense = kind == Orbit::Dense54 || kind == Orbit::Dense55 || kind == Orbit::Dense56;
+    const bool cut = kind == Orbit::Cut54 || kind == Orbit::Cut55 || kind == Orbit::Dense54 || over ||
+                     kind == Orbit::Cut56 || kind == Orbit::Dense56;
+    const unsigned pitch = over ? 48 : dense ? 64 : 120;
+    const bool aligned = v55 || v56 || cut || kind == Orbit::Vga54 || kind == Orbit::Live54;
     constexpr unsigned w = 3840, h = 2160;
     const uint16_t gw = live ? 480 : v5 ? 640 : 320, gh = live ? 270 : v5 ? 360 : 180;
     const auto rw = uint16_t(live ? 1984 : w), rh = uint16_t(live ? 1116 : h);
@@ -255,10 +286,16 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false,
     std::vector<aux::SparseBgCell> entries;
     // Same physical slats for both grids. At 6 px/cell the trailing edge
     // aligns exactly. At 12 px/cell both edges have mixed quadrants.
-    const auto foreground = [](unsigned x) { return x%120 >= 21 && x%120 < 54; };
+    const auto foreground = [pitch](unsigned x) {
+        x %= pitch;
+        return pitch == 48 ? x >= 10 && x < 29 : pitch == 64 ? x >= 13 && x < 38 : x >= 21 && x < 54;
+    };
     const unsigned step = w/gw;
-    const unsigned hits = (w/120)*gh*(v5 && !live ? 1u : 2u);
-    const unsigned limit = std::min(hits,v5 ? aux::maxSparse : aux::legacyMaxSparse);
+    const unsigned hits = (w/pitch)*gh*(v5 && !live ? 1u : 2u);
+    const unsigned limit = std::min(hits,!v5 ? aux::legacyMaxSparse : v56 && cut ? 16384u :
+                                         over || ((v55 || v56) && !cut) ? aux::maxSparse : 12288u);
+    // The slats are 0xe0 and the wall is 104 at its brightest.
+    const uint32_t hint = v56 ? 2u << aux::sparseHintShift : 0u;
     unsigned accumulator = 0;
     for (unsigned i = 0; i < cells.size(); ++i) {
         const unsigned x = (i%gw)*step;
@@ -268,7 +305,7 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false,
         accumulator += limit;
         if (accumulator < hits) continue;
         accumulator -= hits;
-        entries.push_back({i,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
+        entries.push_back({i | hint,wall.mx,wall.my,wall.z,uint16_t(!v5 ? (left ? 5 : 10) : left ? 0x7777 : 0xcccc)});
     }
     if (entries.size() != limit) return false;
     std::vector<uint32_t> now(w*h), previous(w*h);
@@ -292,7 +329,10 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false,
     auto mask = std::make_unique<aux::UiMask>();
     std::fill_n(mask->begin()+60*20,60,0xaaaaaaaau);
     (void)input.select({90,1},rw,rh,true,1,nullptr,false);
-    const auto sent = aligned ? wire.publishVga54(rw,rh,gw,gh,90,2,0,cells,entries,0,0,mask.get()) :
+    const uint32_t flags = cut ? aux::FLAG_SPARSE_TRUNCATED : 0u;
+    const auto sent = v55 ? wire.publishVga55(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,cut ? 4097 : 0,mask.get()) :
+                      v56 ? wire.publishVga56(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,cut ? 4097 : 0,mask.get()) :
+                      aligned ? wire.publishVga54(rw,rh,gw,gh,90,2,flags,cells,entries,0,0,mask.get()) :
                       v5 ? wire.publishVga5(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get()) :
                            wire.publishVga4(rw,rh,gw,gh,90,2,0,cells,nullptr,entries,mask.get());
     if (!sent || !input.select({90,2},rw,rh,false,0,nullptr,false).mvValid) return false;
@@ -333,9 +373,9 @@ bool benchmarkAuxOrbit(gfx::D3D12DeviceContext& ctx, bool v5, bool live = false,
         ms[i] = 1000.0*double(ticks[1]-ticks[0])/double(hz);
     }
     std::sort(ms.begin(),ms.end());
-    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu VGA%s render=%ux%u grid=%ux%u "
-                "warmup=30 n=%zu median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),
-                aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),unsigned(gw),unsigned(gh),ms.size(),
-                (ms[59]+ms[60])*0.5,ms[113]);
+    std::printf("aux-orbit: AuxFuse+AuxClean 3840x2160 mv=32 exposed=%u sparse=%zu/%u%s VGA%s render=%ux%u "
+                "grid=%ux%u warmup=30 n=%zu median=%.6f ms p95=%.6f ms\n",exposed,entries.size(),hits,
+                cut ? " truncated" : "",v56 ? "5.6" : v55 ? "5.5" : aligned ? "5.4" : v5 ? "5" : "4",unsigned(rw),unsigned(rh),
+                unsigned(gw),unsigned(gh),ms.size(),(ms[59]+ms[60])*0.5,ms[113]);
     return true;
 }

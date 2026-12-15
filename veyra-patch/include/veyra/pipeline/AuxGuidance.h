@@ -19,7 +19,7 @@ constexpr unsigned legacyMaxPayload = legacyMaxGridW * legacyMaxGridH * 6;
 constexpr unsigned legacyMaxSparse = 4096;
 constexpr unsigned maxGridW = 640, maxGridH = 360, slots = 16;
 constexpr unsigned maxPayload = maxGridW * maxGridH * 6;
-constexpr unsigned maxSparse = 12288;
+constexpr unsigned maxSparse = 32768;
 constexpr unsigned waitSliceUs = 500;
 constexpr uint64_t maxAgeUs = 400'000;
 constexpr uint32_t FLAG_CUT = 0x01u;
@@ -32,6 +32,24 @@ constexpr uint32_t FLAG_SPARSE_TRUNCATED = 0x40u;
 // VGA5.4 wire flag. The receiver consumes it: an Entry never carries this bit.
 constexpr uint32_t FLAG_HAS_FRAME_EXT = 0x80u;
 constexpr unsigned frameExtBytes = 8, maxFrameExtBytes = 64;
+// VGA5.5 adds the floor of a truncated sparse map to that block. Such a map
+// keeps the cells whose two layers move furthest apart: every mixed cell with
+// floor(4 * |near motion - far motion|^2) >= floor, in render pixels, is
+// present. Zero states nothing and 0xffff promises nothing.
+constexpr unsigned frameExt55Bytes = 10;
+constexpr uint16_t sparseFloorUnbounded = 0xffff;
+// VGA5.6 ends the sparse block with two bits for each cell it sends, four
+// cells to a byte from bit 0, and sets bit 7 of the section mask. They state
+// how the exporter's linear colours of the cell's near samples lie against
+// those of its far samples: 0 nothing, 1 every near sample is darker than
+// every far one by half a stop, 2 brighter by as much, 3 neither side lies an
+// eighth of a stop above the other in R, G, B or luma. A SparseBgCell holds
+// them above its index.
+constexpr unsigned sectionSparseHints = 0x80;
+constexpr unsigned sparseHintShift = 30;
+constexpr uint32_t sparseIndexMask = (1u << sparseHintShift) - 1u;
+constexpr unsigned sparseHintBytes(unsigned count) { return (count + 3) / 4; }
+static_assert(maxGridW * maxGridH <= sparseIndexMask);
 
 // Sub-pixel offset of the source frame's render texels: the centre of texel
 // (i, j) samples the unjittered image at (i + 0.5 + x, j + 0.5 + y), in render
@@ -50,7 +68,7 @@ constexpr unsigned lumaFpW = 16, lumaFpH = 9;
 using LumaFingerprint = std::array<uint8_t, lumaFpW * lumaFpH>;
 
 struct SparseBgCell {
-    uint32_t index;
+    uint32_t index; // and a VGA5.6 colour hint in bits 30 and 31
     int16_t x, y;
     uint16_t depth;
     uint16_t mask = 0; // VGA3/4 use the low nibble. VGA5 uses all 16 bits.

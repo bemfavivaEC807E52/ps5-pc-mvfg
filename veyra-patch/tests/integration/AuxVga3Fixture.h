@@ -97,21 +97,46 @@ public:
                             cells,nullptr,sparse,ui,5,&ext);
     }
 
+    // VGA5.5: the ten-byte extension, which also states a truncated map's floor.
+    uint64_t publishVga55(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                          std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
+                          uint16_t sparseFloor, const UiMask* ui = nullptr) {
+        const FrameExt ext{jitterX,jitterY,1,2,sparseFloor};
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
+                            flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
+                            cells,nullptr,sparse,ui,5,&ext);
+    }
+
+    // VGA5.6: the VGA5.5 frame, and the plane of the colour hints that the
+    // cells hold above their indices.
+    uint64_t publishVga56(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
+                          uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
+                          std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
+                          uint16_t sparseFloor, const UiMask* ui = nullptr) {
+        const FrameExt ext{jitterX,jitterY,1,2,sparseFloor};
+        return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
+                            flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
+                            cells,nullptr,sparse,ui,5,&ext,true);
+    }
+
     struct FrameExt {
         int16_t jitterX, jitterY;
         uint8_t source;
+        uint8_t version = 1;
+        uint16_t sparseFloor = 0; // version 2 only
     };
 
 private:
     uint64_t publishFrame(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
                           uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
                           const LumaFingerprint* fp, std::span<const SparseBgCell> sparse, const UiMask* ui,
-                          unsigned version, const FrameExt* ext = nullptr) {
+                          unsigned version, const FrameExt* ext = nullptr, bool hints = false) {
         if (!ready_ || !gridW || !gridH || cells.size() != unsigned(gridW) * gridH) return 0;
         if (fp) flags |= pipeline::aux::FLAG_HAS_LUMA_FP;
         if (!sparse.empty()) flags |= pipeline::aux::FLAG_HAS_SPARSE_BG;
         if (ui) flags |= pipeline::aux::FLAG_HAS_UI_MASK;
-        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags);
+        auto wire = rawPayload(gridW, gridH, cells, fp, sparse, ui, flags, hints);
         if (ext) appendFrameExt(wire, *ext);
         const auto packets = makePackets(wire, renderW, renderH, gridW, gridH, stream, frame, uint8_t(flags), version);
         for (const auto& packet : packets) {
@@ -132,12 +157,15 @@ private:
 public:
     static Bytes rawPayload(uint16_t gridW, uint16_t gridH, std::span<const AuxCell> cells,
                             const LumaFingerprint* fp = nullptr, std::span<const SparseBgCell> sparse = {},
-                            const UiMask* ui = nullptr, uint32_t flags = 0) {
+                            const UiMask* ui = nullptr, uint32_t flags = 0, bool hints = false) {
         const bool v5 = (flags & pipeline::aux::FLAG_SPARSE_MASK16) != 0;
         const bool truncated = (flags & pipeline::aux::FLAG_SPARSE_TRUNCATED) != 0;
+        // Only a frame with hints sends what a cell holds above its index.
+        hints = hints && v5 && !sparse.empty();
         Bytes wire(8);
         putBe(wire, 0, uint16_t(1u | (fp ? 2u : 0u) | (sparse.empty() ? 0u : 4u) | (ui ? 8u : 0u) |
-                                (v5 ? 16u : 0u) | (truncated ? 32u : 0u)));
+                                (v5 ? 16u : 0u) | (truncated ? 32u : 0u) |
+                                (hints ? pipeline::aux::sectionSparseHints : 0u)));
         putBe(wire, 2, uint16_t(sparse.size()));
         if (fp) wire.insert(wire.end(), fp->begin(), fp->end());
         const auto primary = wire.size();
@@ -166,14 +194,17 @@ public:
         if (!sparse.empty()) {
             const auto start = wire.size();
             const auto count = sparse.size();
-            const auto size = count * (v5 ? 11u : 9u);
+            const auto size = count * (v5 ? 11u : 9u) + (hints ? (count + 3) / 4 : 0u);
             wire.resize(start + 8 + size);
             putBe(wire, start, uint32_t(size));
             auto* planes = wire.data() + start + 8;
             uint32_t previous = 0;
             for (size_t i = 0; i < count; ++i) {
                 const auto& c = sparse[i];
-                const auto delta = c.index - previous;
+                const auto index = c.index & pipeline::aux::sparseIndexMask;
+                const auto delta = index - previous;
+                if (hints)
+                    planes[11 * count + i / 4] |= uint8_t((c.index >> pipeline::aux::sparseHintShift) << (2 * (i % 4)));
                 putPlanes(planes, count, i, 0, uint16_t(delta));
                 if (v5) planes[2 * count + i] = uint8_t(delta >> 16);
                 auto* fields = planes + (v5 ? 3u : 2u)*count;
@@ -182,7 +213,7 @@ public:
                 putPlanes(fields, count, i, 2, c.depth);
                 fields[6 * count + i] = uint8_t(c.mask);
                 if (v5) fields[7 * count + i] = uint8_t(c.mask >> 8);
-                previous = c.index;
+                previous = index;
             }
         }
         if (ui) {
@@ -197,16 +228,19 @@ public:
         return wire;
     }
 
-    // The eight-byte VGA5.4 block closes the payload and sets section bit 0x40.
+    // The block closes the payload and sets section bit 0x40: eight bytes in
+    // VGA5.4, ten with the floor in VGA5.5.
     static void appendFrameExt(Bytes& wire, const FrameExt& ext) {
         wire[1] |= 0x40u;
         const auto pos = wire.size();
-        wire.resize(pos + pipeline::aux::frameExtBytes);
+        const auto bytes = ext.version >= 2 ? pipeline::aux::frameExt55Bytes : pipeline::aux::frameExtBytes;
+        wire.resize(pos + bytes);
         putBe(wire, pos, uint16_t(ext.jitterX));
         putBe(wire, pos + 2, uint16_t(ext.jitterY));
         wire[pos + 4] = ext.source;
-        wire[pos + 6] = uint8_t(pipeline::aux::frameExtBytes);
-        wire[pos + 7] = 1;
+        if (ext.version >= 2) putBe(wire, pos + 6, ext.sparseFloor);
+        wire[pos + bytes - 2] = uint8_t(bytes);
+        wire[pos + bytes - 1] = ext.version;
     }
 
     static std::vector<Bytes> makePackets(std::span<const uint8_t> wire, uint16_t renderW,

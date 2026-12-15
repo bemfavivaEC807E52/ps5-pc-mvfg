@@ -34,6 +34,11 @@ $ort = Join-Path $DepsRoot 'ort-dml'
 $cmake = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 $ninja = Join-Path $VsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
 $vcvars = Join-Path $VsRoot 'VC\Auxiliary\Build\vcvars64.bat'
+# Shaders this tree changes on purpose (BorderGuard fast-motion repair). Only these may
+# differ from the official package when staging; every other rebuilt shader must still be
+# byte-identical to it. They belong to the executable built from the same tree.
+$changedShaders = @('BorderGuardEdgeVel.dxil', 'BorderGuardFastFlow.dxil',
+                    'BorderGuardResolve.dxil', 'BorderGuardSplat.dxil')
 
 function Invoke-Checked {
     param([string]$Exe, [string[]]$Arguments)
@@ -100,12 +105,17 @@ function Stage-App {
     $officialShaders = Join-Path $donor 'shaders'
     $dxil = @(Get-ChildItem -LiteralPath $builtShaders -Recurse -Filter '*.dxil' -File)
     if (!$dxil.Count) { throw 'No shaders in the build' }
+    $exempted = [System.Collections.Generic.List[string]]::new()
     foreach ($file in $dxil) {
         $relative = $file.FullName.Substring($builtShaders.Length + 1)
         $official = Join-Path $officialShaders $relative
         if ((Test-Path -LiteralPath $official -PathType Leaf) -and
             (Get-FileHash -LiteralPath $official).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
-            throw "Rebuilt shader differs from official v${version}: $relative"
+            if ($changedShaders -notcontains $relative) {
+                throw "Rebuilt shader differs from official v${version}: $relative"
+            }
+            $exempted.Add($relative)
+            Write-Host "Rebuilt shader differs from official v${version} on purpose (allowlisted): $relative"
         }
     }
 
@@ -128,8 +138,10 @@ function Stage-App {
     $stagedShaders = Join-Path $app 'shaders'
     $reference = @(Get-ChildItem -LiteralPath $officialShaders -Recurse -Filter '*.dxil' -File)
     foreach ($file in $reference) {
-        $target = Join-Path $stagedShaders $file.FullName.Substring($officialShaders.Length + 1)
-        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+        $relative = $file.FullName.Substring($officialShaders.Length + 1)
+        $target = Join-Path $stagedShaders $relative
+        if ($exempted -notcontains $relative -and
+            (Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
             throw "Staged shader differs from the official package: $target"
         }
     }
@@ -165,7 +177,8 @@ function Stage-App {
     $builtPlayerHash = (Get-FileHash -LiteralPath (Join-Path $BuildDir 'veyra_qml_ui.exe')).Hash
     if ($stagedPlayer.sha256 -ne $builtPlayerHash) { throw 'Staged Veyra executable differs from the build' }
     Write-Host "Staged manifest covers $($package.files.Count) files; player SHA-256 $builtPlayerHash"
-    Write-Host "Staged $($dxil.Count) rebuilt shaders; $($reference.Count) official shader hashes match"
+    Write-Host ("Staged $($dxil.Count) rebuilt shaders; $($reference.Count - $exempted.Count) of $($reference.Count) " +
+                "official shader hashes match; exempted: $(if ($exempted.Count) { $exempted -join ', ' } else { 'none' })")
     Write-Host "Veyra executable: $(Join-Path $app 'veyra_qml_ui.exe')"
 }
 

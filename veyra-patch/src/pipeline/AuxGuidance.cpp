@@ -926,7 +926,9 @@ struct alignas(16) AuxDispatchParams {
     // VGA5.4: render-pixel sample offset of the source texels, see TaaJitter.
     // Only the aligned fuse permutation declares it.
     float jitterPx[2]{};
-    uint32_t jitterPad[2]{};
+    // VGA5.5: see splitByExporter. 2.5 render pixels for a complete map.
+    float splitSq = 6.25f;
+    uint32_t alignedPad = 0;
 };
 static_assert(offsetof(AuxDispatchParams,sparseCount) == 40);
 static_assert(offsetof(AuxDispatchParams,uiHistory) == 44);
@@ -935,7 +937,8 @@ static_assert(offsetof(AuxDispatchParams,camScale) == 96);
 static_assert(offsetof(AuxDispatchParams,useCamCandidate) == 104);
 static_assert(offsetof(AuxDispatchParams,uiW) == 112 && offsetof(AuxDispatchParams,hasUiMask) == 124);
 static_assert(offsetof(AuxDispatchParams,sparseMaskMode) == 108);
-static_assert(offsetof(AuxDispatchParams,jitterPx) == 128 && sizeof(AuxDispatchParams) == 144);
+static_assert(offsetof(AuxDispatchParams,jitterPx) == 128 && offsetof(AuxDispatchParams,splitSq) == 136 &&
+              sizeof(AuxDispatchParams) == 144);
 
 struct Input::Impl {
     explicit Impl(const wchar_t* name) : mapName(std::wstring(name)+L".Frames"), lockName(std::wstring(name)+L".Lock") {}
@@ -998,6 +1001,7 @@ struct Input::Impl {
     // VEYRA_AUX_JITTER: 1 uses the stream's TAA jitter, 0 ignores it, -1 negates it.
     int jitterSign = 1;
     TaaJitter jitter[2]{};
+    uint16_t sparseFloor[2]{};
     // These bits belong to the next graph submission for this upload parity.
     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
     bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -1092,8 +1096,9 @@ struct Input::Impl {
         auto* entries = mapped[parity] + sparseEntryOffset;
         const auto roundedCells = (unsigned(meta.gridW) * meta.gridH + 1u) & ~1u;
         std::fill_n(indices, roundedCells, uint16_t{0});
+        // The aligned shader reads a cell's colour hint from above its index.
         for (unsigned i = 0; i < sparse.size(); ++i)
-            indices[sparse[i].index] = uint16_t(i + 1);
+            indices[sparse[i].index & sparseIndexMask] = uint16_t(i + 1);
         std::memcpy(entries, sparse.data(), sparse.size_bytes());
         sparseCounts[parity] = unsigned(sparse.size());
     }
@@ -1112,6 +1117,7 @@ struct Input::Impl {
         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
         sparseCounts[0] = sparseCounts[1] = 0;
         jitter[0] = jitter[1] = {};
+        sparseFloor[0] = sparseFloor[1] = 0;
         meta = e;
         return result;
     }
@@ -1328,7 +1334,10 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
             auto cells = std::span(p.sparseScratch).first(snapshot.sparseCount);
             if (p.udp->copySparse(index,snapshot,cells)) p.stageSparse(parity,cells);
         }
-        if (p.jitterSign) p.jitter[parity] = snapshot.jitter;
+        if (p.jitterSign) {
+            p.jitter[parity] = snapshot.jitter;
+            p.sparseFloor[parity] = snapshot.sparseFloor;
+        }
     };
     if (current || !thumbnail || !thumbnail->valid) {
         if (current && p.sync.previous.valid) {
@@ -1472,6 +1481,16 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
     if (aligned) {
         c.jitterPx[0] = float(jitterSign) * jitter[parity].x;
         c.jitterPx[1] = float(jitterSign) * jitter[parity].y;
+        // A VGA5.5 map that states its floor is still complete for layers
+        // moving further apart: bit 2 replaces the frame-wide fallback. A
+        // dropped cell has 4 * |difference|^2 < floor, and the shader's limit
+        // is 5/3 of that distance, as 2.5 is of the exporter's 1.5.
+        const unsigned floor = sparseFloor[parity];
+        if ((meta.flags & FLAG_SPARSE_TRUNCATED) != 0 && sparseCounts[parity] != 0 && floor != 0 &&
+            floor != sparseFloorUnbounded) {
+            c.sparseMaskMode = 1u | 4u;
+            c.splitSq = std::max(c.splitSq, float(floor) * (25.f / 36.f));
+        }
     }
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() :
                            aligned ? out.fuseAligned.Get() : out.fuse.Get());

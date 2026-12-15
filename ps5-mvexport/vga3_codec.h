@@ -213,6 +213,64 @@ inline void make_fingerprint(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     }
 }
 
+// The CRC-32 of a datagram's header and payload (IEEE 802.3, reflected), eight
+// bytes to a step: a frame of 400 KB is summed before its first datagram leaves.
+struct CrcTables {
+    uint32_t t[8][256];
+};
+constexpr CrcTables make_crc_tables()
+{
+    CrcTables tables{};
+    for (uint32_t i = 0; i < 256; ++i)
+    {
+        uint32_t c = i;
+        for (int bit = 0; bit < 8; ++bit)
+            c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        tables.t[0][i] = c;
+    }
+    for (uint32_t k = 1; k < 8; ++k)
+        for (uint32_t i = 0; i < 256; ++i)
+            tables.t[k][i] = tables.t[0][tables.t[k - 1][i] & 255u] ^ (tables.t[k - 1][i] >> 8);
+    return tables;
+}
+inline constexpr CrcTables crc_tables = make_crc_tables();
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+inline uint32_t crc32(uint32_t crc, const uint8_t* data, size_t size)
+{
+    const auto& t = crc_tables.t;
+    uint32_t c = ~crc;
+    for (; size >= 8; data += 8, size -= 8)
+    {
+        uint32_t lo, hi;
+        memcpy(&lo, data, 4);
+        memcpy(&hi, data + 4, 4);
+        lo ^= c;
+        c = t[7][lo & 255u] ^ t[6][(lo >> 8) & 255u] ^ t[5][(lo >> 16) & 255u] ^ t[4][lo >> 24] ^
+            t[3][hi & 255u] ^ t[2][(hi >> 8) & 255u] ^ t[1][(hi >> 16) & 255u] ^ t[0][hi >> 24];
+    }
+    for (; size; ++data, --size)
+        c = t[0][(c ^ *data) & 255u] ^ (c >> 8);
+    return ~c;
+}
+
+// Whether the closest and the farthest texel of a VGA5 cell lie 8% apart in
+// depth and 1.5 render pixels apart in motion: the exporter's first test for a
+// mixed cell and, until VGA5.7, its only one. From the cell's words, so depth
+// counts in 16-bit steps. For statistics: how many cells VGA5.7 turns away.
+inline bool layer_pair(const Cell& cell)
+{
+    if ((cell.w3 >> 16) != 0xffffu)
+        return true;
+    if (cell.w1 >> 30)
+        return false; // bad or sentinel
+    const int32_t best = int32_t(cell.w1 & 0xffffu), far_depth = int32_t(cell.w3 & 0xffffu);
+    const int32_t dx = int32_t(int16_t(cell.w0)) - int32_t(int16_t(cell.w2));
+    const int32_t dy = int32_t(int16_t(cell.w0 >> 16)) - int32_t(int16_t(cell.w2 >> 16));
+    // 0.0005 of the depth range is 32.77 steps; 1.5 pixels are 24 sixteenths.
+    const int32_t apart = best * 2 > 819 ? best * 2 : 819;
+    return (best - far_depth) * 25 > apart && int64_t(dx) * dx + int64_t(dy) * dy > 576;
+}
+
 // Four times the squared motion difference between a mixed cell's two layers,
 // in render pixels and capped at 16 bits. Without its far layer a cell moves
 // its background by that difference, so a truncated VGA5 map keeps the cells

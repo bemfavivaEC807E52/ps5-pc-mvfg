@@ -1001,6 +1001,224 @@ void benchmark(const char* name, const Cells& cells)
 
 } // namespace
 
+// VGA5.7. mvexport.comp's rule for one VGA5 cell, from the reversed-Z depths
+// and the horizontal motions of the 4x4 texels that a 480x270 grid over
+// 1920x1080 gives every cell. Returns the mask, 0xffff when the cell is not
+// mixed. Until VGA5.7 the closest and the farthest texel decided alone.
+uint32_t cell_mask(const float depth[16], const float motion[16], bool two_layers)
+{
+    float best = -1.0f, far_depth = 2.0f, best_motion = 0.0f, far_motion = 0.0f;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (depth[i] > best)
+        {
+            best = depth[i];
+            best_motion = motion[i];
+        }
+        if (depth[i] < far_depth)
+        {
+            far_depth = depth[i];
+            far_motion = motion[i];
+        }
+    }
+    const float apart = std::max(best * 0.08f, 0.0005f), span = best_motion - far_motion;
+    if (!(best - far_depth > apart && span * span > 2.25f))
+        return 0xffffu;
+    const float midpoint = 0.5f * (best + far_depth);
+    float near_edge = best, far_edge = far_depth;
+    uint32_t mask = 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (depth[i] >= midpoint)
+        {
+            mask |= 1u << i;
+            near_edge = std::min(near_edge, depth[i]);
+        }
+        else
+            far_edge = std::max(far_edge, depth[i]);
+    }
+    return two_layers && near_edge - far_edge <= apart ? 0xffffu : mask;
+}
+
+void test_two_layers()
+{
+    float depth[16], motion[16];
+    const auto both = [&](const char* message, bool before, bool now) {
+        require((cell_mask(depth, motion, false) != 0xffffu) == before, message);
+        require((cell_mask(depth, motion, true) != 0xffffu) == now, message);
+    };
+    // A slope: the rows of the cell lie 5% of its closest depth apart, 15% in all.
+    for (int i = 0; i < 16; ++i)
+    {
+        depth[i] = 0.01f * (1.0f - 0.05f * float(i / 4));
+        motion[i] = 40.0f * depth[i] / 0.01f;
+    }
+    both("a slope was mixed and is not", true, false);
+    // The same slope across the diagonal: seven depths, 2.5% apart.
+    for (int i = 0; i < 16; ++i)
+    {
+        depth[i] = 0.01f * (1.0f - 0.025f * float(i / 4 + i % 4));
+        motion[i] = 40.0f * depth[i] / 0.01f;
+    }
+    both("a diagonal slope was mixed and is not", true, false);
+    // Growth at sixteen depths over a third of the closest.
+    for (int i = 0; i < 16; ++i)
+    {
+        depth[i] = 0.02f * (1.0f - 0.022f * float((i * 7) % 16));
+        motion[i] = 30.0f * depth[i] / 0.02f;
+    }
+    both("growth at many depths was mixed and is not", true, false);
+    // A limb before a wall: each a little uneven, a wide gap between them.
+    for (int i = 0; i < 16; ++i)
+    {
+        const bool limb = i % 4 < 2;
+        depth[i] = limb ? 0.028f * (1.0f - 0.004f * float(i / 4)) : 0.004f * (1.0f + 0.03f * float(i / 4));
+        motion[i] = limb ? 0.0f : 150.0f;
+    }
+    both("a limb before a wall stays mixed", true, true);
+    require(cell_mask(depth, motion, true) == 0x3333u && cell_mask(depth, motion, false) == 0x3333u,
+            "the limb's mask is unchanged");
+    // Two flat layers 9% apart, and a pole one texel wide before the sky.
+    for (int i = 0; i < 16; ++i)
+    {
+        depth[i] = i < 8 ? 0.0200f : 0.0182f;
+        motion[i] = i < 8 ? 10.0f : 14.0f;
+    }
+    both("two flat layers 9% apart stay mixed", true, true);
+    for (int i = 0; i < 16; ++i)
+    {
+        depth[i] = i % 4 == 1 ? 0.005f : 0.0f;
+        motion[i] = i % 4 == 1 ? 120.0f : 181.0f;
+    }
+    both("a thin pole before the sky stays mixed", true, true);
+    require(cell_mask(depth, motion, true) == 0x2222u, "the pole's mask");
+
+    // An orbit at 181 render pixels a frame that skims a surface: the camera,
+    // pitched 8 degrees down, turns about a subject 4 m ahead and passes 0.35 m
+    // over a wall top or a roof that runs on to the horizon. A point at depth z
+    // moves 181 * (1 - 4 / z). The subject is a post 116 texels wide. Near plane
+    // 0.1 m, 50 degrees of vertical view. With the surface 1.2 m down no cell of
+    // it was ever mixed: its rows lie under 0.0005 apart in depth.
+    constexpr int h = 1080, gw = 480, gh = 270; // 1920 texels wide
+    constexpr double height = 0.35, pitch = 8.0 * 3.14159265358979 / 180.0, pivot = 4.0, speed = 181.0;
+    const double focal = 0.5 * h / std::tan(25.0 * 3.14159265358979 / 180.0);
+    const auto texel = [&](int x, int y, float& d, float& mv) {
+        if (x >= 902 && x < 1018 && y >= 302 && y < 478)
+        {
+            d = float(0.1 / pivot);
+            mv = 0.0f;
+            return true;
+        }
+        const double up = -(y + 0.5 - 0.5 * h) / focal;
+        const double down = -(up * std::cos(pitch) - std::sin(pitch));
+        if (down <= 1e-9)
+        {
+            d = 0.0f;
+            mv = float(speed);
+            return false;
+        }
+        const double z = height / down;
+        d = float(0.1 / z);
+        mv = float(speed * (1.0 - pivot / z));
+        return false;
+    };
+    uint32_t before = 0, now = 0, rims = 0, rims_now = 0, foot = 0, horizon = 0;
+    for (int gy = 0; gy < gh; ++gy)
+    {
+        for (int gx = 0; gx < gw; ++gx)
+        {
+            int subject = 0;
+            float lowest = 1.0f;
+            for (int i = 0; i < 16; ++i)
+            {
+                subject += texel(gx * 4 + i % 4, gy * 4 + i / 4, depth[i], motion[i]);
+                lowest = std::min(lowest, depth[i]);
+            }
+            const uint32_t old_mask = cell_mask(depth, motion, false), mask = cell_mask(depth, motion, true);
+            const bool rim = subject != 0 && subject != 16;
+            before += old_mask != 0xffffu;
+            now += mask != 0xffffu;
+            rims += rim && old_mask != 0xffffu;
+            rims_now += rim && mask == old_mask && mask != 0xffffu;
+            // At the post's foot the surface runs up to the post's own depth:
+            // one run of depths, not two layers.
+            foot += rim && old_mask != 0xffffu && mask == 0xffffu && gy >= 478 / 4 - 2;
+            // What stays mixed off the subject: ground against the sky.
+            horizon += !rim && mask != 0xffffu && lowest == 0.0f;
+        }
+    }
+    std::printf("VGA5.7 two layers: orbit that skims a surface mixed before=%u now=%u subjectRim=%u kept=%u foot=%u "
+                "horizon=%u\n", before, now, rims, rims_now, foot, horizon);
+    require(rims > 100 && foot <= 2 && rims_now + foot == rims, "every rim cell above the subject's foot keeps its mask");
+    require(before > 10 * now && now == rims_now + horizon, "the surface floods no longer");
+}
+
+void test_layer_pair()
+{
+    // Closest layer at depth 6554 moving (40, 0) pixels; farthest at 5900 moving (43, 0).
+    vga3::Cell cell{uint32_t(40 * 16), 6554u | (1000u << 16), uint32_t(43 * 16), 5900u | (0xffffu << 16)};
+    require(vga3::layer_pair(cell), "8% apart and 3 pixels apart is a pair");
+    cell.w3 = 6100u | (0xffffu << 16);
+    require(!vga3::layer_pair(cell), "7% apart in depth is not");
+    cell.w3 = 5900u | (0xffffu << 16);
+    cell.w2 = uint32_t(41 * 16);
+    require(!vga3::layer_pair(cell), "1 pixel apart in motion is not");
+    cell.w2 = uint32_t(40 * 16) | (uint32_t(uint16_t(-2 * 16)) << 16);
+    require(vga3::layer_pair(cell), "2 pixels apart down the screen is");
+    cell.w1 |= 0x40000000u;
+    require(!vga3::layer_pair(cell), "a sentinel cell is not");
+    cell.w1 = 20u | (1000u << 16);
+    cell.w3 = 0u | (0xffffu << 16);
+    require(!vga3::layer_pair(cell), "20 steps of depth before the sky are under 0.0005");
+    cell.w1 = 40u | (1000u << 16);
+    require(vga3::layer_pair(cell), "40 steps are over it");
+    cell.w1 = 6554u | (1u << 30);
+    cell.w2 = cell.w0;
+    cell.w3 = 6554u | (0x3333u << 16);
+    require(vga3::layer_pair(cell), "a mixed cell is a pair whatever its hint");
+}
+
+void test_crc()
+{
+    // Bit by bit, as IEEE 802.3 defines it.
+    const auto reference = [](uint32_t crc, const uint8_t* data, size_t size) {
+        uint32_t c = ~crc;
+        for (size_t i = 0; i < size; ++i)
+        {
+            c ^= data[i];
+            for (int bit = 0; bit < 8; ++bit)
+                c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        }
+        return ~c;
+    };
+    const uint8_t check[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    require(vga3::crc32(0, check, 9) == 0xcbf43926u, "the CRC-32 check value");
+    Bytes data(451 * 1024 + 13);
+    uint32_t state = 0x2545f491u;
+    for (auto& byte : data)
+    {
+        state = state * 1664525u + 1013904223u;
+        byte = uint8_t(state >> 24);
+    }
+    for (size_t offset = 0; offset < 9; ++offset)
+        for (size_t size = 0; size < 300; ++size)
+            require(vga3::crc32(0, data.data() + offset, size) == reference(0, data.data() + offset, size),
+                    "every length at every alignment");
+    const uint32_t whole = vga3::crc32(0, data.data(), data.size());
+    require(whole == reference(0, data.data(), data.size()), "a 451 KB frame");
+    // The header first, the payload after it, as the sender sums them.
+    require(vga3::crc32(vga3::crc32(0, data.data(), 52), data.data() + 52, data.size() - 52) == whole,
+            "a sum continues");
+    constexpr int rounds = 200;
+    const auto start = std::chrono::steady_clock::now();
+    uint32_t sink = 0;
+    for (int round = 0; round < rounds; ++round)
+        sink += vga3::crc32(uint32_t(round), data.data(), data.size());
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("CRC-32 eight bytes a step: %zu bytes in %.0f us on this host (%.0f MB/s) sum=%08x\n", data.size(),
+                1e6 * seconds / rounds, double(data.size()) * rounds / seconds / 1e6, sink);
+}
+
 int main(int argc, char** argv)
 {
     try
@@ -1033,6 +1251,9 @@ int main(int argc, char** argv)
         test_vga55_bound(true);
         test_hints(argc > 1 ? &directory : nullptr);
         test_pacing();
+        test_crc();
+        test_layer_pair();
+        test_two_layers();
         test_frame_ext(0, false);
         test_frame_ext(64, false);
         test_frame_ext(64, true);

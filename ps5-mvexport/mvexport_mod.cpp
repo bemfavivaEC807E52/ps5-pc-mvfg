@@ -562,25 +562,6 @@ static bool write_setflip_got(uint64_t val)
 }
 
 /* ---------------- CRC32 + VGA1..VGA5 UDP streaming ---------------- */
-static uint32_t g_crc_tbl[256];
-static void init_crc32(void)
-{
-    for (uint32_t i = 0; i < 256; i++)
-    {
-        uint32_t c = i;
-        for (int b = 0; b < 8; b++)
-            c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-        g_crc_tbl[i] = c;
-    }
-}
-static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n)
-{
-    uint32_t c = ~crc;
-    for (size_t i = 0; i < n; i++)
-        c = g_crc_tbl[(c ^ p[i]) & 0xffu] ^ (c >> 8);
-    return ~c;
-}
-
 static inline void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 static inline void put_be32(uint8_t *p, uint32_t v)
 {
@@ -989,8 +970,8 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
     put_be32(hdr + 40, near_bits);
     put_be32(hdr + 44, fov_bits);
     put_be32(hdr + 48, (uint32_t)payload_len);
-    uint32_t crc = crc32_update(0, hdr, 52);
-    crc = crc32_update(crc, payload, payload_len);
+    uint32_t crc = vga3::crc32(0, hdr, 52);
+    crc = vga3::crc32(crc, payload, payload_len);
     put_be32(hdr + 52, crc);
 
     const size_t chunk = vga5 ? UDP_CHUNK_V5 : UDP_CHUNK_LEGACY;
@@ -1362,6 +1343,11 @@ static void *send_worker(void *)
         // its colour hint in those two bits.
         const bool v5_cells = s.gw > vga3::legacy_width || s.gh > vga3::legacy_height;
         uint32_t hints[4] = {};
+        // In the frame that is reported: the cells whose closest and farthest
+        // texel pass the first test for a mixed cell, and the mixed cells whose
+        // far layer is the sky.
+        const bool reported = (frames_done + 1u) % 120u == 0u;
+        uint32_t pairs = 0, sky_backed = 0;
         for (uint32_t i = 0; i < cell_count; i++)
         {
             const uint32_t w0 = cells[i].w0;
@@ -1373,7 +1359,12 @@ static void *send_worker(void *)
             const uint16_t hi = (uint16_t)((w1 >> 16) & (mixed ? 0x3fffu : 0xffffu));
             const uint32_t l14 = (uint32_t)(hi & 0x3fffu);
             if (mixed)
+            {
                 hints[w1 >> vga3::sparse_hint_shift]++;
+                sky_backed += (cells[i].w3 & 0xffffu) == 0u;
+            }
+            if (reported && v5_cells && vga3::layer_pair(cells[i]))
+                pairs++;
             if (hi & 0x8000u)
                 bad++;
             if (hi & 0x4000u)
@@ -1489,7 +1480,7 @@ static void *send_worker(void *)
                  "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus "
                  "far=%.1f jit=%s n=%u x=[%.4f..%.4f] y=[%.4f..%.4f] last=(%.4f,%.4f) jit_bad=%llu/%llu "
                  "sparse_raw_max=%u sparse_floor_max=%u wire_max=%uB enc_max=%uus send_max=%uus "
-                 "hints=%u/%u/%u/%u\n",
+                 "hints=%u/%u/%u/%u pairs=%u sky=%u\n",
                  game_fps, export_fps, s.rw, s.rh, s.gw, s.gh, (unsigned long long)frames_done, (unsigned long long)corrupt_frames,
                  bad, sent, valid, (double)max_q4 / 16.0, (double)min_d16 / 65535.0, (double)max_d16 / 65535.0,
                  (double)min_l14 / 16383.0, (double)max_l14 / 16383.0,
@@ -1516,7 +1507,7 @@ static void *send_worker(void *)
                  (unsigned long long)__atomic_load_n(&g_jit_f8_bad, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_jit_p_bad, __ATOMIC_RELAXED),
                  g_sparse_raw_max, g_sparse_floor_max, g_udp_wire_max, g_udp_enc_us_max, g_udp_send_us_max,
-                 hints[0], hints[1], hints[2], hints[3]);
+                 hints[0], hints[1], hints[2], hints[3], pairs, sky_backed);
             g_sparse_raw_max = g_sparse_floor_max = 0;
             g_udp_wire_max = g_udp_enc_us_max = g_udp_send_us_max = 0;
             jit_n = jit_kind = 0;
@@ -1772,7 +1763,6 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 
     _init_env(nullptr);
     _init();
-    init_crc32();
 
     /* Provide 32 MiB shader-compiler arena from direct memory (exact pattern of lsfg_test.cpp) */
     void *arena = malloc(32u * 1024u * 1024u);

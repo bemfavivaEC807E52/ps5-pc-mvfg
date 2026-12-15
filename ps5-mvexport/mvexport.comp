@@ -12,6 +12,10 @@
 //   w2: farthest valid mvx_q4 and mvy_q4 packed like w0
 //   w3: low 16 = farthest depth_u16. Legacy uses bits 16..19 for the quadrant
 //       mask and bit 31 for presence. VGA5 uses a 4x4 mask (0xffff = absent).
+// A VGA5 cell is mixed when it holds two layers: its closest and its farthest
+// texel lie 8% apart in depth and 1.5 pixels apart in motion, and (VGA5.7) the
+// mask's near samples and its far samples leave that much depth empty between
+// them. w2 and the far depth are written either way.
 // A VGA5 cell with a mask is neither bad nor sentinel. Its two flag bits in w1
 // hold the VGA5.6 colour hint instead: how the linear colours of the mask's
 // near samples lie against those of its far samples.
@@ -154,6 +158,8 @@ void main()
         {
             mask16 = 0u;
             const float midpoint = 0.5 * (best_d + far_d);
+            // The depths on each side of the midpoint that lie closest to it.
+            float near_edge = best_d, far_edge = far_d;
             // R, G, B and luma: the lowest and the highest on each side of the mask.
             vec4 near_lo = vec4(3.0e38), near_hi = vec4(0.0);
             vec4 far_lo = vec4(3.0e38), far_hi = vec4(0.0);
@@ -171,6 +177,10 @@ void main()
                     const bool fg = !valid || qd >= midpoint;
                     if (fg)
                         mask16 |= 1u << (by * 4u + bx);
+                    if (!fg)
+                        far_edge = max(far_edge, qd);
+                    else if (valid)
+                        near_edge = min(near_edge, qd);
                     const vec3 raw = texelFetch(colour_tex, ivec2(px, py), 0).rgb;
                     colour_ok = colour_ok && !any(isnan(raw)) && !any(isinf(raw));
                     const vec3 rgb = max(raw, vec3(0.0));
@@ -187,6 +197,13 @@ void main()
                     }
                 }
             }
+            // Two layers leave the depths between them empty. A surface that
+            // runs through the cell fills them: a slope, a curved beam, a lawn,
+            // growth at many depths. Its closest and its farthest texel lie as
+            // far apart as two layers do, but nothing separates its samples at
+            // the midpoint, and a mask would cut it in two. It is not mixed.
+            if (near_edge - far_edge <= max(best_d * 0.08, 0.0005))
+                mask16 = 0xffffu;
             // Ratios of scene-linear values survive exposure, and their order
             // survives a tone curve. The offset keeps the noise of deep shadow
             // from counting as contrast.

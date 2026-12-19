@@ -57,6 +57,7 @@ constexpr size_t max_vga54_payload = max_vga5_payload + frame_ext_bytes;
 // VGA5.5 adds the floor of a truncated sparse map to that block.
 constexpr size_t frame_ext55_bytes = 10;
 constexpr uint8_t frame_ext55_version = 2;
+constexpr uint8_t frame_ext_flag_sky_only_trunc = 0x01;
 constexpr size_t max_vga55_payload = max_vga5_payload +
     (v55_sparse_limit - v5_sparse_limit) * v5_sparse_cell_bytes + frame_ext55_bytes;
 static_assert(max_vga55_payload == 1872730);
@@ -97,6 +98,7 @@ struct Payload {
     // at least sparse_floor. Zero when complete, 0xffff when it holds no such set.
     uint16_t sparse_floor;
     uint32_t sparse_hits; // mixed cells before the limit
+    uint8_t ext_flags = 0;
 };
 
 inline void store_be16(uint8_t* out, uint16_t value)
@@ -283,9 +285,15 @@ inline uint32_t sparse_rank(const Cell& cell)
     return rank < 0xffffu ? uint32_t(rank) : 0xffffu;
 }
 
+inline bool is_sky_backed(const Cell& cell)
+{
+    return (cell.w3 & 0xffffu) == 0;
+}
+
 template<bool Mask16>
 inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
-                             size_t capacity, Workspace& workspace, uint32_t sparse_limit, bool hints = false)
+                             size_t capacity, Workspace& workspace, uint32_t sparse_limit, bool hints = false,
+                             bool prioritize_non_sky = false)
 {
     constexpr size_t primary_offset = 8 + fingerprint_bytes;
     constexpr uint32_t sparse_bytes_per_cell = Mask16 ? v5_sparse_cell_bytes : 9u;
@@ -303,30 +311,45 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
         return Mask16 ? (cell.w3 >> 16) != 0xffffu : (cell.w3 & cell_has_sparse_bg) != 0;
     };
     uint32_t hits = 0;
+    uint32_t non_sky_hits = 0;
     for (uint32_t i = 0; i < gw * gh; ++i)
-        hits += eligible(cells[i]);
+    {
+        const bool mixed = eligible(cells[i]);
+        hits += mixed;
+        if (prioritize_non_sky)
+            non_sky_hits += mixed && !is_sky_backed(cells[i]);
+    }
     const uint32_t count = hits < sparse_limit ? hits : sparse_limit;
     // Every rank at or above floor is sent, and tie_keep of the tie_total
     // cells one below it. Legacy maps and complete maps are all one tie.
     uint32_t floor = 1, tie_keep = count, tie_total = hits;
     const bool ranked = Mask16 && hits > sparse_limit;
-    if (ranked)
+    // Reserving every non-sky entry leaves the same floor guarantee for
+    // both classes. If they alone overflow, rank the whole map as before.
+    const bool sky_only = prioritize_non_sky && ranked && non_sky_hits <= sparse_limit;
+    const uint32_t budget = sky_only ? sparse_limit - non_sky_hits : sparse_limit;
+    const auto competes = [&](const Cell& cell) {
+        return eligible(cell) && (!sky_only || is_sky_backed(cell));
+    };
+    if (ranked && !budget)
+        floor = 0x10000u; // no rank promised, including saturated 0xffff
+    else if (ranked)
     {
-        // Radix select the sparse_limit highest ranks, high byte first.
+        // Radix select the budget highest ranks, high byte first.
         uint32_t coarse[256] = {}, fine[256] = {};
         for (uint32_t i = 0; i < gw * gh; ++i)
-            if (eligible(cells[i]))
+            if (competes(cells[i]))
                 ++coarse[sparse_rank(cells[i]) >> 8];
         uint32_t above = 0, high = 255, low = 255;
-        while (above + coarse[high] <= sparse_limit)
+        while (above + coarse[high] <= budget)
             above += coarse[high--];
         for (uint32_t i = 0; i < gw * gh; ++i)
-            if (eligible(cells[i]) && (sparse_rank(cells[i]) >> 8) == high)
+            if (competes(cells[i]) && (sparse_rank(cells[i]) >> 8) == high)
                 ++fine[sparse_rank(cells[i]) & 255u];
-        while (above + fine[low] <= sparse_limit)
+        while (above + fine[low] <= budget)
             above += fine[low--];
         floor = ((high << 8) | low) + 1;
-        tie_keep = sparse_limit - above;
+        tie_keep = budget - above;
         tie_total = fine[low];
     }
     size_t position = primary_offset + primary_bytes;
@@ -343,10 +366,13 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
             const Cell& cell = cells[i];
             if (!eligible(cell))
                 continue;
-            const uint32_t rank = ranked ? sparse_rank(cell) : 0;
-            if (rank + 1 < floor)
+            const bool reserved = sky_only && !is_sky_backed(cell);
+            if (!reserved && ranked && !budget)
                 continue;
-            if (rank + 1 == floor)
+            const uint32_t rank = ranked && !reserved ? sparse_rank(cell) : 0;
+            if (!reserved && rank + 1 < floor)
+                continue;
+            if (!reserved && rank + 1 == floor)
             {
                 // Select an evenly distributed subset while retaining wire order.
                 accumulator += tie_keep;
@@ -390,7 +416,8 @@ inline Payload encode_layers(const Cell* cells, uint32_t gw, uint32_t gh, uint8_
     store_be16(output + 2, uint16_t(count));
     store_be32(output + 4, uint32_t(primary_bytes));
     make_fingerprint(cells, gw, gh, output + 8);
-    return {position, flags, uint16_t(!ranked ? 0u : floor < 0xffffu ? floor : 0xffffu), hits};
+    return {position, flags, uint16_t(!ranked ? 0u : floor < 0xffffu ? floor : 0xffffu), hits,
+            uint8_t(sky_only ? frame_ext_flag_sky_only_trunc : 0)};
 }
 
 // VGA4 and VGA5 use the same optional, little-endian packed UI words.
@@ -430,9 +457,11 @@ inline Payload encode_vga4_payload(const Cell* cells, uint32_t gw, uint32_t gh, 
 
 inline Payload encode_vga5_payload(const Cell* cells, uint32_t gw, uint32_t gh, uint8_t* output,
                                    size_t capacity, Workspace& workspace, const uint32_t* ui_words,
-                                   uint32_t sparse_limit = v5_sparse_limit, bool hints = false)
+                                   uint32_t sparse_limit = v5_sparse_limit, bool hints = false,
+                                   bool prioritize_non_sky = false)
 {
-    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace, sparse_limit, hints);
+    const auto prefix = encode_layers<true>(cells, gw, gh, output, capacity, workspace, sparse_limit, hints,
+                                            prioritize_non_sky);
     return append_ui(prefix, output, capacity, ui_words);
 }
 
@@ -460,7 +489,7 @@ inline Payload append_frame_ext(Payload payload, uint8_t* output, size_t capacit
     store_be16(block, uint16_t(ext.jitter_x_q14));
     store_be16(block + 2, uint16_t(ext.jitter_y_q14));
     block[4] = ext.upscaler;
-    block[5] = 0;
+    block[5] = with_floor ? payload.ext_flags : 0;
     if (with_floor)
         store_be16(block + 6, payload.sparse_floor);
     block[bytes - 2] = uint8_t(bytes);

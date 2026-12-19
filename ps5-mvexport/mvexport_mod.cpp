@@ -587,7 +587,10 @@ static UdpMode g_udp_mode = UDP_OFF;
 // "vga56" is "vga55" with the colour hints of the mixed cells it sends.
 static uint8_t g_udp_ext_version = 0;
 static bool g_udp_hints = false;
-static uint64_t g_sparse_trunc = 0;
+// Older PC builds reject any nonzero FrameExt byte 5. Only peers
+// configured as vga58 use non-sky priority and receive the new bit.
+static bool g_udp_sky_flag = false;
+static uint64_t g_sparse_trunc = 0, g_sky_trunc = 0;
 // Since the last stats line: the most mixed cells in one frame before the
 // limit, the highest floor of a truncated map, and the largest frame on the
 // wire with the longest time to encode and to send one.
@@ -612,7 +615,8 @@ static UdpMode poll_udp_cfg(void)
     if (got < 2 || !parse_ipv4(ip, &net_ip) || port == 0 || port > 65535)
         return UDP_OFF;
     UdpMode m = UDP_VGA2;
-    g_udp_hints = got >= 3 && strcmp(mode_str, "vga56") == 0;
+    g_udp_sky_flag = got >= 3 && strcmp(mode_str, "vga58") == 0;
+    g_udp_hints = g_udp_sky_flag || (got >= 3 && strcmp(mode_str, "vga56") == 0);
     g_udp_ext_version = got < 3 ? 0 : (g_udp_hints || strcmp(mode_str, "vga55") == 0) ? vga3::frame_ext55_version :
                         strcmp(mode_str, "vga54") == 0 ? vga3::frame_ext_version : 0;
     if (got >= 3)
@@ -649,8 +653,8 @@ static UdpMode poll_udp_cfg(void)
         }
         int sndbuf = 1024 * 1024;
         (void)setsockopt(g_udp_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        flog(EXP_LOG, "udp: socket fd=%d ready -> %s:%u mode=%d disp=%ux%u\n",
-             g_udp_fd, ip, port, (int)m, g_disp_w, g_disp_h);
+        flog(EXP_LOG, "udp: socket fd=%d ready -> %s:%u mode=%d vga58=%u disp=%ux%u\n",
+             g_udp_fd, ip, port, (int)m, (unsigned)g_udp_sky_flag, g_disp_w, g_disp_h);
     }
     memset(&g_udp_dst, 0, sizeof(g_udp_dst));
     g_udp_dst.sin_len = sizeof(g_udp_dst);
@@ -855,8 +859,9 @@ static void send_udp_frame(const inline_slot &s, const vga3::Cell *cells, const 
             encoded = vga3::encode_vga5_payload(cells, gw, gh, g_comp_payload,
                                                  sizeof(g_comp_payload) - vga3::frame_ext55_bytes, g_codec_workspace,
                                                  ui_words, vga55 ? vga3::v56_sparse_limit : vga3::v5_sparse_limit,
-                                                 g_udp_hints);
+                                                 g_udp_hints, g_udp_sky_flag);
             g_sparse_trunc += (encoded.flags & vga3::has_sparse_truncated) != 0;
+            g_sky_trunc += (encoded.ext_flags & vga3::frame_ext_flag_sky_only_trunc) != 0;
             if (encoded.sparse_hits > g_sparse_raw_max)
                 g_sparse_raw_max = encoded.sparse_hits;
             if (encoded.sparse_floor > g_sparse_floor_max)
@@ -1476,7 +1481,7 @@ static void *send_worker(void *)
                  "buckets=%llu/%llu/%llu run_max=%u cuts=%llu) "
                  "inline=%llu/%llu idle_flips=%llu inline_bad=%llu slot_busy=%llu q_drops=%llu marker_to=%llu "
                  "desc_revision=%llu desc_miss=%llu build_fail=%llu max_inline_words=%u ui_pass=%llu "
-                 "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u sparse_trunc=%llu "
+                 "ui_sup=%llu ui_disarms=%llu ui_strong_pct=%u sparse=%u sparse_trunc=%llu sky_trunc=%llu "
                  "udp_ok=%llu udp_err=%llu(errno=%d) udp_retries=%llu avg_wire=%.0fB enc=%.0fus send=%.0fus "
                  "far=%.1f jit=%s n=%u x=[%.4f..%.4f] y=[%.4f..%.4f] last=(%.4f,%.4f) jit_bad=%llu/%llu "
                  "sparse_raw_max=%u sparse_floor_max=%u wire_max=%uB enc_max=%uus send_max=%uus "
@@ -1499,6 +1504,7 @@ static void *send_worker(void *)
                  max_inline_words, (unsigned long long)ui_pass,
                  (unsigned long long)g_ui_suppressed, (unsigned long long)g_ui_disarms,
                  ui.last_strong_pct, g_sparse_hits, (unsigned long long)g_sparse_trunc,
+                 (unsigned long long)g_sky_trunc,
                  (unsigned long long)g_udp_ok, (unsigned long long)g_udp_err, g_udp_last_errno,
                  (unsigned long long)g_udp_retries, avg_wire, avg_enc, avg_snd,
                  (double)far_m, jit_kind == 2u ? "P" : (jit_kind == 1u ? "F" : "-"), jit_n,

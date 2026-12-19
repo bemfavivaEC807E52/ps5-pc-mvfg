@@ -535,6 +535,117 @@ void test_vga5(uint32_t gw, uint32_t gh, uint32_t hits, bool ui, const std::file
                 truncated, floor, max_delta, seen_bits, ui, payload.bytes);
 }
 
+// Independent reference: remove the reserved entries from the contest,
+// sort only sky, then merge the survivors in wire order.
+std::vector<uint32_t> reference_sky_budget(Cells cells, uint32_t budget, uint32_t& floor)
+{
+    std::vector<uint32_t> kept;
+    for (uint32_t i = 0; i < cells.size(); ++i)
+        if ((cells[i].w3 >> 16) != 0xffffu && uint16_t(cells[i].w3))
+        {
+            kept.push_back(i);
+            cells[i].w3 |= 0xffff0000u;
+        }
+    if (!budget)
+        floor = 0xffffu;
+    else
+    {
+        const auto sky = reference_sparse(cells, budget, floor);
+        kept.insert(kept.end(), sky.begin(), sky.end());
+        std::sort(kept.begin(), kept.end());
+    }
+    return kept;
+}
+
+void test_sky_budget(const std::filesystem::path* directory)
+{
+    constexpr uint32_t gw = 480, gh = 270, limit = vga3::v56_sparse_limit;
+    static_assert(limit == 16384 && vga3::frame_ext55_bytes == 10 && vga3::frame_ext55_version == 2);
+    Bytes wire(vga3::max_vga56_payload), baseline(wire.size());
+    for (const auto [solid, sky] : {std::pair{4000u, 12000u}, {4096u, 12288u}, {4096u, 20000u},
+                                   {0u, 22000u}, {limit - 1, 5000u}, {limit, 5000u}, {limit + 1, 5000u}})
+    {
+        Cells cells(gw * gh, vga3::Cell{0, 0x400u, 0, 0xffff0000u});
+        const uint32_t hits = solid + sky, count = std::min(limit, hits);
+        for (uint32_t i = 0; i < hits; ++i)
+        {
+            // Interleave low-rank solid cells with higher, often tied sky ranks.
+            const uint32_t idx = (i * 37) % (gw * gh);
+            cells[idx] = {i < solid ? 32u : 48u + (i % 31) * 16u, 0x400u | ((i % 4) << 30), 0,
+                          0x0f0f0000u | uint32_t(i < solid)};
+        }
+        const bool cut = hits > limit, sky_only = cut && solid <= limit;
+        uint32_t floor = 0;
+        const auto ranked = reference_sparse(cells, limit, floor);
+        auto legacy = vga3::encode_vga5_payload(cells.data(), gw, gh, baseline.data(), baseline.size(), scratch,
+                                                nullptr, limit, true);
+        legacy = vga3::append_frame_ext(legacy, baseline.data(), baseline.size(), {0,0,2,2});
+        require(legacy.bytes && !legacy.ext_flags && !baseline[legacy.bytes-5] && legacy.sparse_floor == floor,
+                "vga56 keeps the unified floor and reserved byte");
+        if (cut)
+        {
+            // Reconstruct the VGA5.7 bytes without invoking ranked encoding:
+            // keep only the independently sorted winners, then state truncation.
+            Cells selected = cells;
+            for (auto& c : selected) c.w3 |= 0xffff0000u;
+            for (auto i : ranked) selected[i].w3 = cells[i].w3;
+            auto old = vga3::encode_vga5_payload(selected.data(), gw, gh, wire.data(), wire.size(), scratch,
+                                                 nullptr, limit, true);
+            old.flags |= vga3::has_sparse_truncated;
+            old.sparse_floor = uint16_t(floor);
+            wire[1] |= 0x20u;
+            old = vga3::append_frame_ext(old, wire.data(), wire.size(), {0,0,2,2});
+            require(old.bytes == legacy.bytes && old.flags == legacy.flags &&
+                    !std::memcmp(wire.data(), baseline.data(), legacy.bytes), "vga56 truncated VGA5.7 byte identity");
+        }
+        auto payload = vga3::encode_vga5_payload(cells.data(), gw, gh, wire.data(), wire.size(), scratch,
+                                                 nullptr, limit, true, true);
+        const auto expected = sky_only ? reference_sky_budget(cells, limit - solid, floor) : ranked;
+        require(payload.bytes && payload.sparse_hits == hits && get_be16(wire.data() + 2) == count &&
+                bool(payload.flags & vga3::has_sparse_truncated) == cut && payload.sparse_floor == floor &&
+                payload.ext_flags == (sky_only ? vga3::frame_ext_flag_sky_only_trunc : 0), "VGA5.8 budget and flag");
+        const auto* pos = wire.data() + 8 + vga3::fingerprint_bytes + get_be32(wire.data() + 4);
+        const auto planes = read_block(pos, wire.data() + payload.bytes, count * 11 + vga3::sparse_hint_bytes(count));
+        uint32_t index = 0, retained = 0;
+        std::vector<bool> sent(cells.size());
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            index += planes[i] | (uint32_t(planes[count+i]) << 8) | (uint32_t(planes[2*count+i]) << 16);
+            require(index == expected.at(i), "VGA5.8 ranked subset, ties and wire order");
+            sent[index] = true;
+            retained += !vga3::is_sky_backed(cells[index]);
+            require(((planes[11*count+i/4] >> (2*(i%4))) & 3u) == (cells[index].w1 >> 30),
+                    "VGA5.8 hint follows its selected cell");
+        }
+        require(!sky_only || retained == solid, "VGA5.8 retained all non-sky cells");
+        for (uint32_t i = 0; i < cells.size(); ++i)
+            if ((cells[i].w3 >> 16) != 0xffff && reference_rank(cells[i]) >= floor)
+                require(sent[i], "VGA5.8 universal floor");
+        const size_t offset = payload.bytes;
+        const auto v1 = vga3::append_frame_ext(payload, wire.data(), wire.size(), {0,0,1,1});
+        require(v1.bytes == offset + 8 && wire[offset+5] == 0, "VGA5.4 reserved byte stays zero");
+        payload = vga3::append_frame_ext(payload, wire.data(), wire.size(), {0,0,2,2});
+        require(payload.bytes == offset + 10 && wire[offset+5] == payload.ext_flags &&
+                get_be16(wire.data()+offset+6) == floor && wire[offset+8] == 10 && wire[offset+9] == 2,
+                "VGA5.8 FrameExt version 2");
+        if (!sky_only)
+            require(legacy.bytes == payload.bytes && !std::memcmp(wire.data(), baseline.data(), payload.bytes),
+                    "VGA5.8 complete or combined map matches vga56 byte for byte");
+        if (solid == 4096 && sky == 20000)
+        {
+            require(legacy.sparse_floor != payload.sparse_floor && retained == solid && payload.ext_flags == 1,
+                    "only vga58 reserves the low-ranked foreground and signals sky-only truncation");
+            if (directory)
+            {
+                write_bytes(*directory / "vga56-canopy.bin", baseline.data(), legacy.bytes);
+                write_bytes(*directory / "vga58-payload.bin", wire.data(), payload.bytes);
+            }
+        }
+        std::printf("PASS VGA5.8 solid=%u/%u sky=%u/%u floor=%u ext=%u\n", retained, solid, count-retained,
+                    sky, floor, payload.ext_flags);
+    }
+}
+
 // VGA5.5: foliage across the top of the frame cannot displace a limb below
 // it. The limb's layers move 20 pixels apart, the foliage's 2 to 3.
 void test_sparse_rank(const std::filesystem::path* directory)
@@ -1247,6 +1358,7 @@ int main(int argc, char** argv)
         test_vga5(vga3::v5_width, vga3::v5_height, 33113, false, nullptr, vga3::v56_sparse_limit);
         test_sparse_rank(argc > 1 ? &directory : nullptr);
         test_rank_is_motion_alone();
+        test_sky_budget(argc > 1 ? &directory : nullptr);
         test_vga55_bound(false);
         test_vga55_bound(true);
         test_hints(argc > 1 ? &directory : nullptr);

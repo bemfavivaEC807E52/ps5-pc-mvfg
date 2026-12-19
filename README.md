@@ -23,22 +23,22 @@ All strips below are consecutive distinct **4K (`3840 × 2160`)** frames capture
 Under dense palm-tree sweeps (`sparse_raw_max = 37,148`, `sky = 21,869`), **250 / 250 (100%)** truncated frames hit `sky_trunc` with **zero non-sky truncation**.
 
 ![VGA5.8 4K fast-sweep building and palm canopy 4-frame comparison](docs/images/vga58-4k-canopy-building-sweep.jpg)
-*Fast horizontal camera sweep (`diffs ≈ 10`, 4 consecutive frames `f_02–f_05` spanning a full 3× cycle) across high-rise balconies, shutter slats, and palm fronds — real and DLSS-G generated frames stay crisp with zero truncation specks.*
+*Fast horizontal camera sweep (`diffs ≈ 10`, `f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) across high-rise balconies, shutter slats, and palm fronds — non-sky building geometry stays solid across all four frames with no truncation speck clouds (only faint `1 px` shimmer on hanging frond tips crossing the bright wall at 200% zoom).*
 
 ![VGA5.8 4K palm fronds and tree canopy tips against blue sky 3-frame comparison](docs/images/vga58-4k-palm-sky-tips.jpg)
 *Dense tree canopy and palm-frond tips against bright blue sky (3 consecutive distinct frames `f_02–f_04`: 1 real + 2 DLSS-G generated frames) — fine foliage silhouettes remain clean across the full 3× cycle.*
 
 ### High-Speed Pan Character Silhouettes (`AuxClean` FG AA-Rim Protection)
-Color-gated `1–2 px` FG-only AA-rim dilation (`+0.081–0.082 ms` at 4K on RTX 4090, NR/HUD/sharp edges untouched) suppresses high-contrast contour peeling during fast pans:
+Color-gated `1–2 px` FG-only AA-rim dilation (`+0.081–0.082 ms` at 4K on RTX 4090, NR/HUD/sharp edges untouched; disable with `VEYRA_AUX_RIM_DILATE=0` for A/B checks):
 
 ![VGA5.8 4K fast plaza pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-plaza-pan.jpg)
-*Fast plaza pan (`diffs ≈ 10.6`, 4 consecutive distinct frames `f_04–f_07` spanning a full 3× cycle) with bright shirt and hair against dark buildings and palm trees — clean character and weapon contours across both real and generated frames.*
+*Fast plaza pan (`diffs ≈ 10.6`, `f_04` real N → `f_05` DLSS-G Gen1 → `f_06` DLSS-G Gen2 → `f_07` real N+1) with bright shirt and hair against dark buildings and palm trees — `f_05` closely matches the real frames, with only a faint hairline arc above the hair and minor `1 px` sleeve speckles visible on `f_06` at 200% zoom.*
 
 ![VGA5.8 4K dark trousers on bright sidewalk 4-frame comparison](docs/images/vga58-4k-character-sidewalk-pan.jpg)
-*High-contrast dark trousers against bright sidewalk (`f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — far-offset contour peeling is heavily suppressed while keeping sharp trousers and ground grain intact.*
+*High-contrast dark trousers against textured concrete sidewalk (`f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — trousers and sidewalk grain stay sharp without bloating, while a continuous `1 px` dark contour line (`~5–15 px` offset) remains visible on generated frames at 200% zoom where pavement grain exceeds `dilateRim`'s conservative 10% flatness guard.*
 
 ![VGA5.8 4K extreme pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-extreme-pan.jpg)
-*Extreme-speed whip pan (`diffs ≈ 14.0`, `f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — preserves character, weapon, and building geometry without bloating silhouettes (only a faint `1 px` residual rim remains on generated frames under 1:1 freeze-frame zoom).*
+*Extreme-speed whip pan (`diffs ≈ 14.0`, `f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — overall character, weapon, and building geometry stay intact, while 200% freeze-frame zoom on generated frames (`f_04`/`f_05`) shows a `1–2 px` dark rim clinging to the bright shirt edge against the dark building and a faint `1 px` vertical line beside the trousers.*
 
 ---
 

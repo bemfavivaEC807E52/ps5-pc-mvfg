@@ -17,28 +17,28 @@
 
 ## 4K Live Real vs. DLSS-G 3× Generated Frame Comparisons (`v2.1.0` / `VGA5.8`)
 
-All strips below are consecutive **4K (`3840 × 2160`)** frames captured live from PS5 (`vga58`, 40 FPS native) + RTX 4090 (**4K SR + DLSSNR + DLSS-G 3×**, `edgeAegis` off, 0 pure-NVOF fallbacks during the 1-minute recording), showing real frames alongside the two intermediate DLSS-G generated frames.
+All strips below are consecutive distinct **4K (`3840 × 2160`)** frames captured live from PS5 (`vga58`, 40 FPS native) + RTX 4090 (**4K SR + DLSSNR + DLSS-G 3×**, `edgeAegis` off, 0 pure-NVOF fallbacks during the 1-minute recording). Because DLSS-G 3× outputs a repeating 3-frame cycle (`Real → Gen1 → Gen2`), every 3- or 4-frame window below spans both real and intermediate generated frames (exact phase noted where identifiable from frame-level edges).
 
 ### Sky-Boundary Canopy Truncation (`vga58` non-sky-first sparse budget)
 Under dense palm-tree sweeps (`sparse_raw_max = 37,148`, `sky = 21,869`), **250 / 250 (100%)** truncated frames hit `sky_trunc` with **zero non-sky truncation**.
 
 ![VGA5.8 4K fast-sweep building and palm canopy 4-frame comparison](docs/images/vga58-4k-canopy-building-sweep.jpg)
-*Fast horizontal camera sweep (`diffs ≈ 10`) across high-rise balconies, shutter slats, and palm fronds — consecutive 4K real and DLSS-G generated frames stay crisp with zero truncation specks.*
+*Fast horizontal camera sweep (`diffs ≈ 10`, 4 consecutive frames `f_02–f_05` spanning a full 3× cycle) across high-rise balconies, shutter slats, and palm fronds — real and DLSS-G generated frames stay crisp with zero truncation specks.*
 
-![VGA5.8 4K palm fronds and tree canopy tips against blue sky 4-frame comparison](docs/images/vga58-4k-palm-sky-tips.jpg)
-*Dense tree canopy and palm-frond tips against bright blue sky — consecutive 4K real and DLSS-G generated frames remain clean across fine foliage silhouettes.*
+![VGA5.8 4K palm fronds and tree canopy tips against blue sky 3-frame comparison](docs/images/vga58-4k-palm-sky-tips.jpg)
+*Dense tree canopy and palm-frond tips against bright blue sky (3 consecutive distinct frames `f_02–f_04`: 1 real + 2 DLSS-G generated frames) — fine foliage silhouettes remain clean across the full 3× cycle.*
 
 ### High-Speed Pan Character Silhouettes (`AuxClean` FG AA-Rim Protection)
 Color-gated `1–2 px` FG-only AA-rim dilation (`+0.081–0.082 ms` at 4K on RTX 4090, NR/HUD/sharp edges untouched) suppresses high-contrast contour peeling during fast pans:
 
 ![VGA5.8 4K fast plaza pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-plaza-pan.jpg)
-*Fast plaza pan (`diffs ≈ 10.6`) with bright shirt and hair against dark buildings and palm trees — clean character and weapon contours across real (`f_04`, `f_07`) and DLSS-G generated (`f_05`, `f_06`) frames.*
+*Fast plaza pan (`diffs ≈ 10.6`, 4 consecutive distinct frames `f_04–f_07` spanning a full 3× cycle) with bright shirt and hair against dark buildings and palm trees — clean character and weapon contours across both real and generated frames.*
 
 ![VGA5.8 4K dark trousers on bright sidewalk 4-frame comparison](docs/images/vga58-4k-character-sidewalk-pan.jpg)
-*High-contrast dark trousers against bright sidewalk (`f_03` real, `f_04`/`f_05` DLSS-G generated) — far-offset contour peeling is heavily suppressed while keeping sharp trousers and ground grain intact.*
+*High-contrast dark trousers against bright sidewalk (`f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — far-offset contour peeling is heavily suppressed while keeping sharp trousers and ground grain intact.*
 
 ![VGA5.8 4K extreme pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-extreme-pan.jpg)
-*Extreme-speed whip pan (`diffs ≈ 14.0`, `f_03` real, `f_04`/`f_05` DLSS-G generated) — preserves character, weapon, and building geometry without bloating silhouettes (only a faint `1 px` residual rim remains under 1:1 freeze-frame zoom).*
+*Extreme-speed whip pan (`diffs ≈ 14.0`, `f_02` previous DLSS-G Gen2 → `f_03` real frame → `f_04` DLSS-G Gen1 → `f_05` DLSS-G Gen2) — preserves character, weapon, and building geometry without bloating silhouettes (only a faint `1 px` residual rim remains on generated frames under 1:1 freeze-frame zoom).*
 
 ---
 

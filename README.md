@@ -15,6 +15,33 @@
 
 ---
 
+## 4K Live Real vs. DLSS-G 3× Generated Frame Comparisons (`v2.1.0` / `VGA5.8`)
+
+All strips below are consecutive **4K (`3840 × 2160`)** frames captured live from PS5 (`vga58`, 40 FPS native) + RTX 4090 (**4K SR + DLSSNR + DLSS-G 3×**, `edgeAegis` off, 0 pure-NVOF fallbacks during the 1-minute recording), showing real frames alongside the two intermediate DLSS-G generated frames.
+
+### Sky-Boundary Canopy Truncation (`vga58` non-sky-first sparse budget)
+Under dense palm-tree sweeps (`sparse_raw_max = 37,148`, `sky = 21,869`), **250 / 250 (100%)** truncated frames hit `sky_trunc` with **zero non-sky truncation**.
+
+![VGA5.8 4K fast-sweep building and palm canopy 4-frame comparison](docs/images/vga58-4k-canopy-building-sweep.jpg)
+*Fast horizontal camera sweep (`diffs ≈ 10`) across high-rise balconies, shutter slats, and palm fronds — consecutive 4K real and DLSS-G generated frames stay crisp with zero truncation specks.*
+
+![VGA5.8 4K palm fronds and tree canopy tips against blue sky 4-frame comparison](docs/images/vga58-4k-palm-sky-tips.jpg)
+*Dense tree canopy and palm-frond tips against bright blue sky — consecutive 4K real and DLSS-G generated frames remain clean across fine foliage silhouettes.*
+
+### High-Speed Pan Character Silhouettes (`AuxClean` FG AA-Rim Protection)
+Color-gated `1–2 px` FG-only AA-rim dilation (`+0.081–0.082 ms` at 4K on RTX 4090, NR/HUD/sharp edges untouched) suppresses high-contrast contour peeling during fast pans:
+
+![VGA5.8 4K fast plaza pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-plaza-pan.jpg)
+*Fast plaza pan (`diffs ≈ 10.6`) with bright shirt and hair against dark buildings and palm trees — clean character and weapon contours across real (`f_04`, `f_07`) and DLSS-G generated (`f_05`, `f_06`) frames.*
+
+![VGA5.8 4K dark trousers on bright sidewalk 4-frame comparison](docs/images/vga58-4k-character-sidewalk-pan.jpg)
+*High-contrast dark trousers against bright sidewalk (`f_03` real, `f_04`/`f_05` DLSS-G generated) — far-offset contour peeling is heavily suppressed while keeping sharp trousers and ground grain intact.*
+
+![VGA5.8 4K extreme pan character silhouette 4-frame comparison](docs/images/vga58-4k-character-extreme-pan.jpg)
+*Extreme-speed whip pan (`diffs ≈ 14.0`, `f_03` real, `f_04`/`f_05` DLSS-G generated) — preserves character, weapon, and building geometry without bloating silhouettes (only a faint `1 px` residual rim remains under 1:1 freeze-frame zoom).*
+
+---
+
 ## Acknowledgments & Upstream Credits
 
 This project is a small layer on top of other people's work. Credit comes first.
@@ -48,6 +75,7 @@ Upstream `ps5-mvfg` runs frame generation on the PS5's own GPU. **`ps5-pc-mvfg` 
 
 ## Contents
 
+- [4K live real vs. DLSS-G 3× generated frame comparisons (`v2.1.0` / `VGA5.8`)](#4k-live-real-vs-dlss-g-3-generated-frame-comparisons-v210--vga58)
 - [Native PS5 motion vector and depth visualizations](#native-ps5-motion-vector--depth-visualizations)
 - [System architecture and technical design](#system-architecture--technical-design)
 - [Wired Ethernet transport (`VGA3` / `VGA2`) and NIC tuning](#wired-ethernet-transport-vga3--vga2--nic-tuning)

@@ -38,6 +38,7 @@ constexpr unsigned frameExtBytes = 8, maxFrameExtBytes = 64;
 // present. Zero states nothing and 0xffff promises nothing.
 constexpr unsigned frameExt55Bytes = 10;
 constexpr uint16_t sparseFloorUnbounded = 0xffff;
+constexpr uint8_t frameExtFlagSkyOnlyTrunc = 0x01; // VGA5.8, FrameExt v2 byte 5
 // VGA5.6 ends the sparse block with two bits for each cell it sends, four
 // cells to a byte from bit 0, and sets bit 7 of the section mask. They state
 // how the exporter's linear colours of the cell's near samples lie against

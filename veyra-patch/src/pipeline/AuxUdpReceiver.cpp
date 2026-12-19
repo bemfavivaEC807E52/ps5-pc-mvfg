@@ -161,6 +161,7 @@ struct RingSlot {
     std::atomic<bool> hasUiMask{false};
     std::atomic<uint64_t> jitter{0}; // float bits, x low and y high
     std::atomic<uint8_t> jitterSource{0};
+    std::atomic<uint8_t> frameExtFlags{0};
     std::atomic<uint16_t> sparseFloor{0};
     uint32_t stream = 0, frame = 0; // only the producer checks publish order
 
@@ -351,6 +352,7 @@ struct AuxUdpReceiver::Impl {
         // mailbox validation and layout see no new bit.
         const bool hasFrameExt = (entry.flags & FLAG_HAS_FRAME_EXT) != 0;
         const TaaJitter jitter = hasFrameExt ? decoder.jitter() : TaaJitter{};
+        slot.frameExtFlags.store(hasFrameExt ? decoder.frameExtFlags() : uint8_t{0}, std::memory_order_relaxed);
         slot.sparseFloor.store(hasFrameExt ? decoder.sparseFloor() : uint16_t{0}, std::memory_order_relaxed);
         entry.flags &= ~FLAG_HAS_FRAME_EXT;
         slot.jitter.store(uint64_t(std::bit_cast<uint32_t>(jitter.x)) |
@@ -632,6 +634,7 @@ AuxUdpReceiver::Snapshot AuxUdpReceiver::snapshot(unsigned index) const {
     const auto jitter = slot.jitter.load(std::memory_order_relaxed);
     result.jitter = {std::bit_cast<float>(uint32_t(jitter)), std::bit_cast<float>(uint32_t(jitter >> 32)),
                      slot.jitterSource.load(std::memory_order_relaxed)};
+    result.frameExtFlags = slot.frameExtFlags.load(std::memory_order_relaxed);
     result.sparseFloor = slot.sparseFloor.load(std::memory_order_relaxed);
     return slot.unchanged(sequence) ? result : Snapshot{};
 }

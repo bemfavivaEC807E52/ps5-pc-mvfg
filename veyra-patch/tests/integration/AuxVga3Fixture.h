@@ -113,8 +113,8 @@ public:
     uint64_t publishVga56(uint16_t renderW, uint16_t renderH, uint16_t gridW, uint16_t gridH,
                           uint32_t stream, uint32_t frame, uint32_t flags, std::span<const AuxCell> cells,
                           std::span<const SparseBgCell> sparse, int16_t jitterX, int16_t jitterY,
-                          uint16_t sparseFloor, const UiMask* ui = nullptr) {
-        const FrameExt ext{jitterX,jitterY,1,2,sparseFloor};
+                          uint16_t sparseFloor, const UiMask* ui = nullptr, uint8_t extFlags = 0) {
+        const FrameExt ext{jitterX,jitterY,1,2,sparseFloor,extFlags};
         return publishFrame(renderW,renderH,gridW,gridH,stream,frame,
                             flags | pipeline::aux::FLAG_SPARSE_MASK16 | pipeline::aux::FLAG_HAS_FRAME_EXT,
                             cells,nullptr,sparse,ui,5,&ext,true);
@@ -125,6 +125,7 @@ public:
         uint8_t source;
         uint8_t version = 1;
         uint16_t sparseFloor = 0; // version 2 only
+        uint8_t flags = 0;
     };
 
 private:
@@ -238,6 +239,7 @@ public:
         putBe(wire, pos, uint16_t(ext.jitterX));
         putBe(wire, pos + 2, uint16_t(ext.jitterY));
         wire[pos + 4] = ext.source;
+        wire[pos + 5] = ext.flags;
         if (ext.version >= 2) putBe(wire, pos + 6, ext.sparseFloor);
         wire[pos + bytes - 2] = uint8_t(bytes);
         wire[pos + bytes - 1] = ext.version;

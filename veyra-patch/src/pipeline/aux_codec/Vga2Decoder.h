@@ -30,6 +30,7 @@ public:
     // Set by prepareVga4 for a frame with FLAG_HAS_FRAME_EXT, cleared otherwise.
     const TaaJitter& jitter() const { return jitter_; }
     // The VGA5.5 floor from the same block, or zero.
+    uint8_t frameExtFlags() const { return frameExtFlags_; }
     uint16_t sparseFloor() const { return sparseFloor_; }
 
     static constexpr unsigned maxPrimaryBytes(unsigned w, unsigned h) {
@@ -98,6 +99,7 @@ private:
     std::array<uint8_t, uiRawBytes> uiMask_;
     uint16_t uiFlags_ = 0;
     TaaJitter jitter_{};
+    uint8_t frameExtFlags_ = 0;
     uint16_t sparseFloor_ = 0;
     unsigned sparseCount_ = 0;
     unsigned count_ = 0, width_ = 0;

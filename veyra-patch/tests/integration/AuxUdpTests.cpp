@@ -995,6 +995,60 @@ void vga55Protocol() {
               << " rejected=3 floors=17,0,65535,0,0,4660\n";
 }
 
+void vga58Protocol() {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    constexpr uint16_t w = 16, h = 4;
+    constexpr uint8_t base = aux::FLAG_SPARSE_MASK16 | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_HAS_FRAME_EXT;
+    const Bytes cells(w*h*6, 7);
+    const std::array<aux::SparseBgCell,2> sparse{{{0,-7,9,1234,0x8001},{w*h-1,9,-7,0,0x0070}}};
+    uint32_t frame = 1;
+    const auto send = [&](uint8_t flag, uint16_t floor, bool truncated, bool valid, uint8_t version = 2) {
+        auto wire = makeLayers(cells, w, h, nullptr, sparse, false, 5);
+        if (truncated) wire[1] |= 0x20;
+        appendFrameExt(wire, 0, 0, 2, 10, version, flag);
+        putBe(wire, wire.size()-4, floor);
+        const auto before = receiver->stats();
+        sender.send(makePackets(wire, frame, w, h, 5, 11, uint8_t(base | (truncated ? aux::FLAG_SPARSE_TRUNCATED : 0))));
+        if (valid) {
+            const auto s = received(*receiver, frame);
+            require(s.sparseFloor == floor && s.frameExtFlags == flag && s.jitter.source == 2 &&
+                    s.sparseCount == 2, "VGA5.8 byte 5 and floor survive same-slot reuse");
+        } else {
+            require(await([&] { return receiver->stats().decodeErrors > before.decodeErrors; }) &&
+                    receiver->stats().completedFrames == before.completedFrames, "invalid VGA5.8 flag rejected");
+        }
+        frame += aux::slots;
+    };
+    send(1,785,true,true);
+    send(0,17,true,true);
+    send(1,65535,true,true);
+    send(0,0,false,true);
+    send(1,0,true,false);
+    send(1,17,false,false);
+    send(3,17,true,false);
+    send(1,17,true,false,1);
+    std::cout << "PASS VGA5.8 sky-only FrameExt accepted=4 rejected=4 same-slot reset exact\n";
+}
+
+void ps5Vga58Fixture(const std::filesystem::path& dir) {
+    auto receiver = listen();
+    Sender sender(receiver->port());
+    const auto wire = loadFixture(dir / "vga58-payload.bin");
+    constexpr uint8_t flags = aux::FLAG_HAS_LUMA_FP | aux::FLAG_HAS_SPARSE_BG | aux::FLAG_SPARSE_MASK16 |
+                              aux::FLAG_SPARSE_TRUNCATED | aux::FLAG_HAS_FRAME_EXT;
+    sender.send(makePackets(wire, 1, 480, 270, 5, 11, flags));
+    const auto s = received(*receiver, 1);
+    std::vector<aux::SparseBgCell> copied(16384);
+    require(s.frameExtFlags == aux::frameExtFlagSkyOnlyTrunc && s.sparseFloor == 785 && s.jitter.source == 2 &&
+            s.sparseCount == copied.size() && receiver->copySparse(1, s, copied), "PS5 VGA5.8 floor, flag and map");
+    unsigned solid = 0;
+    for (const auto& cell : copied) solid += cell.depth != 0;
+    require(solid == 4096, "PS5 VGA5.8 low rank non-sky entries");
+    std::cout << "PASS exact PS5 encoder -> loopback PC decoder VGA5.8 bytes=" << wire.size()
+              << " sparse=16384 solid=4096 floor=785 ext=1\n";
+}
+
 // VGA5.6: bit 7 of the section mask ends the sparse block with two bits for
 // each cell, and the receiver keeps them above the cell's index.
 void vga56Protocol() {
@@ -1428,6 +1482,10 @@ void gpuIntegration() {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 3) {
+            if (argv[1] == std::wstring_view(L"--ps5-vga58-fixture")) {
+                ps5Vga58Fixture(argv[2]);
+                return 0;
+            }
             if (argv[1] == std::wstring_view(L"--ps5-vga55-fixture")) {
                 ps5Vga55Fixture(argv[2]);
                 return 0;
@@ -1452,6 +1510,7 @@ int wmain(int argc, wchar_t** argv) {
         vga54Protocol();
         vga55Protocol();
         vga56Protocol();
+        vga58Protocol();
         assemblyLimits();
         seqlockStress();
         registryOverlap();

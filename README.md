@@ -39,7 +39,7 @@ This project is a small layer on top of other people's work. Credit comes first.
 | Finding MVs and depth, hook sites, payload tooling | ps5-mvfg (Swordpdf and contributors) | Adapts the hooks into an **export-only** module, `ps5-mvexport/` |
 | PS5 Vulkan driver (`ps5vk`) | ps5-mvfg `driver/` (Mihawk-99) | Linked as-is. No driver changes |
 | Frame generation | ps5-mvfg (through v0.9) generates frames **on the PS5 GPU** | Generation moves to a **PC GPU**. The PS5 only exports guidance data |
-| Transport | none | `VGA5` (`vga56` **v2.0.0 default**, `vga58` for VGA5.8 peers) / `VGA4` / `VGA3` / `VGA2`: `480 × 270` primary grid + `4 × 4` hardware depth masks (`mask16`), per-frame TAA jitter, `960 × 540` exact UI masks, `16 × 9` luma FP, ZigZag-delta + LZ4 strips & 800 Mbps paced UDP; **embedded C++ UDP receiver** inside Veyra v2.2.5 (`40`-patch series `0001–0040`) |
+| Transport | none | `VGA5` (`vga58` **v2.1.0 default** for VGA5.8 peers, `vga56` for pre-VGA5.8 PCs) / `VGA4` / `VGA3` / `VGA2`: `480 × 270` primary grid + `4 × 4` hardware depth masks (`mask16`), per-frame TAA jitter, non-sky-first sky-only truncation (`vga58`), FG AA-rim silhouette protection (`AuxClean`), `960 × 540` exact UI masks, `16 × 9` luma FP, ZigZag-delta + LZ4 strips & 800 Mbps paced UDP; **embedded C++ UDP receiver** inside Veyra v2.2.5 (`43`-patch series `0001–0043`) |
 | Capture, SR, optical flow, DLSS-FG, DLSSNR | Veyra-NRVideo (Likely7) | Patch series (v2.2.5 primary, v2.2.4 / v2.2.3 retained) adding embedded UDP ingestion, Rank-ZNCC visual + clean-HDMI temporal sync, lazy NVOF, sparse-background & analytic camera-motion fusion, and routing to both consumers |
 
 Upstream `ps5-mvfg` runs frame generation on the PS5's own GPU. **`ps5-pc-mvfg` does no frame generation on the console.** The PS5 streams its native motion vectors, reversed-Z depth, `16 × 9` luma fingerprint and sparse background-edge layer over wired Ethernet (`VGA3`, backward-compatible with `VGA2`). The PC receives a separate **clean HDMI** video feed, with no optical barcode or marker drawn into the picture. Veyra v2.2.5 ingests UDP directly in C++, aligns the two streams in time, skips redundant optical flow whenever fresh native guidance covers the frame (**Lazy NVOF**), and feeds the same native guidance to **DLSS Frame Generation and DLSSNR Neural Rendering at the same time**.
@@ -312,7 +312,7 @@ Point the exporter at the PC. The file is read again every second, so changes ap
 
 ```text
 # /data/ps5-mv-udp.txt  —  <pc-ipv4> <port> [vga58|vga56|vga5|vga4|vga3|vga2|vga1|raw160] [display_w display_h]
-192.168.137.1 45941 vga56
+192.168.137.1 45941 vga58
 ```
 
 For a VGA5.8 build on **both ends**, change the mode to `vga58`. This keeps the 16,384-cell limit and 800 Mbps pacing. When all non-sky mixed cells fit, the exporter reserves their slots and ranks sky-backed cells for the remainder. The UDP startup log shows `vga58=1` when this mode is active. The cumulative `sky_trunc` counter reports such truncations. The difference `sparse_trunc - sky_trunc` counts frames that required the original combined ranking.
@@ -422,7 +422,7 @@ Always play in fullscreen. Composition by the desktop window manager (DWM) adds 
 
 | Control file | Effect |
 |---|---|
-| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode (`vga58` for VGA5.8 peers / `vga56` **recommended in v2.0.0** / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`). Re-read every second |
+| `/data/ps5-mv-udp.txt` | Turns UDP streaming on or off and selects the mode (`vga58` **recommended in v2.1.0** for VGA5.8 peers / `vga56` for pre-VGA5.8 PCs / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`). Re-read every second |
 | `/data/ps5-mv-antilag` | **v1.1.0 (default off):** creates/writes `1` to enable PS5 analytical pre-input pacer (`Anti-Lag v3`, adapted from upstream `Swordpdf/ps5-mvfg@13e23e11`); write `0`/`off` or remove to disable live without restarting the game |
 | `/data/ps5-mv-uidesc.txt` | **v1.1.0 (optional):** manual 8-word hex `T#` override for GTA VI's `3840 × 2160 RGBA8` UI layer (automatic built-in profile selects Base PS5 1116p / 1440p or PS5 Pro by direct memory size `13,056 MiB` threshold + render height, with `>50%` non-zero / `>2 s` auto-disarm guard) |
 | `/data/ps5-mv-capture` | Saves 5 diagnostic `MVEX` snapshots (`/data/ps5-mvexport-NN-<seq>.bin`) |
@@ -527,7 +527,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo patches (v2.2.5 primary + v2.2.4 / v2.2.3) ──
 │   ├── veyra-v2.2.5-aux-guidance.patch   combined diff against Likely7/Veyra-NRVideo v2.2.5 (4be50a1)
-│   ├── patches-v225/0001…0042-*.patch    the v2.2.5 change as a 42-commit `git am` series (recommended)
+│   ├── patches-v225/0001…0043-*.patch    the v2.2.5 change as a 43-commit `git am` series (recommended)
 │   ├── veyra-v2.2.4-aux-guidance.patch   previous combined diff against v2.2.4 (d4f731f)
 │   ├── patches-v224/0001…0015-*.patch    previous v2.2.4 `git am` series
 │   ├── veyra-v2.2.3-aux-guidance.patch   legacy combined diff against v2.2.3 (a5934c8)

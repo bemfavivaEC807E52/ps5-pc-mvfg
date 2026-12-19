@@ -1190,6 +1190,7 @@ void testAuxFuseCamera(gfx::D3D12DeviceContext& ctx) {
 #include "AuxVga5GpuTests.h"
 #include "AuxVga55GpuTests.h"
 #include "AuxVga57GpuTests.h"
+#include "AuxVga58GpuTests.h"
 
 void testAuxSilhouette(gfx::D3D12DeviceContext& ctx) {
     constexpr uint16_t w = 240, h = 144, gw = 20, gh = 12;
@@ -1678,6 +1679,8 @@ int wmain(int argc, wchar_t** argv) {
     testAuxVga5(ctx);
     testAuxVga55(ctx);
     testAuxVga57(ctx);
+    testAuxVga58Rim(ctx);
+    testAuxVga58Sky(ctx);
     testAuxUiMask(ctx);
     testAuxSilhouette(ctx);
     testAuxNrHud(ctx);

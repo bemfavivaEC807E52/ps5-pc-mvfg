@@ -104,9 +104,11 @@ bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
     const auto* block = wire.data() + wire.size() - bytes;
     const int x = std::bit_cast<int16_t>(readBe16(block)), y = std::bit_cast<int16_t>(readBe16(block + 2));
     const unsigned source = block[4];
-    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) || block[5] ||
+    if (x < -16384 || x > 16384 || y < -16384 || y > 16384 || (source != 1 && source != 2) ||
+        (block[5] && (version != 2 || block[5] != frameExtFlagSkyOnlyTrunc)) ||
         (version >= 2 && bytes < frameExt55Bytes)) return false;
     jitter_ = {float(x) / 16384.0f, float(y) / 16384.0f, uint8_t(source)};
+    frameExtFlags_ = block[5];
     sparseFloor_ = version >= 2 ? readBe16(block + 6) : uint16_t{0};
     wire = wire.first(wire.size() - bytes);
     return true;
@@ -115,10 +117,12 @@ bool Vga2Decoder::takeFrameExt(std::span<const uint8_t>& wire) {
 bool Vga2Decoder::prepareVga4(std::span<const uint8_t> wire, unsigned width, unsigned height, unsigned flags,
                              unsigned version) {
     jitter_ = {};
+    frameExtFlags_ = 0;
     sparseFloor_ = 0;
     if ((version != 4 && version != 5) ||
         ((flags & FLAG_SPARSE_MASK16) != 0) != (version == 5) ||
         ((flags & FLAG_HAS_FRAME_EXT) != 0 && (version != 5 || !takeFrameExt(wire))) ||
+        (frameExtFlags_ && (!(flags & FLAG_SPARSE_TRUNCATED) || !(flags & FLAG_HAS_SPARSE_BG) || !sparseFloor_)) ||
         !prepareLayers(wire, width, height, flags)) return false;
     if (!(flags & FLAG_HAS_UI_MASK)) return wire.empty();
     if (wire.size() < uiHeaderBytes + stripHeader) return false;

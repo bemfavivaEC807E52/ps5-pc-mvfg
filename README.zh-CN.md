@@ -39,7 +39,7 @@
 | 原生 MV 与深度定位、Hook 点位、Payload 工具链 | `ps5-mvfg`（Swordpdf 及贡献者） | 改造为**纯导出模块** `ps5-mvexport/`，剥离主机端插帧 |
 | PS5 Vulkan 驱动（`ps5vk`） | `ps5-mvfg` `driver/`（Mihawk-99） | 原样链接，零改动 |
 | 帧生成执行端 | `ps5-mvfg`（截至 v0.9）在 **PS5 自身 GPU 上**完成帧生成 | 将帧生成与神经渲染全部卸载至 **PC 独立显卡**，PS5 仅负责导出引导数据 |
-| 跨设备实时传输 | 无 | `VGA5`（`vga56` **v2.0.0 默认推荐**，两端均为 VGA5.8 时可选 `vga58`）/ `VGA4` / `VGA3` / `VGA2`：`480 × 270` 主网格 + 每混合格 `4 × 4` 硬件深度掩码（`mask16`）、逐帧 TAA 抖动对齐、`960 × 540` 原生精确 UI 掩膜、`16 × 9` 亮度指纹、800 Mbps 节流有线 UDP；**Veyra v2.2.5 内嵌无锁 C++ UDP 接收与解码器**（`0001–0040` 共 40 个补丁） |
+| 跨设备实时传输 | 无 | `VGA5`（`vga58` **v2.1.0 默认推荐**，两端均为 VGA5.8；旧版 PC 沿用 `vga56`）/ `VGA4` / `VGA3` / `VGA2`：`480 × 270` 主网格 + 每混合格 `4 × 4` 硬件深度掩码（`mask16`）、逐帧 TAA 抖动对齐、`vga58` 非天空优先树冠截断、FG 前景抗锯齿轮廓保护（`AuxClean`）、`960 × 540` 原生精确 UI 掩膜、`16 × 9` 亮度指纹、800 Mbps 节流有线 UDP；**Veyra v2.2.5 内嵌无锁 C++ UDP 接收与解码器**（`0001–0043` 共 43 个补丁） |
 | 采集、超分、光流、DLSS-FG、DLSSNR | `Veyra-NRVideo`（Likely7） | 补丁系列（主推 v2.2.5，保留 v2.2.4 / v2.2.3）：新增内嵌 UDP 接收、Rank-ZNCC 视觉指纹与干净 HDMI 时序同步、懒执行 NVOF、稀疏背景与解析式相机运动融合及 FG/NR 双路分发 |
 
 上游 `ps5-mvfg` 在 PS5 自身 GPU 上执行帧生成；**`ps5-pc-mvfg` 不在主机端做任何帧生成。** PS5 仅通过有线网口以 `VGA3` 协议（向下兼容 `VGA2`）实时发送原生运动矢量、反向深度、`16 × 9` 亮度指纹及稀疏背景边缘层，同时通过独立的**干净 HDMI** 信号输出原始游戏画面（不在画面里叠加任何光学条形码或水印标记）。Veyra v2.2.5 直接在进程内用 C++ 接收并解码 UDP、自动对齐两路信号、在原生引导新鲜完整时按需跳过光流（**Lazy NVOF**），并将同一份原生几何与运动引导**同时送入 DLSS 帧生成（FG）与 DLSSNR 神经渲染（NR）**。
@@ -312,7 +312,7 @@ New-NetFirewallRule -DisplayName 'ps5-pc-mvfg VGA2' -Direction Inbound -Protocol
 
 ```text
 # /data/ps5-mv-udp.txt  ——  <PC_IPv4> <端口> [vga58|vga56|vga5|vga4|vga3|vga2|vga1|raw160] [display_w display_h]
-192.168.137.1 45941 vga56
+192.168.137.1 45941 vga58
 ```
 
 **两端都使用 VGA5.8 构建**时可把模式改为 `vga58`。发送上限仍为 16,384 格，UDP 节流仍为 800 Mbps。能容纳全部非天空混合格时，先保留这些格子，剩余位置按运动差分配给天空背景格。启用时，UDP 启动日志会显示 `vga58=1`。累计计数 `sky_trunc` 记录这种截断的帧数，`sparse_trunc - sky_trunc` 是退回统一排序的帧数。
@@ -423,7 +423,7 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 
 | 控制文件（PS5 `/data/`） | 作用 |
 |---|---|
-| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式（`vga58` 适用于两端均为 VGA5.8 / `vga56` **v2.0.0 推荐** / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`），每秒自动重读 |
+| `/data/ps5-mv-udp.txt` | 开启/关闭 UDP 推流与切换模式（`vga58` **v2.1.0 推荐**，两端均为 VGA5.8 / `vga56` 兼容旧版 PC / `vga5` / `vga4` / `vga3` / `vga2` / `vga1` / `raw160`），每秒自动重读 |
 | `/data/ps5-mv-antilag` | **v1.1.0（默认关闭）：** 创建/写入 `1` 开启 PS5 端解析式输入节拍器（`Anti-Lag v3`，改编自上游 `Swordpdf/ps5-mvfg@13e23e11`）；写入 `0`/`off` 或删除即可热关闭，无需重启游戏 |
 | `/data/ps5-mv-uidesc.txt` | **v1.1.0（可选）：** 手动指定 GTA VI `3840 × 2160 RGBA8` UI 图层的 8 词十六进制 `T#` 描述符（默认按直接内存 `13,056 MiB` 分界与渲染高度自动匹配标准版 PS5 `1116p`/`1440p` 或 PS5 Pro，并带 `>50%` 非零持续 `>2 s` 自动熔断保护） |
 | `/data/ps5-mv-capture` | 触发保存 5 帧诊断 `MVEX` 快照（`/data/ps5-mvexport-NN-<seq>.bin`） |
@@ -529,7 +529,7 @@ ps5-pc-mvfg/
 │   └── Build-Probes.ps1 · Fetch-Fsr.ps1
 ├── veyra-patch/                      ── Veyra-NRVideo 补丁（主推 v2.2.5 + 保留 v2.2.4 / v2.2.3）──
 │   ├── veyra-v2.2.5-aux-guidance.patch   基于 Likely7/Veyra-NRVideo v2.2.5 (4be50a1) 的合并补丁
-│   ├── patches-v225/0001…0042-*.patch    v2.2.5 完整 42 提交 `git am` 补丁序列（推荐）
+│   ├── patches-v225/0001…0043-*.patch    v2.2.5 完整 43 提交 `git am` 补丁序列（推荐）
 │   ├── veyra-v2.2.4-aux-guidance.patch   上一版 v2.2.4 (d4f731f) 合并补丁
 │   ├── patches-v224/0001…0015-*.patch    上一版 v2.2.4 15 提交 `git am` 补丁序列
 │   ├── veyra-v2.2.3-aux-guidance.patch   旧版 v2.2.3 (a5934c8) 合并补丁

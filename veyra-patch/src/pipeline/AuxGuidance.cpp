@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -1026,7 +1027,9 @@ struct Input::Impl {
     // VEYRA_AUX_JITTER: 1 uses the stream's TAA jitter, 0 ignores it, -1 negates it.
     int jitterSign = 1;
     TaaJitter jitter[2]{};
+    uint8_t frameExtFlags[2]{};
     uint16_t sparseFloor[2]{};
+    bool rimDilate = true;
     // These bits belong to the next graph submission for this upload parity.
     // Separate descriptor tables keep NR and FG from rewriting each other's SRVs.
     bool fgRecorded[2]{}, nrRecorded[2]{};
@@ -1142,6 +1145,7 @@ struct Input::Impl {
         std::memset(mapped[parity] + e.bytes, 0, 4); // pad the final aligned GPU load
         sparseCounts[0] = sparseCounts[1] = 0;
         jitter[0] = jitter[1] = {};
+        frameExtFlags[0] = frameExtFlags[1] = 0;
         sparseFloor[0] = sparseFloor[1] = 0;
         meta = e;
         return result;
@@ -1183,6 +1187,8 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
         }
     }
     p.device = device;
+    wchar_t rimSetting[2]{};
+    p.rimDilate = GetEnvironmentVariableW(L"VEYRA_AUX_RIM_DILATE",rimSetting,2) != 1 || rimSetting[0] != L'0';
     wchar_t sparseSetting[2]{};
     p.sparseEnabled = p.udp && p.configured != Mode::Raw &&
         (GetEnvironmentVariableW(L"VEYRA_AUX_SPARSE_BG", sparseSetting, 2) != 1 || sparseSetting[0] != L'0');
@@ -1196,9 +1202,12 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     if (p.jitterSign != 1) log::info("aux-guidance",std::format("VEYRA_AUX_JITTER sign={}",p.jitterSign));
     p.descriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,0};
-    D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,1,0,0};
-    // 36 constants, four root SRVs and two tables = 46 DWORDs.
-    D3D12_ROOT_PARAMETER params[7]{};
+    // Separate t3 so clean can reuse the current colour in this parity's
+    // fuse table. Neither the heap nor the immutable raw pair grows.
+    D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,1,0,0};
+    D3D12_DESCRIPTOR_RANGE third{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,3,0,0};
+    // 36 constants, four root SRVs and three tables = 47 DWORDs.
+    D3D12_ROOT_PARAMETER params[8]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants={0,0,sizeof(AuxDispatchParams)/sizeof(uint32_t)};
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -1213,6 +1222,8 @@ bool Input::initialize(ID3D12Device* device, unsigned width, unsigned height, un
     params[5].Descriptor={5,0};
     params[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[6].Descriptor={6,0};
+    params[7].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[7].DescriptorTable={1,&third};
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -1390,6 +1401,7 @@ Selection Input::select(Marker current, unsigned width, unsigned height, bool re
         }
         if (p.jitterSign) {
             p.jitter[parity] = snapshot.jitter;
+            p.frameExtFlags[parity] = snapshot.frameExtFlags;
             p.sparseFloor[parity] = snapshot.sparseFloor;
         }
     };
@@ -1540,12 +1552,18 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         // dropped cell has 4 * |difference|^2 < floor, and the shader's limit
         // is 5/3 of that distance, as 2.5 is of the exporter's 1.5.
         const unsigned floor = sparseFloor[parity];
-        if ((meta.flags & FLAG_SPARSE_TRUNCATED) != 0 && sparseCounts[parity] != 0 && floor != 0 &&
-            floor != sparseFloorUnbounded) {
-            c.sparseMaskMode = 1u | 4u;
-            c.splitSq = std::max(c.splitSq, float(floor) * (25.f / 36.f));
+        if ((meta.flags & FLAG_SPARSE_TRUNCATED) != 0 && sparseCounts[parity] != 0 && floor != 0) {
+            // Bit 3 limits the floor to sky. 0xffff promises no sky rank,
+            // even when the motion exceeds the 16-bit rank range.
+            const bool skyOnly = clean && (frameExtFlags[parity] & frameExtFlagSkyOnlyTrunc) != 0;
+            if (skyOnly || floor != sparseFloorUnbounded) {
+                c.sparseMaskMode = 1u | (skyOnly ? 8u : 4u);
+                c.splitSq = floor == sparseFloorUnbounded ? std::numeric_limits<float>::max() :
+                    std::max(c.splitSq, float(floor) * (25.f / 36.f));
+            }
         }
     }
+    if (clean && rimDilate) c.sparseMaskMode |= 16u;
     list->SetPipelineState(active == Mode::Raw ? out.unpack.Get() :
                            aligned ? out.fuseAligned.Get() : out.fuse.Get());
     if (active != Mode::Raw && hasColor && camera && camera->valid) {
@@ -1575,6 +1593,7 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         const unsigned base = out.descriptorBase + 3 + 3*parity;
         writeSrvs(base,inputs.current,inputs.previous,inputs.flow);
         list->SetComputeRootDescriptorTable(3,gpu(base));
+        list->SetComputeRootDescriptorTable(7,gpu(base + 2));
         out.hudReset = !hasColor && !out.uiHistory;
     }
     if (out.uiHistory) out.hudReset = false;
@@ -1589,6 +1608,7 @@ void Input::Impl::dispatch(ID3D12GraphicsCommandList* list, unsigned parity, Out
         list->SetPipelineState(out.clean.Get());
         list->SetComputeRootDescriptorTable(2,gpu(out.descriptorBase));
         list->SetComputeRootDescriptorTable(3,gpu(rawSrvs));
+        list->SetComputeRootDescriptorTable(7,gpu(out.descriptorBase + 3 + 3*parity));
         list->Dispatch((out.width+7)/8,(out.height+7)/8,1);
     }
     const D3D12_RESOURCE_BARRIER after[] = {change(mv,uav,D3D12_RESOURCE_STATE_COMMON),

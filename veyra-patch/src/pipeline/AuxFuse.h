@@ -4,8 +4,7 @@ namespace veyra::pipeline::aux {
 
 // Common to unpack, fuse and clean. A colourless FG call uses unpack, while
 // the NR pass normally runs fuse without an RGB pair.
-// AUX_ALIGNED selects the fuse permutation for a VGA5.4 frame. With it off,
-// every shader is the VGA5.3 source token for token.
+// AUX_ALIGNED selects the fuse permutation for frames with TAA jitter.
 inline constexpr char auxShaderCommon[] = R"hlsl(
 cbuffer Params : register(b0) {
     uint workW, workH, gridW, gridH, renderW, renderH;
@@ -15,6 +14,8 @@ cbuffer Params : register(b0) {
     float4 camRow0, camRow1, camRow2;
     float2 camScale;
     uint useCamCandidate;
+    // mask16, unbounded truncation, ranked truncation, sky-only
+    // truncation, FG rim protection (bits 0..4).
     uint sparseMaskMode;
     uint uiW, uiH, uiFlags, hasUiMask;
 #if AUX_ALIGNED
@@ -306,9 +307,13 @@ bool sameSurface(float3 a, float3 b, float tolSq) {
 // could label. The limits are 1.5x wider to cover slope and motion gradient
 // across one cell. A truncated map keeps the cells with the largest motion
 // difference and states the smallest it kept in full, which splitSq carries.
-bool splitByExporter(float3 a, float3 b) {
-    const float2 delta = (a.xy - b.xy) * float2(renderW, renderH) / float2(workW, workH);
-    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && dot(delta, delta) > splitSq;
+float renderDiffSq(float2 a, float2 b) {
+    const float2 delta = (a - b) * float2(renderW, renderH) / float2(workW, workH);
+    return dot(delta, delta);
+}
+
+bool splitByExporter(float3 a, float3 b, float threshold) {
+    return abs(a.z - b.z) > max(0.12 * max(a.z, b.z), 0.0008) && renderDiffSq(a.xy, b.xy) > threshold;
 }
 
 // Two steps of one line are alike when they differ by no more than half
@@ -441,10 +446,11 @@ bool hintAllows(uint slot, int2 cellAt, float upper, float lower, bool otherNear
 // the next texel. That layer is exact in a sparse cell, where the mask labels
 // the texels. In a plain cell it is exact when each neighbouring cell is
 // either the cell's own surface or split from it by the exporter, so that no
-// second layer can hide. Sky is never split by the exporter, so a sky
-// neighbour leaves it to the vote. A neighbour is the cell's own surface
+// second layer can hide. Sky samples can be missing from the map,
+// so a sky neighbour leaves it to the vote. A neighbour is the cell's own surface
 // within the tolerance of the line through the two.
-bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, float2 gridPos, out float3 pair) {
+bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, float2 gridPos,
+                    bool completeHere, float3 skyCam, out float3 pair) {
     int2 home, source;
     uint ownSlot;
     pair = texelPair(nearest, texelPos, home, source, ownSlot);
@@ -488,6 +494,9 @@ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, flo
         if (leaves) {
             pair = otherPair;
             home = otherHome;
+            // Colour can move the sample to a different primary. The
+            // centre's sky guarantee does not transfer across that edge.
+            if (skyCam.z != 0.0) completeHere = renderDiffSq(cell(home).xy, skyCam.xy) > splitSq;
         }
     }
     const float3 mid = cell(home);
@@ -505,7 +514,8 @@ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, flo
     // axis by the cells of its own row or column. On a truncated map the cell
     // may be one whose far layer was dropped, and the floor bounds what its
     // far texels lose only while they keep the cell's own motion.
-    const bool carried = (sparseMaskMode & 4u) == 0u && all(pair == mid);
+    const float threshold = completeHere ? 6.25 : splitSq;
+    const bool carried = completeHere && all(pair == mid);
     uint slot;
     const bool plain = !sparseAt(home, slot);
     bool certified = !sky;
@@ -518,14 +528,14 @@ bool certifiedLayer(int2 p, float2 texelPos, int2 t0, int2 t1, int2 nearest, flo
             pair.xy = mid.xy + lineGradient(l, mid, r, row) * offset.x + lineGradient(u, mid, d, column) * offset.y;
         }
         certified = certified && (!plain ||
-            ((row.x || splitByExporter(l, mid)) && (row.y || splitByExporter(r, mid)) &&
-             (column.x || splitByExporter(u, mid)) && (column.y || splitByExporter(d, mid))));
+            ((row.x || splitByExporter(l, mid, threshold)) && (row.y || splitByExporter(r, mid, threshold)) &&
+             (column.x || splitByExporter(u, mid, threshold)) && (column.y || splitByExporter(d, mid, threshold))));
         [branch] if (certified && plain) {
             float3 a, b, c, e;
             const bool2 falling = ownSurface(home, int2(1, 1), mid, tolSq, a, b);
             const bool2 rising = ownSurface(home, int2(1, -1), mid, tolSq, c, e);
-            certified = (falling.x || splitByExporter(a, mid)) && (falling.y || splitByExporter(b, mid)) &&
-                        (rising.x || splitByExporter(c, mid)) && (rising.y || splitByExporter(e, mid));
+            certified = (falling.x || splitByExporter(a, mid, threshold)) && (falling.y || splitByExporter(b, mid, threshold)) &&
+                        (rising.x || splitByExporter(c, mid, threshold)) && (rising.y || splitByExporter(e, mid, threshold));
         }
     }
     return certified;
@@ -622,12 +632,25 @@ void main(uint3 thread : SV_DispatchThreadID) {
         motionTolSq = clamp(0.05 * 0.05 * speedSq, motionTolSq, cap * cap);
     }
 #if AUX_ALIGNED
+    // The exporter stores only the nearest and farthest layers. A
+    // discarded sky-backed cell may also hide a second non-sky frond.
+    // Only a valid sky warp beyond the floor rules out that loss.
+    float3 skyCam = 0;
+    bool skyGuaranteed = false;
+#if !AUX_NR
+    [branch] if ((sparseMaskMode & 8u) && useCamCandidate != 0 && hasColor != 0) {
+        const float3 mid = cell(center);
+        if (mid.z > 0.0) skyCam = cameraMotionAt(p, 0.0);
+        skyGuaranteed = skyCam.z != 0.0 && renderDiffSq(mid.xy, skyCam.xy) > splitSq;
+    }
+#endif
+    const bool completeHere = (sparseMaskMode & 14u) == 0u || skyGuaranteed;
     // One depth with a wider spread is either a ramp or an edge in contact.
     // It is a ramp where each pair of the four cells is a step of one along
     // its own row or column. Only a complete map takes a value from a ramp:
     // a truncated one may have dropped the far layer of any of these cells.
     bool ramp = false;
-    [branch] if (mask16Mode && (sparseMaskMode & 6u) == 0u && depthInterior &&
+    [branch] if (mask16Mode && completeHere && depthInterior &&
                  dot(spread.xy, spread.xy) >= motionTolSq) {
         const int2 x = int2(1, 0), y = int2(0, 1);
         ramp = rampStep(lo, x, a, b, motionTolSq) && rampStep(lo + y, x, c, d, motionTolSq) &&
@@ -656,10 +679,21 @@ void main(uint3 thread : SV_DispatchThreadID) {
     bool certified = false;
     [branch] if (!sparseTruncated && needsVote && hasColor != 0) {
         float3 hardware;
-        certified = certifiedLayer(p, texelPos, t0, t1, nearest, gridPos, hardware);
+        certified = certifiedLayer(p, texelPos, t0, t1, nearest, gridPos, completeHere, skyCam, hardware);
         if (certified) selected = hardware;
     }
-    [branch] if (needsVote && !certified && hasColor != 0) {
+    bool vote = needsVote && !certified;
+#if !AUX_NR
+    // Only a plain cell with a plausible missing sky layer needs the
+    // extra neighbourhood check. Invalid warps keep the VGA5.7 path.
+    if (haveSparse || skyGuaranteed) skyCam = 0;
+    [branch] if (interior && skyCam.z != 0.0) {
+        [unroll] for (int k = 0; k < 9; ++k)
+            vote = vote || cell(center + cellOffsets[k]).z <= 0.0;
+    }
+    float bestNonSky = 1.0;
+#endif
+    [branch] if (vote && hasColor != 0) {
 #else
     [branch] if (needsVote && hasColor != 0) {
 #endif
@@ -765,9 +799,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
 #if AUX_ALIGNED
         // A truncated map that states what it kept is complete for layers
         // that move further apart than that.
-        const float2 jump = (nearMv - farMv) * float2(renderW, renderH) / float2(workW, workH);
         const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0 &&
-                              ((sparseMaskMode & 4u) == 0u || dot(jump, jump) > splitSq);
+                              (completeHere || renderDiffSq(nearMv, farMv) > splitSq);
 #else
         const bool pureGrid = mask16Mode && !sparseTruncated && farDepth > 0.0;
 #endif
@@ -866,6 +899,11 @@ R"hlsl(
             if (selectedSparse) selected = sparse;
         }
 
+#if AUX_ALIGNED && !AUX_NR
+        // A visible sky neighbour already went through the ordinary vote.
+        if (farDepth <= 0.0) skyCam = 0;
+        bestNonSky = bestT;
+#endif
         // Optical flow has no depth sample. Rescue only when every native
         // warp failed, no background pair won, and flow gives a decisive match.
         if (useFlow != 0 && !visible && !selectedCamera && !selectedSparse) {
@@ -908,6 +946,34 @@ R"hlsl(
     }
 #endif
 
+#if AUX_ALIGNED && !AUX_NR
+    // With no sky sample there is no spatial reference. Only admit a
+    // projectable, visible warp outside the foliage's temporal tie band.
+    // A stationary tie cannot win. Reject a mismatched centre before
+    // fetching either 9-tap patch across the interior of a leaf.
+    [branch] if (skyCam.z != 0.0 && selected.z > 0.0 && any(skyCam.xy != selected.xy)) {
+        const float2 uv = (float2(p) + skyCam.xy + 0.5) / float2(workW, workH);
+        const float3 diff = currentColor.Load(int3(p, 0)).rgb - previousColor.SampleLevel(linearClamp, uv, 0).rgb;
+        if (dot(abs(diff), rgbWeights) >= 0.05) skyCam = 0;
+    } else skyCam = 0;
+    [branch] if (skyCam.z != 0.0) {
+        float3 patch[9];
+        [unroll] for (int i = 0; i < 9; ++i)
+            patch[i] = currentColor.Load(int3(clamp(p + taps[i], int2(0, 0), int2(workW, workH) - 1), 0)).rgb;
+        const float skyT = voteRgb(p, skyCam.xy, patch);
+        [branch] if (skyT < 0.05 && skyT + 0.025 < bestNonSky) {
+            float foliageT = voteRgb(p, selected.xy, patch);
+            [branch] if (!vote && skyT + 0.025 < foliageT) {
+                [loop] for (int k = 0; k < 9; ++k) {
+                    const float2 mv = cell(center + cellOffsets[k]).xy;
+                    if (any(mv != selected.xy)) foliageT = min(foliageT, voteRgb(p, mv, patch));
+                    if (skyT + 0.025 >= foliageT) break;
+                }
+            }
+            if (skyT + 0.025 < foliageT) selected = float3(skyCam.xy, 0.0);
+        }
+    }
+#endif
     const bool nativeUi = nativeUiAt(p);
     bool hud = false;
     if (hasColor == 0) {
@@ -962,6 +1028,8 @@ R"hlsl(
 inline constexpr char cleanShader[] = R"hlsl(
 Texture2D<float2> rawMotion : register(t1);
 Texture2D<float> rawDepth : register(t2);
+Texture2D<float4> currentColor : register(t3);
+SamplerState linearClamp : register(s0);
 RWTexture2D<float2> motion : register(u0);
 RWTexture2D<float> depth : register(u1);
 
@@ -974,6 +1042,109 @@ bool sameLayer(float3 a, float3 b) {
     // Compare relative inverse depth, accounting for the FG normal-Z mapping.
     float zBand = max(0.0001, 0.08 * (1000.0 / 999.9 - min(a.z, b.z)));
     return dot(delta, delta) <= 0.75 * 0.75 && abs(a.z - b.z) <= zBand;
+}
+
+// Four gathers cover the twelve test positions. Reject a whole flat
+// neighbourhood before fetching any extra motion or displayed colour.
+uint closerMask(int2 p, float z) {
+    const float2 uv = float2(p) / float2(workW, workH);
+    // Solve z - q > .08 * (far - q) for q. Gather channels are
+    // bottom-left, bottom-right, top-right, top-left. Pack axial taps
+    // first, then diagonals, then the four at distance two.
+    const float threshold = min(z - 0.0001, (z - 0.08 * (1000.0 / 999.9)) / 0.92);
+    const uint4 l = uint4(rawDepth.GatherRed(linearClamp, uv, int2(-1, 0)) < threshold);
+    const uint4 r = uint4(rawDepth.GatherRed(linearClamp, uv, int2(2, 1)) < threshold);
+    const uint4 u = uint4(rawDepth.GatherRed(linearClamp, uv, int2(1, -1)) < threshold);
+    const uint4 d = uint4(rawDepth.GatherRed(linearClamp, uv, int2(0, 2)) < threshold);
+    const uint near = l.y | (r.w<<1) | (u.x<<2) | (d.z<<3) | (l.z<<4) | (u.y<<5) | (d.w<<6) | (r.x<<7);
+    return workW > 1920u ? near | (l.x<<8) | (r.z<<9) | (u.w<<10) | (d.y<<11) : near;
+}
+
+bool supports(int2 p, float3 q) {
+    // A load outside the frame yields zero. Never count that as support
+    // for a near-plane sample, nor clamp it back to the candidate itself.
+    const float3 s = pairAt(p);
+    return s.z > 0.0 && sameLayer(q, s);
+}
+
+float3 dilateRim(int2 p, float3 bg, uint candidates) {
+    static const int2 steps[8] = {
+        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
+        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
+    };
+    const float jump = 4.0 * float(workW) / 3840.0;
+    // Use the closest supported direction. Trying unrelated colours
+    // until one matches would also promote random texture at a corner.
+    int i;
+    int2 dir, at;
+    float3 q;
+    bool inward;
+    [loop] for (;;) {
+        if (!candidates) return bg;
+        i = firstbitlow(candidates);
+        candidates &= candidates - 1u;
+        dir = steps[i & 7];
+        at = p + (i < 8 ? 1 : 2) * dir;
+        q = pairAt(at);
+        const float2 delta = q.xy - bg.xy;
+        if (q.z <= 0.0 || bg.z - q.z <= max(0.0001, 0.08 * (1000.0 / 999.9 - q.z)) ||
+            dot(delta, delta) <= jump * jump) continue;
+        if (nativeUiAt(at)) continue;
+        inward = supports(at + dir, q);
+        [branch] if (!inward) {
+            uint count = 0;
+            [unroll] for (int k = 0; k < 4; ++k) count += uint(supports(at + steps[k], q));
+            if (count < 2) continue;
+        }
+        break;
+    }
+    // Prefer the second outward sample beyond a two-pixel blend.
+    int2 outside = p - dir;
+    if (!supports(outside, bg)) return bg;
+    if (workW > 1920u && supports(outside - dir, bg)) outside -= dir;
+    const float3 fgColor = currentColor.Load(int3(inward ? at + dir : at, 0)).rgb;
+    const float3 bgColor = currentColor.Load(int3(outside, 0)).rgb;
+    const float3 span = fgColor - bgColor;
+    if (dot(abs(span), float3(0.35, 0.45, 0.20)) <= 0.03) return bg;
+    const float3 bleed = currentColor.Load(int3(p, 0)).rgb - bgColor;
+    const float alpha = dot(bleed, span) / dot(span, span);
+    const float3 residual = bleed - alpha * span;
+    // Neither a pure foreground sample on a short hardware mask nor
+    // the middle of a broad motion blur is an AA transition. Require
+    // the colour to level off beyond the two references, and the
+    // nearer sample to be further along the same edge than this one.
+    if (alpha < 0.15 || alpha > 0.90 || dot(residual, residual) >= 0.04 * dot(bleed, bleed)) return bg;
+    const float3 inner = currentColor.Load(int3(at, 0)).rgb - bgColor;
+    if (dot(inner, span) < (alpha + 0.08) * dot(span, span)) return bg;
+    const float limit = 0.10 * 0.10 * dot(span, span);
+    const int2 outer = outside - dir;
+    if (!supports(outer, bg)) return bg;
+    const float3 tail = currentColor.Load(int3(outer, 0)).rgb - bgColor;
+    if (dot(tail, tail) > limit) return bg;
+    [branch] if (inward && supports(at + 2*dir, q)) {
+        const float3 head = currentColor.Load(int3(at + 2*dir, 0)).rgb - fgColor;
+        if (dot(head, head) > 0.20 * 0.20 * dot(span, span)) return bg;
+    }
+    // Reject isolated grains on a textured wall: require continuity
+    // along at least one side of this short contour.
+    const int2 tangent = int2(-dir.y, dir.x);
+    const float3 left = currentColor.Load(int3(p - tangent, 0)).rgb - (bgColor + bleed);
+    const float3 right = currentColor.Load(int3(p + tangent, 0)).rgb - (bgColor + bleed);
+    if (min(dot(left,left),dot(right,right)) > limit) return bg;
+    // A real silhouette separates coherent colours on both sides.
+    // A random bright/dark grain can mimic a blend on one scanline.
+    const float3 sideA = currentColor.Load(int3(outside - tangent, 0)).rgb - bgColor;
+    const float3 sideB = currentColor.Load(int3(outside + tangent, 0)).rgb - bgColor;
+    if (max(dot(sideA,sideA),dot(sideB,sideB)) > limit) return bg;
+    const float3 across = currentColor.Load(int3(p - dir, 0)).rgb - bgColor;
+    if (dot(across, span) > (alpha - 0.08) * dot(span, span)) return bg;
+    // Do not jump over a clean background pixel or an intervening layer.
+    [branch] if (i >= 8) {
+        if (!supports(p + dir, bg)) return bg;
+        const float3 between = currentColor.Load(int3(p + dir, 0)).rgb - bgColor;
+        if (dot(between, span) < dot(bleed, span)) return bg;
+    }
+    return q;
 }
 
 // Only unchanged pairs without opposite axial support need the wider ring.
@@ -1044,6 +1215,7 @@ void cleanRing(int2 p, inout float3 c) {
 void main(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= workW || thread.y >= workH) return;
     float3 result = pairAt(thread.xy);
+    const bool canDilate = (sparseMaskMode & 16u) && result.z > 0.0;
     // At small extents a confirmed glyph may cover just one output pixel.
     // Keep its pair even during the short dropout grace period.
     bool locked = false;
@@ -1055,6 +1227,10 @@ void main(uint3 thread : SV_DispatchThreadID) {
         bool checkRing;
         cleanPair(thread.xy, result, checkRing);
         [branch] if (checkRing && !all(result == 0.0)) cleanRing(thread.xy, result);
+        [branch] if (canDilate && result.z > 0.0) {
+            const uint candidates = closerMask(thread.xy, result.z);
+            [branch] if (candidates != 0u) result = dilateRim(thread.xy, result, candidates);
+        }
     }
     motion[thread.xy] = result.xy;
     depth[thread.xy] = result.z;

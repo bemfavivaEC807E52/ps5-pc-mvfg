@@ -445,9 +445,9 @@ Get-NetAdapterStatistics -Name $nic | Format-List ReceivedUnicastPackets, Receiv
 | Payload 文件 | 用法说明 |
 |---|---|
 | `ps5-mvexport.elf` | **手动注入。** 发送至主机 ELF 加载器后最多等待 120 秒监测 GTA VI（`PPSA38500`）启动，待 VI-Patch 40 FPS 标记生效后自动打上 10 处 GPU 显存 `-1 GiB` 与 `1984 × 1116` 内部渲染补丁，待超分器初始化且场景稳定后完成注入；若游戏已在运行则直接热挂载 |
-| `ps5-mvexport-auto.elf` | **常驻自动启动器。** 将 `ps5-mvexport.elf` 放到 `/data/ps5-lsfg/ps5-mvexport.elf`，运行一次自启程序后即常驻后台；每次新开游戏自动向本机 `127.0.0.1:9021` ELF 加载器发送导出器并监控健康状态 |
+| `ps5-mvexport-auto.elf` | **常驻自动启动器。** 将 `ps5-mvexport.elf` 放到 `/data/ps5-lsfg/ps5-mvexport.elf`，运行一次自启程序后即常驻后台；每次新开游戏自动向本机 `127.0.0.1:9021` ELF 加载器发送导出器并监控健康状态。**v2.1.1：** 新增 PS5 待机/休眠保护（识别 `SSTOP`/`P_STOPPED` 暂停访问并在唤醒后等待 5 秒稳定，改用 PID + Title ID 判活避免待机后 `ki_start` 偏移触发重复注入） |
 
-**单次防连续崩溃保护（自启程序）：** 每次注入前自启程序会写入 `/data/ps5-mvexport-guard`，待导出器回报正常运行后自动删除。若游戏在正常运行前异常退出，残留保护文件会让**下一次启动自动跳过一次注入**（提示 `"MVExport skipped once"`），防止陷入无限崩溃循环。
+**单次防连续崩溃保护与雨丝误报防护（`v2.1.1`）：** 每次注入前自启程序会写入 `/data/ps5-mvexport-guard`，待导出器回报正常运行后自动删除；若游戏异常退出，残留保护文件会让**下一次启动自动跳过一次注入**（提示 `"MVExport skipped once"`）。同时 `v2.1.1` 将 `ps5-mvexport.elf` 的整帧 `FLAG_MV_INVALID` 阈值（`bad_thresh`）从 `0.028%`（`36` 格）提高至 **`0.5%`（`480 × 270` 下 `648` 格）**，避免暴雨天零星近镜雨丝（已在 `mvexport.comp` 单格清零保护）反复将整帧与小地图踢回 PC 纯光流（真正整帧坏帧阈值 `burst_thresh` 保持 `1.0%` / `1,296` 格不变）。
 
 | 控制文件（PS5 `/data/`） | 作用 |
 |---|---|

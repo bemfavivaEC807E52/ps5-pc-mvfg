@@ -1401,7 +1401,9 @@ static void *send_worker(void *)
             jit_n++;
         }
         total_bad_cells += bad;
-        const uint32_t bad_thresh = (cell_count * 16u + 57599u) / 57600u;
+        // 0.5% invalid threshold (648 cells at 480x270) avoids flagging sparse near-camera
+        // particles (e.g. rain streaks) as whole-frame MV corruption; >=1.0% stays burst.
+        const uint32_t bad_thresh = (cell_count * 288u + 57599u) / 57600u;
         const uint32_t burst_thresh = (cell_count * 576u + 57599u) / 57600u;
         const bool mv_invalid = bad >= bad_thresh;
         const bool mv_burst = bad >= burst_thresh;

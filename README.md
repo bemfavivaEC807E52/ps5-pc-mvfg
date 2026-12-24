@@ -444,9 +444,9 @@ Always play in fullscreen. Composition by the desktop window manager (DWM) adds 
 | Payload | Use |
 |---|---|
 | `ps5-mvexport.elf` | **Manual.** Send it to your ELF loader. It waits up to 120 s for GTA VI (`PPSA38500`) to launch, waits past VI-Patch's 40 FPS marker, applies its patches (GPU memory −1 GiB across 10 sites, 1984 × 1116 internal resolution), waits for the upscaler to initialize and the world to settle, then injects. If the game is already running, it attaches directly |
-| `ps5-mvexport-auto.elf` | **Resident auto-launcher.** Copy `ps5-mvexport.elf` to `/data/ps5-lsfg/ps5-mvexport.elf` and run the launcher once. On every fresh game launch it sends the payload to the local ELF loader (`127.0.0.1:9021`) and watches its health |
+| `ps5-mvexport-auto.elf` | **Resident auto-launcher.** Copy `ps5-mvexport.elf` to `/data/ps5-lsfg/ps5-mvexport.elf` and run the launcher once. On every fresh game launch it sends the payload to the local ELF loader (`127.0.0.1:9021`) and watches its health. **v2.1.1:** Rest Mode suspension-safe (`SSTOP`/`P_STOPPED` pause + 5 s resume settle, title-ID liveness check immune to `ki_start` boottime drift after wake) |
 
-**One-shot crash guard (auto-launcher).** Before each injection the launcher creates `/data/ps5-mvexport-guard`. It removes the file once the exporter reports healthy progress. If the game exits before that point, the guard is still there, so the **next launch is skipped once** ("MVExport skipped once"). A crash therefore never repeats on every boot.
+**One-shot crash guard (auto-launcher) & rain-particle `MV_INVALID` hardening (`v2.1.1`).** Before each injection the launcher creates `/data/ps5-mvexport-guard` and removes it once the exporter reports healthy progress; if the game exits before that point, the **next launch is skipped once** ("MVExport skipped once"). In `v2.1.1`, `ps5-mvexport.elf` also raises the whole-frame `FLAG_MV_INVALID` threshold (`bad_thresh`) from `0.028%` (`36` cells) to **`0.5%` (`648` cells at `480 × 270`)**, preventing sparse near-camera rain streaks (which are already zeroed per-cell inside `mvexport.comp`) from repeatedly forcing the PC into NVOF fallback (`burst_thresh` remains `1.0%` / `1,296` cells).
 
 | Control file | Effect |
 |---|---|

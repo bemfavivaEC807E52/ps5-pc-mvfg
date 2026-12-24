@@ -149,6 +149,17 @@ static bool touch(const char *path) {
     return true;
 }
 
+static bool title_matches(pid_t pid) {
+    app_info_t info = {0};
+    if (pid <= 0 || sceKernelGetAppInfo(pid, &info) != 0)
+        return false;
+    /* The app-info title can occupy different offsets across firmware. */
+    for (size_t i = 0; i + sizeof(TITLE_ID) - 1 <= sizeof(info); ++i)
+        if (!memcmp((const char *)&info + i, TITLE_ID, sizeof(TITLE_ID) - 1))
+            return true;
+    return false;
+}
+
 static pid_t find_game(void) {
     static uint8_t *buf;
     static size_t capacity;
@@ -175,31 +186,39 @@ static pid_t find_game(void) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)(buf + off);
         if (ki->ki_structsize < (int)sizeof(*ki) || (size_t)ki->ki_structsize > len - off)
             return -1;
-        if (strstr(ki->ki_comm, "eboot") != NULL) {
-            app_info_t info = {0};
-            if (sceKernelGetAppInfo(ki->ki_pid, &info) == 0) {
-                /* The app-info title can occupy different offsets across firmware. */
-                for (size_t i = 0; i + sizeof(TITLE_ID) - 1 <= sizeof(info); ++i)
-                    if (!memcmp((const char *)&info + i, TITLE_ID, sizeof(TITLE_ID) - 1))
-                        found = ki->ki_pid;
-            }
-        }
+        if (ki->ki_stat != 5 /* SZOMB */ && strstr(ki->ki_comm, "eboot") != NULL && title_matches(ki->ki_pid))
+            found = ki->ki_pid;
         off += (size_t)ki->ki_structsize;
     }
     return found;
 }
 
-static long long process_start(pid_t pid) {
+static bool proc_info(pid_t pid, struct kinfo_proc *out) {
+    if (pid <= 0)
+        return false;
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
     union {
         struct kinfo_proc info;
         uint8_t buf[8192];
     } entry;
     size_t len = sizeof(entry);
-    if (pid <= 0 || sysctl(mib, 4, entry.buf, &len, NULL, 0) != 0 ||
+    if (sysctl(mib, 4, entry.buf, &len, NULL, 0) != 0 ||
         len < sizeof(entry.info) || entry.info.ki_pid != pid || entry.info.ki_stat == 5 /* SZOMB */)
+        return false;
+    if (out)
+        *out = entry.info;
+    return true;
+}
+
+static bool proc_suspended(const struct kinfo_proc *ki) {
+    return ki->ki_stat == 4 /* SSTOP */ || (ki->ki_flag & 0xE0000 /* P_STOPPED */) != 0;
+}
+
+static long long process_start(pid_t pid) {
+    struct kinfo_proc ki;
+    if (!proc_info(pid, &ki))
         return -1;
-    return (long long)entry.info.ki_start.tv_sec * 1000000 + entry.info.ki_start.tv_usec;
+    return (long long)ki.ki_start.tv_sec * 1000000 + ki.ki_start.tv_usec;
 }
 
 struct process {
@@ -221,8 +240,20 @@ static struct process read_owner(int fd) {
     return owner;
 }
 
-static bool alive(struct process process) {
-    return process.pid > 0 && process.start >= 0 && process_start(process.pid) == process.start;
+/* Across PS5 Rest Mode, ki_start shifts with boottime; verify liveness by pid + eboot comm
+ * (and title_id while not suspended) so Rest Mode resume never re-triggers injection. */
+static bool game_alive(pid_t pid) {
+    struct kinfo_proc ki;
+    if (!proc_info(pid, &ki) || strstr(ki.ki_comm, "eboot") == NULL)
+        return false;
+    if (!proc_suspended(&ki))
+        return title_matches(pid);
+    return true;
+}
+
+static bool game_suspended(pid_t pid) {
+    struct kinfo_proc ki;
+    return proc_info(pid, &ki) && proc_suspended(&ki);
 }
 
 static bool current_lock_file(int fd) {
@@ -232,18 +263,21 @@ static bool current_lock_file(int fd) {
 }
 
 static int take_lock(void) {
-    const int old_fd = open(AUTO_LOCK, O_RDONLY);
+    const int old_fd = open(AUTO_LOCK, O_RDWR);
     if (old_fd >= 0) {
+        const bool held = flock(old_fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
         const struct process old = read_owner(old_fd);
+        if (!held)
+            (void)flock(old_fd, LOCK_UN);
         close(old_fd);
-        if (old.pid != getpid() && alive(old)) {
+        if (held && old.pid != getpid() && proc_info(old.pid, NULL)) {
             log_line("asking previous launcher pid=%d to stop\n", (int)old.pid);
             if (!touch(AUTO_STOP))
                 return -1;
             const int64_t deadline = monotonic_ms() + 3000;
-            while (alive(old) && monotonic_ms() < deadline)
+            while (proc_info(old.pid, NULL) && monotonic_ms() < deadline)
                 sleep_ms(30);
-            const bool exited = !alive(old);
+            const bool exited = !proc_info(old.pid, NULL);
             if (!remove_file(AUTO_STOP))
                 return -1;
             if (!exited) {
@@ -262,7 +296,7 @@ static int take_lock(void) {
         log_line("cannot open PID lock: errno=%d\n", errno);
         return -1;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0 || !current_lock_file(fd) || alive(read_owner(fd))) {
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0 || !current_lock_file(fd)) {
         log_line("PID lock is owned by another launcher\n");
         close(fd);
         return -1;
@@ -282,13 +316,35 @@ static int take_lock(void) {
 static bool wait_live(struct process game, int ms) {
     if (ms)
         sleep_ms(ms);
-    return !exists(AUTO_STOP) && !exists(NOAUTO) && alive(game);
+    return !exists(AUTO_STOP) && !exists(NOAUTO) && game_alive(game.pid);
+}
+
+static bool wait_unsuspended(struct process game) {
+    bool was_suspended = false;
+    while (wait_live(game, 0) && game_suspended(game.pid)) {
+        if (!was_suspended) {
+            was_suspended = true;
+            log_line("pid=%d suspended (SSTOP); waiting before kernel/loader access\n", (int)game.pid);
+        }
+        sleep_ms(500);
+    }
+    if (!wait_live(game, 0))
+        return false;
+    if (was_suspended) {
+        log_line("pid=%d resumed; settling 5 s\n", (int)game.pid);
+        for (int i = 0; i < 10; ++i)
+            if (!wait_live(game, 500) || game_suspended(game.pid))
+                return wait_live(game, 0) ? wait_unsuspended(game) : false;
+    }
+    return true;
 }
 
 static uintptr_t stagger(struct process game, bool *vipatch_seen) {
     *vipatch_seen = false;
+    if (!wait_unsuspended(game))
+        return 0;
     for (int ms = 0; ms < 1200; ms += 30) {
-        if (!wait_live(game, 0))
+        if (!wait_live(game, 0) || !wait_unsuspended(game))
             return 0;
         const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(game.pid, 0);
         uint32_t step;
@@ -365,7 +421,7 @@ static bool apply_patches(struct process game, uintptr_t base) {
             continue;
         if (!write_patch(game.pid, base + site->addr - GP_BASE_VA, site->patch, site->len)) {
             log_line("patch write/read-back failed: RVA=%#x; restoring changed sites\n", site->addr - GP_BASE_VA);
-            for (size_t j = i + 1; j > 0 && alive(game); --j) {
+            for (size_t j = i + 1; j > 0 && game_alive(game.pid); --j) {
                 const size_t k = j - 1;
                 const struct gp_line *undo = sites[k];
                 if (needs_write[k] && !write_patch(game.pid, base + undo->addr - GP_BASE_VA, before[k], undo->len))
@@ -384,6 +440,11 @@ static bool wait_ready(struct process game, uintptr_t base) {
     log_line("waiting up to 180 s for active upscaler and resolved SetFlip GOT\n");
     const int64_t deadline = monotonic_ms() + 180000;
     while (monotonic_ms() < deadline && wait_live(game, 0)) {
+        if (game_suspended(game.pid)) {
+            if (!wait_unsuspended(game))
+                return false;
+            continue;
+        }
         uint64_t up, flip;
         if (mdbg_copyout(game.pid, (intptr_t)(base + 0xb3d2138u), &up, sizeof(up)) == 0 &&
             (up == base + 0xb3d2db0u || up == base + 0xb3d2b70u) &&
@@ -394,7 +455,7 @@ static bool wait_ready(struct process game, uintptr_t base) {
             for (int i = 0; i < 16; ++i)
                 if (!wait_live(game, 500))
                     return false;
-            return true;
+            return wait_unsuspended(game);
         }
         sleep_ms(500);
     }
@@ -569,8 +630,8 @@ static bool loader_prehook_refused(int *rc_out) {
 static void monitor(struct process game, bool vipatch_seen) {
     bool healthy = false;
     bool refused = false;
-    while (!exists(AUTO_STOP) && alive(game)) {
-        if (!healthy && !refused) {
+    while (!exists(AUTO_STOP) && game_alive(game.pid)) {
+        if (!healthy && !refused && !game_suspended(game.pid)) {
             const unsigned long long done = run_progress();
             if (done && remove_file(GUARD)) {
                 healthy = true;
@@ -597,7 +658,7 @@ static void monitor(struct process game, bool vipatch_seen) {
                 }
             }
         }
-        for (int i = 0; i < 4 && !exists(AUTO_STOP) && alive(game); ++i)
+        for (int i = 0; i < 4 && !exists(AUTO_STOP) && game_alive(game.pid); ++i)
             sleep_ms(500);
     }
     if (!exists(AUTO_STOP)) {
@@ -681,6 +742,10 @@ int main(void) {
     }
 
     while (!exists(AUTO_STOP)) {
+        if (last_handled_pid > 0 && game_alive(last_handled_pid)) {
+            sleep_ms(500);
+            continue;
+        }
         const pid_t pid = find_game();
         if (exists(NOAUTO)) {
             if (pid >= 0)
@@ -693,9 +758,9 @@ int main(void) {
         } else if (pid > 0 && pid != last_handled_pid) {
             last_handled_pid = pid;
             const struct process game = {pid, process_start(pid)};
-            if (alive(game))
+            if (game_alive(game.pid))
                 run_session(game);
-            if (!alive(game))
+            if (!game_alive(game.pid))
                 last_handled_pid = 0;
         }
         sleep_ms(pid > 0 && pid == last_handled_pid ? 500 : 30);
